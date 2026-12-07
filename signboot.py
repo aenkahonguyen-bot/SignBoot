@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 9.1.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 9.2.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -201,7 +201,7 @@ def selftest():
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
     assert sb_webui._self_test() == 0
-    print("  ✓ Web UI v9.1: server 127.0.0.1 + trang tieng Viet + PIN + POST Apple ID khong lo mat khau OK")
+    print("  ✓ Web UI v9.2: server 127.0.0.1 + trang tieng Viet + PIN + POST Apple ID khong lo mat khau OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
@@ -209,14 +209,14 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v9.1: SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + log ket noi #N OK")
+    print("  ✓ Pair-Setup host v9.2: SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     import sb_mockdevice
     assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v9.1: full M1-M6 + PIN-o-M1 + test am + M1 cham 20 giay cung ket noi + --diag OK")
+    print("  ✓ Mock iPhone nghiem ngat v9.2: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")

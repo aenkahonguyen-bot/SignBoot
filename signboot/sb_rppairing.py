@@ -154,8 +154,18 @@ SRP_N = int(_SRP_N_HEX, 16)
 SRP_G = 5
 
 def _srp_k():
-    return int.from_bytes(hashlib.sha512(
-        SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
+    """Hang so SRP k = SHA512(N || g). v9.2: cache ket qua — N/g la hang
+    so, tinh 1 lan duy nhat cho ca lan chay (moi M1 truoc day deu tinh
+    lai SHA512 tren 384+1 byte — re nhung vo ich; quan trong hon la
+    _srp_server_start o M1 khong con phai cho buoc nay)."""
+    global _SRP_K_CACHE
+    if _SRP_K_CACHE is None:
+        _SRP_K_CACHE = int.from_bytes(hashlib.sha512(
+            SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
+    return _SRP_K_CACHE
+
+
+_SRP_K_CACHE = None
 
 def srp_client_start():
     """Tra (A, a) — A gui cho may, a giu lai. Salt lay tu may o M2.

@@ -1,3 +1,16 @@
+# signboot 9.2 — sửa triệt để lỗi kẹt ở M1 (theo yêu cầu "Sửa triệt để lỗi M1 đi anh :))")
+
+## Có gì mới trong v9.2 (2026-12-07) — không đoán thêm trường nào nữa, sửa 6 chỗ cấu trúc khiến M1 không bao giờ tới được
+
+- **Log gói tin ra FILE `pairing.log` (Documents/.signboot/pairing.log):** mọi byte gửi/nhận trên listener Pair-Setup đều ghi ra file này (timestamp, hướng SEND/RECV, kết nối #N, số byte, 200 byte đầu hex + chữ in được) — file còn nguyên cả khi tool tắt, không cần copy log trên màn hình. Web UI có nút **"Tải log ghép nối"** tải file này về; lúc chạy tool cũng in đường dẫn file ra log. Nếu v9.2 vẫn kẹt ở M1, gửi file này là biết chính xác máy đã gửi gì (hay không gửi gì) trước khi đóng.
+- **Phản hồi handshake gửi TRƯỚC, ghi log SAU (triệt để):** v8.9/v9.0 đã gửi trước khi ghi log dài, nhưng `_recv_envelope` vẫn ghi log raw + quét đệ quy tìm identifier TRƯỚC khi gửi. v9.2 đọc frame ở chế độ im lặng (chỉ ghi ra FILE, nhanh) → phân tích tối thiểu → gửi phản hồi NGAY → rồi mới ghi log đầy đủ (raw hex, toàn bộ request/response JSON, thời gian xử lý ms). Giữa lúc nhận xong request và lúc gửi xong response không còn xử lý nào khác ngoài xây dict response.
+- **M1 trên BẤT KỲ kết nối nào, kể cả gửi thẳng không handshake lại:** máy có thể đóng kết nối #1 sau khi nhập passcode rồi gửi M1 THẲNG trên kết nối #2 (không handshake lại) — host đọc frame đầu rồi phân biệt: handshake thì xử lý như cũ, M1 thẳng thì chấp nhận chỉ khi đã có handshake trước đó trong cùng lần chạy (ctx SRP dùng chung, PIN + salt/B cấp/cập nhật nguyên tử dưới 1 lock RLock nên 2 kết nối M1 cùng lúc không cấp 2 PIN khác nhau hay ghi đè salt/B của nhau). Log ghi rõ "M1 ở kết nối #N (handshake ở kết nối #M)". M1 thẳng mà chưa từng handshake thì bị từ chối (sai giao thức).
+- **Accept nhanh + backlog lớn:** accept poll 0.5s → 0.05s, backlog 16 → 64, thread-per-connection đã kiểm tra lại — kết nối #2 (sau passcode) được accept gần như ngay lập tức.
+- **SRP tính trước:** hằng số k (SHA512 trên N 3072-bit) tính 1 lần lúc chạy và cache; thời gian tạo salt/B ở mỗi M1 được đo bằng ms, cảnh báo nếu >500ms.
+- **Nhịp tim chờ M1:** vẫn chờ 120 giây, nhưng cứ 10 giây ghi 1 dòng "vẫn chờ M1 ... giây — kết nối còn mở/đã đóng" (kiểm tra bằng MSG_PEEK, không tiêu thụ dữ liệu) để thấy kết nối còn sống hay đã chết trong lúc nhập passcode.
+- **Test mới:** (a) mock handshake ở kết nối #1, đóng, gửi M1 ở kết nối #2 → host tới M2 cùng PIN/ctx dùng chung; (b) mock gửi M1 trễ 20 giây trên cùng kết nối → host tới M2; (c) file pairing.log có đủ SEND/RECV + hex + kết nối #1/#2; (d) GET /api/pairing-log tải được file; `--diag` vẫn 24/24.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline. **Nói thật:** v9.2 sửa mọi chỗ cấu trúc có thể khiến M1 không tới được mà không cần đoán thêm trường nào. Nếu máy thật vẫn kẹt ở M1, file pairing.log lần này sẽ cho biết chính xác: máy có gửi M1 không, gửi ở kết nối nào, đóng lúc nào — thay vì chỉ đoán. Nếu log cho thấy handshake xong mà máy không gửi gì rồi đóng, và watchdog gap max lớn (>3.5 giây), thì a-Shell bị iOS tạm dừng dù đã PiP + âm thanh im lặng đúng chuẩn, và không có code Python nào trong a-Shell sửa được bước đó.
+
 # signboot 9.1 — web UI không còn chết khi user rời trang sang Cài đặt
 
 ## Có gì mới trong v9.1 (2026-12-07) — sửa lỗi sập tool ở IMG_6120 (chạy v9.0, 18:31)

@@ -436,6 +436,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Vào Cài đặt &gt; Cài đặt chung &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev lên dùng. Sau này SignDev tự gia hạn trong tab Apple ID.</div></div>
 <div class="card hidden" id="errcard"><div class="err" id="errtext"></div></div>
 <div class="card"><h1 style="font-size:17px;text-align:left">Chẩn đoán ghép nối (mock iPhone)</h1><p class="note">Chạy thử handshake + M1 + M2 với một iPhone giả nghiêm ngặt ngay trên máy này (không cần iPhone thật). Nếu chẩn đoán ĐẠT mà máy thật vẫn lỗi, lỗi nằm ở phía máy thật / mạng / a-Shell bị tạm dừng — không phải ở dạng tin host gửi.</p><button id="diagbtn" type="button">Chạy chẩn đoán (mock)</button><pre id="diag">Chưa chạy chẩn đoán.</pre></div>
+<div class="card"><h1 style="font-size:17px;text-align:left">Log ghép nối (file pairing.log)</h1><p class="note">Mọi gói tin Pair-Setup (handshake, M1, M2…) đều được ghi ra file pairing.log trong Documents/.signboot/ — file này còn nguyên cả khi tool tắt, không cần copy log trên màn hình. Nếu máy thật vẫn kẹt ở M1, tải file này về gửi cho anh.</p><button id="logbtn" type="button">Tải log ghép nối</button></div>
 <div class="card"><h1 style="font-size:17px;text-align:left">Nhật ký chạy</h1><pre id="log">Đang chờ…</pre></div>
 <script>
 var PIN="------";
@@ -545,6 +546,7 @@ document.getElementById('ipabtn').onclick=function(){
 post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
 document.getElementById('pairbtn').onclick=function(){post('/api/pair-confirm',{},null,this);};
 document.getElementById('diagbtn').onclick=function(){document.getElementById('diag').textContent='Đang chạy chẩn đoán…';post('/api/diag',{},null,this);}; // ket qua hien qua tick() 1 giay/lan tu /api/status
+document.getElementById('logbtn').onclick=function(){window.open('/api/pairing-log','_blank');}; // v9.2: tai file pairing.log (log goi tin Pair-Setup, song ca khi tool tat)
 document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answer:true},null,this);};
 document.getElementById('nobtn').onclick=function(){post('/api/continue',{answer:false},null,this);};
 var stepsEl=document.getElementById('steps');
@@ -649,6 +651,40 @@ class _Handler(BaseHTTPRequestHandler):
             # v9.1: client dong trong luc ghi trang — bo qua, server van chay.
             self.close_connection = True
 
+    def _send_pairing_log(self):
+        """v9.2: tai file pairing.log (log goi tin Pair-Setup, ghi ra
+        file o sb_pairsetup — song ca khi tool tat). Tra file dang
+        text/plain kem Content-Disposition attachment de trinh duyet
+        tai ve thay vi hien. File chua salt/khoa SRP cua phien ghep
+        noi — chi nam tren may, chi user moi tai duoc (server chi nghe
+        127.0.0.1)."""
+        try:
+            from sb_pairsetup import pairing_log_path
+            _path = pairing_log_path()
+        except Exception:
+            _path = None
+        if not _path or not os.path.exists(_path):
+            self._send_json({"ok": False,
+                             "error": "Chưa có file pairing.log — chạy ghép nối một lần rồi tải lại"},
+                            404)
+            return
+        try:
+            with open(_path, "rb") as f:
+                data = f.read()
+        except Exception as e:
+            self._send_json({"ok": False, "error": "Không đọc được pairing.log: %s" % e}, 500)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="pairing.log"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except _DISCONNECT_ERRORS:
+            self.close_connection = True
+
     def _read_json(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -669,6 +705,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_html()
         elif self.path == "/api/status":
             self._send_json(STATE.status())
+        elif self.path == "/api/pairing-log":
+            self._send_pairing_log()
         else:
             self._send_json({"ok": False, "error": "Không tìm thấy trang"}, 404)
 
@@ -891,6 +929,18 @@ def _self_test():
         with urllib.request.urlopen(url + "api/status", timeout=5) as r:
             st3 = json.loads(r.read().decode("utf-8"))
         assert st3["step"] == 2 and st3["pin"] == "364426"
+        # v9.2 (c): GET /api/pairing-log tai duoc file log goi tin
+        # (SEND/RECV + hex) — ghi 2 goi tin gia vao file truoc roi tai.
+        from sb_pairsetup import _packet_log as _plog
+        _plog(1, "->", b"RPPairing" + b"\x00\x05" + b'{"x":1}')
+        _plog(1, "<-", b"RPPairing" + b"\x00\x05" + b'{"y":2}')
+        with urllib.request.urlopen(url + "api/pairing-log", timeout=5) as r:
+            assert r.headers.get("Content-Disposition", "").startswith("attachment"), \
+                r.headers.get("Content-Disposition")
+            _logdata = r.read().decode("utf-8")
+        assert "-> SEND" in _logdata and "<- RECV" in _logdata, _logdata[:500]
+        assert "525050616972696e67" in _logdata, "log phai co hex cua 'RPPairing'"
+        print("sb_webui self-test: GET /api/pairing-log tai duoc file log goi tin (SEND/RECV + hex) OK")
         print("sb_webui self-test: RST dot ngot x3 (doc/ghi/khong gui gi) — "
               "khong traceback, server van phuc vu OK")
         # auto_open: tat ca that bai -> None, khong raise.
