@@ -1,4 +1,16 @@
-# sb_pairsetup.py — signboot v9.0: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v9.1: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v9.1 (2026-12-07) — DONG DOT NGOT KHONG DUOC NEM LOI THO (IMG_6120):
+#   Web UI chet vi ConnectionResetError khi user roi trang sang Cai dat;
+#   cung 1 dang loi co the xay ra o day: may RST giua luc host doc/ghi
+#   frame Pair-Setup. Truoc day _exact chi bat socket.timeout — recv nem
+#   ConnectionResetError tho (khong qua _PeerClosed) nen _try_session chi
+#   bat duoc o nhanh `except Exception` chung ("LOI khong ngo toi").
+#   v9.1: recv/sendall boc (ConnectionResetError, BrokenPipeError,
+#   ConnectionAbortedError) -> _PeerClosed 1 dong; _try_session ghi log
+#   ngan va cho ket noi tiep theo nhu moi lan dong binh thuong khac.
+#   Test moi: gia socket nem ConnectionResetError o recv/sendall + mock
+#   TCP that RST giua handshake (xem cuoi _self_test).
 #
 # v9.0 (2026-12-07) — TAI SAO O NHAP MA PIN 6 SO KHONG BAO GIO HIEN?
 #   User: "van hien thi de ghep noi ma chi o buoc nhap mat khau, buoc ma
@@ -442,7 +454,19 @@ def _exact(conn, n, timeout=MSG_TIMEOUT, label="tin"):
     buf = b""
     try:
         while len(buf) < n:
-            c = conn.recv(n - len(buf))
+            try:
+                c = conn.recv(n - len(buf))
+            except (ConnectionResetError, BrokenPipeError,
+                    ConnectionAbortedError) as e:
+                # v9.1: may RST giua chung (vd user tat trang Cai dat,
+                # mang doi) — recv nem ConnectionResetError thay vi tra
+                # ve rong. Doi thanh _PeerClosed 1 dong nhu truong hop
+                # recv tra ve rong, de _try_session ghi log ngan va cho
+                # ket noi tiep theo, KHONG nem loi tho ra ngoai.
+                raise _PeerClosed(
+                    "May dong ket noi giua chung khi dang doc %s "
+                    "(nhan duoc %d/%d byte) — %s: %s"
+                    % (label, len(buf), n, type(e).__name__, e))
             if not c:
                 # v8.5: kem hex cua byte da nhan duoc (neu co) — de biet
                 # may gui TLS ClientHello (16 03 01...), JSON, hay 0 byte.
@@ -530,7 +554,17 @@ def _send_envelope(conn, obj):
     # byte cua ban da chay that; JSON co khoang trang van hop le, nhung
     # khong co ly do gi de khac voi ban mau.
     data = json.dumps(obj, separators=(",", ":")).encode()
-    conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+    try:
+        conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+    except (ConnectionResetError, BrokenPipeError,
+            ConnectionAbortedError) as e:
+        # v9.1: may RST giua luc host gui (vd user tat trang Cai dat) —
+        # sendall nem BrokenPipe/ConnectionReset thay vi tra ve loi.
+        # Doi thanh _PeerClosed 1 dong de _try_session ghi log ngan va
+        # cho ket noi tiep theo, KHONG nem loi tho ra ngoai.
+        raise _PeerClosed(
+            "May dong ket noi khi host dang gui envelope (%s: %s)"
+            % (type(e).__name__, e))
     log("Pair-Setup: gui envelope %d byte (khoa: %s, seq=%s)"
         % (11 + len(data), ", ".join(obj.keys()) if isinstance(obj, dict) else "?",
            obj.get("sequenceNumber") if isinstance(obj, dict) else "?"))
@@ -1062,7 +1096,7 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v9.0"}
+                   "source": "signboot-pair-setup-host-v9.1"}
         if save:
             save_rppairing_file(pairing)
             ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
@@ -1781,7 +1815,70 @@ def _self_test():
     assert not _v85.get("m1_seen"), "mock van gui M1 du phan hoi kieu v8.5 (chuoi + correlationIdentifier) — test am that bai"
     assert "err" not in _v85, _v85.get("err")
     _c2.close()
-    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) + v8.3 (requestIdentifier muc envelope + frame chia 2 doan + sequenceNumber dem lai tu 0 + raw frame log + mock nghiem test am) + v8.4 (correlationIdentifier.value trong handshake._0 + hoi quy requestIdentifier so o envelope + correlationIdentifier chuoi tran) + v8.5 (ket noi tham do 0 byte tra 'probe' + khong doi SRP ctx + TLS ClientHello bao magic sai co hex + accept 0.5s + frame dau 10s) + v8.6 (phan hoi handshake DUNG DANG BARISTORE: forRequestIdentifier=0 so nguyen, KHONG correlationIdentifier + log toan bo request/response JSON gon + thoi gian xu ly handshake ms + mock nghiem tu choi dang v8.5) + v8.7 (B day 384 byte toi thieu + attemptPairVerify=true tra 'pair-verify' + N 3072-bit dung) + v9.0 (phan hoi handshake ve dang BariStore + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + handshake->M1 giay + accept ngay khong doi 0.05 giay + backlog 16) OK")
+    # v9.1 (b) — RST DOT NGOT GIUA HANDSHAKE: host KHONG duoc nem loi tho.
+    # (b1) Gia socket: recv nem ConnectionResetError, sendall nem
+    # BrokenPipeError — _exact/_send_envelope PHAI doi thanh _PeerClosed
+    # 1 dong (de _try_session ghi log ngan va cho ket noi tiep theo),
+    # KHONG de ConnectionResetError/BrokenPipeError tho ra ngoai.
+    class _RSTSocket:
+        def settimeout(self, t):
+            pass
+        def recv(self, n):
+            raise ConnectionResetError(54, "Connection reset by peer")
+        def sendall(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+        def close(self):
+            pass
+    try:
+        _exact(_RSTSocket(), 11, timeout=5, label="header RPPairing (11 byte)")
+        raise AssertionError("le ra _exact phai doi ConnectionResetError thanh _PeerClosed")
+    except _PeerClosed as _e:
+        assert "reset" in str(_e).lower() or "Connection reset" in str(_e), _e
+    try:
+        _send_envelope(_RSTSocket(), {"message": {"plain": {"_0": {"x": 1}}}})
+        raise AssertionError("le ra _send_envelope phai doi BrokenPipeError thanh _PeerClosed")
+    except _PeerClosed:
+        pass
+    # (b2) TCP that (127.0.0.1) RST giua handshake — _try_session tra ve
+    # sach ("probe"/None/"closed-after-handshake"), KHONG nem loi tho,
+    # KHONG chet luong cho. (b2a) gui 9/11 byte header roi RST;
+    # (b2b) handshake xong roi RST truoc M1 -> "closed-after-handshake".
+    _rst_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _rst_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _rst_srv.bind(("127.0.0.1", 0))
+    _rst_srv.listen(LISTEN_BACKLOG)
+    _rst_port = _rst_srv.getsockname()[1]
+    _rst_ctx = _make_session_ctx("123456")
+    _rst_stats = {"connections": 0, "last_step": "cho ket noi",
+                  "last_error": "", "probes": 0}
+    _rst_res = {}
+    def _rst_accept(_tag):
+        _c, _a = _rst_srv.accept()
+        _rst_res[_tag] = _try_session(
+            _c, _a, _rst_ctx, stats=_rst_stats, msg_timeout=5, save=False)
+    _rt1 = threading.Thread(target=_rst_accept, args=("a",), daemon=True)
+    _rt1.start()
+    _rc1 = socket.create_connection(("127.0.0.1", _rst_port), timeout=5)
+    _rc1.sendall(b"RPPairing")  # 9/11 byte header roi RST
+    _rc1.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    _rc1.close()
+    _rt1.join(timeout=10)
+    assert "a" in _rst_res and _rst_res["a"] in ("probe", None, "closed-after-handshake"), _rst_res
+    _rt2 = threading.Thread(target=_rst_accept, args=("b",), daemon=True)
+    _rt2.start()
+    _rc2 = socket.create_connection(("127.0.0.1", _rst_port), timeout=5)
+    _send_envelope(_rc2, {"message": {"plain": {"_0": {
+        "request": {"_0": {"handshake": {"_0": {
+            "hostOptions": {"attemptPairVerify": False},
+            "wireProtocolVersion": 26}}}}}}},
+        "originatedBy": "host", "sequenceNumber": 0})
+    _recv_envelope(_rc2, timeout=5)  # doc phan hoi handshake xong roi RST
+    _rc2.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    _rc2.close()
+    _rt2.join(timeout=10)
+    assert _rst_res.get("b") == "closed-after-handshake", _rst_res
+    _rst_srv.close()
+    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) + v8.3 (requestIdentifier muc envelope + frame chia 2 doan + sequenceNumber dem lai tu 0 + raw frame log + mock nghiem test am) + v8.4 (correlationIdentifier.value trong handshake._0 + hoi quy requestIdentifier so o envelope + correlationIdentifier chuoi tran) + v8.5 (ket noi tham do 0 byte tra 'probe' + khong doi SRP ctx + TLS ClientHello bao magic sai co hex + accept 0.5s + frame dau 10s) + v8.6 (phan hoi handshake DUNG DANG BARISTORE: forRequestIdentifier=0 so nguyen, KHONG correlationIdentifier + log toan bo request/response JSON gon + thoi gian xu ly handshake ms + mock nghiem tu choi dang v8.5) + v8.7 (B day 384 byte toi thieu + attemptPairVerify=true tra 'pair-verify' + N 3072-bit dung) + v9.0 (phan hoi handshake ve dang BariStore + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + handshake->M1 giay + accept ngay khong doi 0.05 giay + backlog 16) + v9.1 (recv/sendall RST/BrokenPipe doi thanh _PeerClosed 1 dong + mock TCP RST giua handshake tra sach) OK")
     return 0
 
 

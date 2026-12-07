@@ -1,3 +1,13 @@
+# signboot 9.1 — web UI không còn chết khi user rời trang sang Cài đặt
+
+## Có gì mới trong v9.1 (2026-12-07) — sửa lỗi sập tool ở IMG_6120 (chạy v9.0, 18:31)
+
+- **Lỗi:** user rời trang web sang Cài đặt để bấm "Pair with signboot" → trình duyệt nội bộ đóng kết nối HTTP giữa lúc server đang đọc dòng request → `ConnectionResetError: [Errno 54] Connection reset by peer` ném ra từ `rfile.readline` trong `handle_one_request`, `ThreadingHTTPServer` mặc định in TOÀN BỘ traceback ra terminal rồi tool tắt hẳn (prompt `[Documents]$` trở lại) — đúng lúc iPhone gửi M1 thì tool đã tắt.
+- **Sửa:** web UI dùng server riêng `_ResilientHTTPServer` — `handle_error()` chỉ ghi 1 dòng ngắn khi client ngắt đột ngột (`ConnectionResetError` / `BrokenPipeError` / `ConnectionAbortedError`), không bao giờ in traceback; mọi request được bọc trong `handle()` nên RST giữa lúc đọc request hay ghi response chỉ đóng kết nối đó, server vẫn phục vụ request sau. `serve_forever` chạy trong thread có bảo vệ, chết thì thử khởi động lại 1 lần rồi ghi log.
+- **Cùng lỗi, kiểm tra hết codebase:** `sb_pairsetup` (recv/sendall RST → `_PeerClosed` 1 dòng, chờ kết nối tiếp theo), `sb_rppairing` (→ `SignBootError` 1 dòng), `sb_cdtunnel` (→ `CDTunnelError` 1 dòng), `sb_mdns` (lỗi nghe query ghi 1 dòng thay vì `break` im lặng), `sb_tlspsk` đã đúng từ trước (không sửa). Web UI không mở được thì `main()` chạy luồng terminal thay thế thay vì dừng tool; lỗi không ngờ ở `main()` ghi 1 dòng lên cả terminal lẫn trang web, không in traceback.
+- **Test mới:** web UI chịu 3 lần RST liên tiếp (đọc dở request line / đóng ngay không gửi gì / RST trước khi đọc response) — không traceback, vẫn phục vụ request sau; Pair-Setup mock TCP RST giữa handshake — host ghi 1 dòng, chờ tiếp; `--diag` vẫn 24/24.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline. **Nói thật:** v9.1 chỉ sửa lỗi tool tự tắt khi user rời trang; nó KHÔNG sửa được chỗ kẹt M1 (PIN 6 số vẫn chưa bao giờ hiện trên máy thật). Nếu v9.1 vẫn kẹt ở M1, lần này tool ít nhất không tắt giữa chừng nên log sẽ còn nguyên để chụp.
+
 # signboot 9.0 — vì sao ô nhập mã PIN 6 số không bao giờ hiện
 
 ## Có gì mới trong v9.0 (2026-12-07) — nghiên cứu lại đúng chỗ kẹt: handshake xong, mật khẩu máy xong, mà PIN không hiện

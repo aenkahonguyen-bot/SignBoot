@@ -210,6 +210,13 @@ class CDTunnelStream:
                 if not chunk:
                     raise CDTunnelError("TLS stream closed (EOF) while reading packet")
                 buf += chunk
+        except (ConnectionResetError, BrokenPipeError,
+                ConnectionAbortedError, OSError) as e:
+            # v9.1: duong ham TLS RST giua chung — recv nem OSError tho
+            # (connect() chi bat TimeoutError/CDTunnelError/ValueError).
+            # Doi thanh CDTunnelError 1 dong de lop tren thu lai / bao loi sach.
+            raise CDTunnelError("TLS stream reset by peer (%s: %s)"
+                                % (type(e).__name__, e))
         finally:
             if timeout is not None and hasattr(self.tls, "settimeout"):
                 try:
@@ -230,9 +237,15 @@ class CDTunnelStream:
         return ipv6_parse(hdr + body)
 
     def _send_raw(self, data):
-        if self._mux is not None:
-            return self._mux.send(data)
-        return self.tls.send(data)
+        # v9.1: gui tren duong ham chet (RST) nem OSError tho — doi thanh
+        # CDTunnelError 1 dong de lop tren xu ly sach.
+        try:
+            if self._mux is not None:
+                return self._mux.send(data)
+            return self.tls.send(data)
+        except OSError as e:
+            raise CDTunnelError("TLS stream send failed (%s: %s)"
+                                % (type(e).__name__, e))
 
     def _send_segment(self, flags, payload=b"", seq=None, ack=None, options=b""):
         if seq is None:

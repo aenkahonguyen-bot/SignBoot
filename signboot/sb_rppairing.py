@@ -294,12 +294,24 @@ class RPPairingSocket:
 
     def _send_json(self, obj):
         data = json.dumps(obj).encode()
-        self.sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+        try:
+            self.sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+        except OSError as e:
+            # v9.1: may RST giua luc gui — doi thanh SignBootError 1 dong
+            # (caller bat SignBootError san), KHONG de OSError tho ra.
+            raise SignBootError("RPPairing gui that bai (dong ket noi: %s)" % e)
 
     def _exact(self, n):
         buf = b""
         while len(buf) < n:
-            c = self.sock.recv(n - len(buf))
+            try:
+                c = self.sock.recv(n - len(buf))
+            except (ConnectionResetError, BrokenPipeError,
+                    ConnectionAbortedError) as e:
+                # v9.1: may RST giua chung — recv nem ConnectionResetError
+                # thay vi tra ve rong. Doi thanh SignBootError 1 dong.
+                raise SignBootError(
+                    "RPPairing dong ket noi giua chung (reset by peer: %s)" % e)
             if not c:
                 raise SignBootError("RPPairing dong ket noi giua chung")
             buf += c

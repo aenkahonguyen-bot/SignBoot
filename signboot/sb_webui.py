@@ -1,5 +1,34 @@
 # sb_webui.py — signboot v8: giao dien web chay tren chinh may (127.0.0.1).
 #
+# v9.1 (2026-12-07) — SERVER WEB KHONG DUOC CHET VI CLIENT DONG DOT NGOT
+#   (IMG_6120, chay v9.0, 18:31): user roi trang web sang Cai dat, trinh
+#   duyet noi bo dong ket noi web UI dot ngot (RST) — server in ca
+#   traceback dai ra terminal:
+#     ConnectionResetError: [Errno 54] Connection reset by peer
+#     (socket.py recv_into <- http/server.py handle_one_request <-
+#      socketserver.py process_request_thread)
+#   roi shell tra ve prompt ([Documents]$) — tool tat, dung luc iPhone
+#   sap gui M1. Nguyen nhan: ThreadingHTTPServer mac dinh dung
+#   socketserver.handle_error, IN TOAN BO TRACEBACK ra stderr moi khi
+#   1 request handler nem loi; va thread serve_forever khong co guard
+#   nao — 1 loi o thread server la web UI chet im lang. v9.1:
+#   (1) server rieng _ResilientHTTPServer: handle_error chi ghi 1 dong
+#       ngan, KHONG BAO GIO in traceback; RST/BrokenPipe la binh
+#       thuong (user roi trang / PiP tat), khong phai loi.
+#   (2) _Handler.handle() boc toan bo xu ly request — client RST giua
+#       luc doc request line hay giua luc ghi response deu chi dong
+#       ket noi do, server van chay.
+#   (3) _send_json/_send_html/_read_json boc BrokenPipe/ConnectionReset
+#       khi ghi doc socket chet.
+#   (4) serve_forever chay trong ham guard: chet vi loi khong ngo thi
+#       ghi 1 dong va thu chay lai 1 lan, khong chet im lang.
+#   Noi that: traceback cua handle_error mac dinh tu no khong giet
+#   duoc server (process_request_thread da bat loi), nhung no la dau
+#   hieu duy nhat user thay truoc khi tool tat — va neu bat ky loi nao
+#   khac cung duong do thoat ra thi ca tien trinh chet. v9.1 dong kin
+#   moi duong thoat do: client dong dot ngot KHONG BAO GIO duoc phep
+#   in traceback, KHONG BAO GIO duoc phep dung server hay luong ghep noi.
+#
 # v8.7: them nut "Chay chan doan (mock)" + /api/diag — chay rieng
 # handshake + M1 + M2 giua host that va mock iPhone nghiem ngat
 # (sb_mockdevice.run_diag), ket qua hien o the <pre id="diag">, de lan
@@ -24,7 +53,10 @@
 # #88CDF6, #BCE6FF. Giao dien mobile, the tron, nut to.
 import json
 import os
+import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -544,27 +576,78 @@ setInterval(tick,1000);tick();
 """
 
 
+# v9.1: cac loi "client dong dot ngot" — KHONG BAO GIO duoc in traceback,
+# KHONG BAO GIO duoc dung server hay luong ghep noi.
+_DISCONNECT_ERRORS = (ConnectionResetError, BrokenPipeError,
+                      ConnectionAbortedError)
+
+
+class _ResilientHTTPServer(ThreadingHTTPServer):
+    """v9.1: ThreadingHTTPServer nhung handle_error CHI ghi 1 dong ngan.
+    Mac dinh cua socketserver in TOAN BO traceback ra stderr moi khi 1
+    request handler nem loi — do la cai traceback dai user thay o IMG_6120
+    (ConnectionResetError tu rfile.readline khi trinh duyet noi bo dong
+    ket noi luc user roi trang sang Cai dat). RST khi roi trang la binh
+    thuong, khong phai loi cua server."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _kind, exc, _tb = sys.exc_info()
+        _addr = client_address[0] if client_address else "?"
+        if isinstance(exc, _DISCONNECT_ERRORS):
+            _term_log("Web UI: client %s ngat ket noi dot ngot (%s) — "
+                      "server van chay" % (_addr, type(exc).__name__))
+        elif exc is not None:
+            _term_log("Web UI: loi xu ly request tu %s (%s: %s) — "
+                      "server van chay" % (_addr, type(exc).__name__, exc))
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass  # khong ghi log request ra terminal
 
+    def handle(self):
+        """v9.1: boc TOAN BO xu ly 1 ket noi — client RST giua luc doc
+        request line (IMG_6120: rfile.readline nem ConnectionResetError)
+        hay giua luc ghi response deu chi dong ket noi do. KHONG de loi
+        thoat ra process_request_thread/handle_error (mac dinh in ca
+        traceback dai ra terminal)."""
+        try:
+            super().handle()
+        except _DISCONNECT_ERRORS:
+            # Client dong dot ngot (user roi trang web sang Cai dat,
+            # PiP tat, trinh duyet dong) — binh thuong, khong ghi gi.
+            self.close_connection = True
+        except Exception as e:
+            _term_log("Web UI: loi xu ly request (%s: %s) — server van chay"
+                      % (type(e).__name__, e))
+            self.close_connection = True
+
     def _send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except _DISCONNECT_ERRORS:
+            # v9.1: client dong trong luc ghi response — bo qua, server van chay.
+            self.close_connection = True
 
     def _send_html(self):
         data = WEBUI_HTML.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except _DISCONNECT_ERRORS:
+            # v9.1: client dong trong luc ghi trang — bo qua, server van chay.
+            self.close_connection = True
 
     def _read_json(self):
         try:
@@ -575,6 +658,9 @@ class _Handler(BaseHTTPRequestHandler):
             return {}
         try:
             return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except _DISCONNECT_ERRORS:
+            # v9.1: client RST giua luc gui body — coi nhu khong co body.
+            return {}
         except Exception:
             return {}
 
@@ -643,6 +729,23 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(e)}, 500)
 
 
+def _serve_forever_guarded(server):
+    """v9.1: serve_forever chay o thread rieng — neu no chet vi loi khong
+    ngo (vd socket cua server loi) thi ghi 1 dong va thu chay lai 1 lan,
+    KHONG de web UI chet im lang trong luc Pair-Setup van chay."""
+    try:
+        server.serve_forever()
+    except Exception as e:
+        _term_log("Web UI: server dung dot ngot (%s: %s) — thu khoi dong "
+                  "lai 1 lan" % (type(e).__name__, e))
+        try:
+            server.serve_forever()
+        except Exception as e2:
+            _term_log("Web UI: khoi dong lai that bai (%s: %s) — trang web "
+                      "dung, luong ghep noi van chay o terminal"
+                      % (type(e2).__name__, e2))
+
+
 def start_webui(port=WEBUI_PORT):
     """Khoi dong server web o thread rieng, chi nghe 127.0.0.1.
     Thu port 18080, ban thi doi port ke tiep (toi 18089).
@@ -651,7 +754,7 @@ def start_webui(port=WEBUI_PORT):
     last_err = None
     for p in range(int(port), int(port) + 10):
         try:
-            server = ThreadingHTTPServer((WEBUI_HOST, p), _Handler)
+            server = _ResilientHTTPServer((WEBUI_HOST, p), _Handler)
             break
         except Exception as e:
             last_err = e
@@ -659,7 +762,8 @@ def start_webui(port=WEBUI_PORT):
     else:
         raise OSError("Khong mo duoc cong web UI 18080-18089: %s" % last_err)
     STATE.url = "http://%s:%d/" % (WEBUI_HOST, p)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t = threading.Thread(target=_serve_forever_guarded, args=(server,),
+                         daemon=True)
     t.start()
     _WEBUI_ACTIVE = True
     register_log_sink()
@@ -745,6 +849,50 @@ def _self_test():
             headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=5) as r:
             assert json.loads(r.read().decode("utf-8"))["ok"] is False
+        # v9.1 (a): client RST dot ngot giua request — server KHONG in
+        # traceback, van phuc vu request sau (IMG_6120: trinh duyet noi
+        # bo dong ket noi khi user roi trang sang Cai dat -> Connection
+        # ResetError o rfile.readline -> traceback dai + tool tat).
+        # Bat stderr trong luc test de chac chan khong co traceback nao.
+        import io
+        _errbuf = io.StringIO()
+        _old_err = sys.stderr
+        sys.stderr = _errbuf
+        try:
+            # (a1) request do dang (chua xong dong request line) roi RST.
+            _raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            _raw.connect(("127.0.0.1", port))
+            _raw.sendall(b"GET /api/status HT")
+            _raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+            _raw.close()
+            time.sleep(0.5)
+            # (a2) ket noi roi dong ngay khong gui gi.
+            _raw2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            _raw2.connect(("127.0.0.1", port))
+            _raw2.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                             struct.pack("ii", 1, 0))
+            _raw2.close()
+            time.sleep(0.5)
+            # (a3) gui xong request day du roi RST truoc khi doc response
+            # (tap duong ghi response — BrokenPipe o wfile.write).
+            _raw3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            _raw3.connect(("127.0.0.1", port))
+            _raw3.sendall(b"GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n")
+            _raw3.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                             struct.pack("ii", 1, 0))
+            _raw3.close()
+            time.sleep(0.5)
+        finally:
+            sys.stderr = _old_err
+        assert "Traceback" not in _errbuf.getvalue(), \
+            "server van in traceback khi client RST: %s" % _errbuf.getvalue()[:500]
+        # Server van song va tra loi sau 3 lan RST lien tiep.
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            st3 = json.loads(r.read().decode("utf-8"))
+        assert st3["step"] == 2 and st3["pin"] == "364426"
+        print("sb_webui self-test: RST dot ngot x3 (doc/ghi/khong gui gi) — "
+              "khong traceback, server van phuc vu OK")
         # auto_open: tat ca that bai -> None, khong raise.
         assert auto_open_url(
             url,

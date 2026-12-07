@@ -1,4 +1,4 @@
-# sb_mockdevice.py — signboot v9.0: mock iPhone NGHIEM NGAT + che do chan doan.
+# sb_mockdevice.py — signboot v9.1: mock iPhone NGHIEM NGAT + che do chan doan.
 #
 # v9.0 (2026-12-07): mock doi theo dang BariStore (forRequestIdentifier=0
 #   SO NGUYEN, KHONG correlationIdentifier) — tu choi dang echo v8.9;

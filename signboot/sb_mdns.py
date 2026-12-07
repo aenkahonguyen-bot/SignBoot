@@ -655,7 +655,15 @@ class MDNSAdvertiser:
                         data, addr = listener.recvfrom(4096)
                     except socket.timeout:
                         continue
-                    except Exception:
+                    except Exception as e:
+                        # v9.1: loi socket khong phai timeout (vd ENETDOWN,
+                        # EBADF) — truoc day `break` IM LANG, luong nghe
+                        # query chet ma khong ai biet (may hoi khong ai
+                        # tra loi). Ghi 1 dong roi tam dung nghe trong
+                        # chu ky nay; vong ngoai se thu lai chu ky sau.
+                        warn("mDNS: loi khi nghe query (%s: %s) — tam dung "
+                             "nghe trong chu ky nay, se thu lai chu ky sau"
+                             % (type(e).__name__, e))
                         break
                     if not _is_mdns_query(data):
                         continue
