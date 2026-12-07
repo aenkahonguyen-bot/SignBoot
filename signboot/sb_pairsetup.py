@@ -1,4 +1,4 @@
-# sb_pairsetup.py — signboot v7.5: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v7.6: Pair-Setup HOST MODE, 100% code cua SignDev.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
@@ -270,7 +270,7 @@ def run_pair_setup_host(timeout=300):
     host_seed = secrets.token_bytes(32)
     _seed, host_pub = ed25519_keypair_from_seed(host_seed)
     salt, v, b, B, _x = _srp_server_start(pin, USERNAME)
-    log("Pair-Setup host mode v7.5 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v7.6 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
     print("  Mo Cai dat > Quyen rieng tu & Bao mat > Che do nha phat trien,")
     print("  bam 'Pair with signboot', nhap ma PIN tren khi may hoi.\n")
@@ -317,7 +317,10 @@ def run_pair_setup_host(timeout=300):
         if keepalive is not None:
             keepalive.stop()
         # Handshake truoc M1 (may chu dong gui handshake request).
-        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, ""))
+        # v7.6 — udid = chinh identifier cua host, KHONG de "" nua: theo
+        # idevice (pairable_host_prepare) host khong co identity thi may
+        # giu no ra khoi danh sach may da ghep noi, nen de trong la sai.
+        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, identifier))
         # M1: may gui Method=0, State=1 (pairingData event).
         m1 = tlv_decode(_recv_pairing_tlv(conn))
         _expect_state(m1, 0x01, "M1")
@@ -390,7 +393,7 @@ def run_pair_setup_host(timeout=300):
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v7"}
+                   "source": "signboot-pair-setup-host-v7.6"}
         save_rppairing_file(pairing)
         ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
         return pairing

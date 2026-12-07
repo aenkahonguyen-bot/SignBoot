@@ -1,4 +1,19 @@
-# signboot 7.5 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.6 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+## Có gì mới trong v7.6 (2026-12-07) — sửa "Pair with signboot" không hiện trong Cài đặt
+
+- **Hiện tượng (test trên iPhone thật, IMG_6081 + IMG_6082):** PiP hiện mã PIN to (547546) trên trang Chế độ nhà phát triển, mục "Các thiết bị khác" cứ xoay mãi, **không có mục "Pair with signboot" nào hiện ra**. Trước đó mDNS unicast đã nhận được query từ 192.168.0.117 mỗi giây và trả lời được — đường truyền OK, iPhone CÓ hỏi, nhưng không liệt kê host. Lỗi ở **nội dung gói trả lời**, không phải ở đường truyền.
+- **Nguyên nhân chính (nghi ngờ mạnh nhất, có bằng chứng):** v7.5 gửi mọi gói mDNS (quảng bá + trả lời query) bằng **socket mới mở mỗi lần**, nên gói tin đi từ **port ngẫu nhiên, không phải 5353**. RFC 6762 bắt buộc response mDNS phải gửi **từ port 5353**; iOS bỏ qua gói trả lời không đến từ 5353. Đúng với hiện tượng: máy hỏi lại mỗi giây (không nhận được câu trả lời hợp lệ) và mục "Các thiết bị khác" xoay mãi.
+- **Sửa ở `signboot/sb_mdns.py`:**
+  - **Chung 1 socket bind 0.0.0.0:5353** cho cả nghe query lẫn gửi (quảng bá + trả lời + goodbye): mọi gói giờ đi **từ port 5353**. Nếu bind không được thì vẫn gửi bằng socket tạm nhưng log cảnh báo rõ.
+  - **Ghi log chi tiết từng query:** tên query, loại (PTR/SRV/TXT/A), id, và 100 byte hex đầu của gói trả lời — ảnh chụp lần tới sẽ cho biết iOS đã thấy gì.
+  - **Giải query DNS thật** (`parse_mdns_query`, có hỗ trợ con trỏ nén) thay vì đoán bằng chuỗi: chỉ trả lời query hỏi đúng dịch vụ của mình, và **echo lại phần question** (id + tên + loại) trong gói trả lời như mDNSResponder đòi hỏi.
+  - **Thêm bản ghi PTR cho `_services._dns-sd._udp.local`** (liệt kê dịch vụ): iOS browse dịch vụ bằng cách hỏi tên này trước; không có nó, máy có thể không bao giờ hỏi tới tên dịch vụ của mình.
+- **Sửa ở `signboot/sb_pairsetup.py`:** handshake giờ gửi **udid = chính identifier của host**, không để `""` nữa — theo idevice, host không có identity thì máy giữ nó ra khỏi danh sách máy đã ghép nối.
+- **Kiểm tra lại:** authTag đã đúng theo spec (6 byte đầu SipHash-2-4 của identifier, khóa alt_irk, đảo ngược, base64 — khớp go rppair / idevice peer_device.rs), TXT đủ 7 khóa, SRV port = 49153 = port listener thật, bản ghi A = IP Wi-Fi thật, identity/alt_irk dùng chung cho mDNS + SRP + file pairing.
+- **Luồng mới:** dán lệnh 1 dòng → tool tự mở trang PiP → bấm 1 nút PiP → sang **Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển** (kéo xuống cuối, mục "Các thiết bị khác") — phải hiện **"Pair with signboot"**; nếu không, vào **Cài đặt > Chế độ nhà phát triển > Paired Macs** (đường khác trên iOS 27) xem có hiện không. Bấm vào, nhập mã PIN trên cửa sổ PiP.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline; nếu "Pair with signboot" vẫn không hiện, gửi ảnh đoạn log `mDNS query: ...` + `mDNS: da tra loi ...` để xem iOS đang hỏi tên gì.
+
 
 ## Có gì mới trong v7.5 (2026-12-07) — tự mở trang PiP, chỉ còn 1 nút bấm
 
