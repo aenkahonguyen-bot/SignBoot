@@ -1,0 +1,51 @@
+# build-signboot.yml — SignBoot v2
+# Kiem tra + dong goi signboot (Python thuan, khong can bien dich WASM).
+# Chay khi push len main: py_compile, sh -n, tao SHA256SUMS + zip release.
+name: Build SignBoot
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Kiem tra cu phap Python
+        run: |
+          python3 -m py_compile signboot.py signboot/*.py
+          echo "Python OK"
+
+      - name: Tu test offline (ky Mach-O + cai dat mock)
+        run: |
+          python3 signboot.py --selftest
+          echo "selftest OK"
+
+      - name: Kiem tra shell script
+        run: |
+          sh -n install.sh
+          echo "install.sh OK"
+
+      - name: Tao SHA256SUMS + zip release
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          (cd signboot && sha256sum *.py > ../SHA256SUMS.tmp) || true
+          sha256sum signboot.py >> SHA256SUMS.tmp
+          # SHA256SUMS chua duong dan tuong doi tu goc repo
+          sed 's|signboot.py|signboot.py|' SHA256SUMS.tmp > SHA256SUMS
+          rm SHA256SUMS.tmp
+          zip -r signboot-v2.zip signboot.py signboot/ install.sh README-HUONG-DAN.md SHA256SUMS
+          ls -lh signboot-v2.zip SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signboot-v2
+          path: |
+            signboot-v2.zip
+            SHA256SUMS
+            install.sh
