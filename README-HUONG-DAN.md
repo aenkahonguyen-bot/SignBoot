@@ -1,4 +1,4 @@
-# signboot 6.1 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 6.2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -14,6 +14,12 @@ Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v6.2 (2026-12-07) — sửa lỗi mDNS gửi nhầm qua loopback
+
+- **Nguyên nhân v6.1 (test trên iPhone thật, PIN 072692, IP Wi-Fi 192.168.0.117):** `sb_mdns.py` thử gửi lần lượt Wi-Fi → 0.0.0.0 → 127.0.0.1. Gửi qua loopback 127.0.0.1 LUÔN "thành công" (loopback chấp nhận mọi gói tin), nên code ghi log "đã gửi được qua interface 127.0.0.1" và dừng ở đó — gói tin không bao giờ ra Wi-Fi, iPhone nghe trên Wi-Fi không thấy gì, Cài đặt > Developer Mode cứ load mãi không hiện "Pair with signboot".
+- **Cách sửa:** CHỈ gửi qua IP Wi-Fi thật. Không coi 127.0.0.1 là thành công, không fallback về loopback. Gửi qua Wi-Fi lỗi thì ghi rõ `mDNS: KHONG gui duoc qua Wi-Fi <ip>: <errno>`, thử lại chỉ trên Wi-Fi tối đa 3 lần. Gửi được thì ghi rõ `mDNS: gui qua Wi-Fi <ip>`. Thêm unicast tới 224.0.0.251 qua Wi-Fi và tới chính IP Wi-Fi:5353.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline. Nếu iOS chặn multicast trong a-Shell hoàn toàn thì log sẽ nói rõ đã thử Wi-Fi và lỗi gì, không giả vờ đã quảng bá.
 
 ## Có gì mới trong v6.1 (2026-12-07) — sửa lỗi mDNS "No route to host"
 

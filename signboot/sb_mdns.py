@@ -1,22 +1,19 @@
-# sb_mdns.py — signboot v6.1: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v6.2: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
 # Viet lai tu RFC 6762/6763, khong copy code tu bat ky du an nao, chi dung
 # socket/UDP multicast cua stdlib. Quang ba dich vu:
 #   _remotepairing-pairable-host._tcp.local
 # de iPhone thay host nay trong Cai dat > Developer Mode > Pair with signboot.
 #
-# LOI v6 da sua (2026-12-07, test tren iPhone that):
-#   v6 mo socket UDP, chi set TTL/LOOP, khong set IP_MULTICAST_IF, khong
-#   bind, khong chon interface. Khi LocalDevVPN dang bat, tuyen mac dinh
-#   di qua VPN (utun) — utun khong co tuyen multicast toi 224.0.0.251 nen
-#   sendto() loi "[Errno 65] No route to host" va iPhone khong thay gi
-#   trong Cai dat > Developer Mode.
-#   v6.1: (1) phat hien IP Wi-Fi that (UDP connect toi 8.8.8.8, khong gui
-#   du lieu), (2) set IP_MULTICAST_IF = IP Wi-Fi, TTL=255, LOOP=1,
-#   SO_REUSEADDR, (3) thu gui lan luot qua Wi-Fi -> mac dinh -> loopback,
-#   ghi ro interface + errno da thu, (4) ban ghi A dung IP Wi-Fi that
-#   (v6 cung nhac 10.7.0.1 — do la dia chi loopback qua VPN, may khong
-#   noi toi listener 49153 qua do duoc), (5) them unicast toi chinh IP
-#   Wi-Fi:5353 de may tu thay minh.
+# LOI v6.1 da sua (2026-12-07, test tren iPhone that):
+#   v6.1 thu gui lan luot Wi-Fi -> 0.0.0.0 -> 127.0.0.1. Gui qua loopback
+#   127.0.0.1 LUON "thanh cong" (loopback chap nhan moi goi tin), nen code
+#   ghi log "da gui duoc qua interface 127.0.0.1" va dung o do — goi tin
+#   khong bao gio ra Wi-Fi, iPhone nghe tren Wi-Fi khong thay gi, Cai dat >
+#   Developer Mode cu load mai khong hien "Pair with signboot".
+#   v6.2: CHI gui qua IP Wi-Fi that. Khong coi 127.0.0.1 la thanh cong,
+#   khong fallback ve loopback. Gui qua Wi-Fi loi thi ghi ro errno +
+#   interface, thu lai chi tren Wi-Fi. Them unicast toi 224.0.0.251 qua
+#   Wi-Fi va toi chinh IP Wi-Fi:5353.
 # CHUA TEST tren iPhone that — chi kiem tra offline (goi tin tu giai ma duoc).
 import secrets
 import socket
@@ -93,7 +90,7 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
     pkt += _encode_name(service_instance)
     txt = _encode_txt(txt_records)
     pkt += struct.pack(">HHIH", 16, 0x8001, ttl, len(txt)) + txt
-    # A: host -> IP Wi-Fi that (v6 cung nhac 10.7.0.1 — sai o day)
+    # A: host -> IP Wi-Fi that
     pkt += _encode_name(host_name)
     pkt += struct.pack(">HHIH", 1, 0x8001, ttl, 4) + a_bytes
     # Additional: A record cho host (ar=1)
@@ -104,12 +101,12 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
 
 def _open_multicast_socket(if_ip):
     """Mo socket gui multicast tren 1 interface cu the.
-    if_ip: IP Wi-Fi ("192.168.x.x"), "0.0.0.0" (mac dinh), hoac
-    "127.0.0.1" (loopback). Tra socket da set IP_MULTICAST_IF/TTL/LOOP.
-    Loi thi raise — nguoi goi se thu interface tiep theo."""
+    if_ip: IP Wi-Fi that ("192.168.x.x") — v6.2 CHI dung IP nay, khong
+    dung "0.0.0.0" hay "127.0.0.1" nua. Tra socket da set
+    IP_MULTICAST_IF/TTL/LOOP. Loi thi raise — nguoi goi se ghi ro."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    # Chon interface gui multicast — day la buoc v6 thieu, gay Errno 65.
+    # Bat buoc chon interface gui multicast = IP Wi-Fi that.
     s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
                  socket.inet_aton(if_ip))
     s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
@@ -120,8 +117,9 @@ def _open_multicast_socket(if_ip):
 class MDNSAdvertiser:
     """Quang ba mDNS lap lai moi 2 giay cho den khi stop() duoc goi.
     Chay tren thread rieng, khong chan luong chinh.
-    Thu lan luot: Wi-Fi -> mac dinh (0.0.0.0) -> loopback. Moi interface
-    loi thi ghi ro errno + interface, khong gia vo da quang ba."""
+    v6.2: CHI gui qua IP Wi-Fi that. Gui qua 127.0.0.1 KHONG duoc tinh
+    la thanh cong — loopback luon chap nhan goi tin nhung goi tin khong
+    bao gio ra Wi-Fi, do la loi cua v6.1."""
     def __init__(self, service_instance, host_name, port, txt_records, host_ip=None):
         self.host_ip = host_ip or detect_wifi_ip()
         self.packet = build_mdns_packet(service_instance, host_name, port,
@@ -132,48 +130,53 @@ class MDNSAdvertiser:
 
     def start(self):
         def _run():
-            # Thu tu interface: Wi-Fi that truoc, roi mac dinh, roi loopback.
-            candidates = []
-            if self.host_ip:
-                candidates.append(self.host_ip)
-            candidates.append("0.0.0.0")
-            candidates.append("127.0.0.1")
+            if not self.host_ip or self.host_ip.startswith("127."):
+                warn("mDNS: KHONG gui duoc qua Wi-Fi — khong tim duoc IP Wi-Fi "
+                     "(chi thay %s). iPhone se khong thay 'Pair with "
+                     "signboot'. Thu: Wi-Fi bat, a-Shell o truoc, "
+                     "LocalDevVPN Connect, roi chay lai."
+                     % (self.host_ip or "khong co IP"))
+                return
+            # v6.2: chi thu tren IP Wi-Fi, thu lai toi da 3 lan, moi lan
+            # cach nhau 1 giay. Khong fallback ve 0.0.0.0 / 127.0.0.1.
             sock = None
-            tried = []
-            for if_ip in candidates:
+            last_err = None
+            for attempt in range(1, 4):
                 try:
-                    sock = _open_multicast_socket(if_ip)
-                    # Thu gui 1 goi ngay de biet interface nay co tuyen khong.
+                    sock = _open_multicast_socket(self.host_ip)
                     sock.sendto(self.packet, (MDNS_GROUP, MDNS_PORT))
-                    self.active_interface = if_ip
-                    log("mDNS: da gui duoc qua interface %s (IP Wi-Fi: %s)"
-                        % (if_ip, self.host_ip or "khong biet"))
+                    self.active_interface = self.host_ip
+                    log("mDNS: gui qua Wi-Fi %s" % self.host_ip)
                     break
                 except Exception as e:
-                    tried.append("%s: %s" % (if_ip, e))
+                    last_err = e
                     try:
                         if sock:
                             sock.close()
                     except Exception:
                         pass
                     sock = None
+                    warn("mDNS: KHONG gui duoc qua Wi-Fi %s (lan %d/3): %s"
+                         % (self.host_ip, attempt, e))
+                    if attempt < 3:
+                        time.sleep(1.0)
             if sock is None:
-                warn("mDNS: KHONG gui duoc multicast qua interface nao — "
-                     "da thu: %s. iPhone co the khong thay 'Pair with "
-                     "signboot'. Thu: Wi-Fi bat, a-Shell o truoc, "
-                     "LocalDevVPN Connect, roi chay lai." % "; ".join(tried))
+                warn("mDNS: KHONG gui duoc qua Wi-Fi %s: %s. iPhone se "
+                     "khong thay 'Pair with signboot'. Thu: Wi-Fi bat, "
+                     "a-Shell o truoc, LocalDevVPN Connect, roi chay lai."
+                     % (self.host_ip, last_err))
                 return
             while not self._stop.is_set():
                 try:
+                    # (1) Multicast toi 224.0.0.251 qua IP Wi-Fi.
                     sock.sendto(self.packet, (MDNS_GROUP, MDNS_PORT))
-                    # Them unicast toi chinh IP Wi-Fi:5353 de may tu thay minh.
-                    if self.host_ip:
-                        try:
-                            sock.sendto(self.packet, (self.host_ip, MDNS_PORT))
-                        except Exception:
-                            pass
+                    # (2) Unicast mot ban toi chinh IP Wi-Fi:5353.
+                    try:
+                        sock.sendto(self.packet, (self.host_ip, MDNS_PORT))
+                    except Exception:
+                        pass
                 except Exception as e:
-                    warn("mDNS: gui goi tin loi (%s) tren interface %s — dung quang ba"
+                    warn("mDNS: gui goi tin loi (%s) tren Wi-Fi %s — dung quang ba"
                          % (e, self.active_interface))
                     break
                 self._stop.wait(2.0)
@@ -220,7 +223,13 @@ def _self_test():
     # detect_wifi_ip khong duoc crash khi khong co mang (tra None hoac IP).
     ip = detect_wifi_ip()
     assert ip is None or isinstance(ip, str)
-    print("sb_mdns self-test: goi tin + A=Wi-Fi IP + detect_wifi_ip OK")
+    # v6.2: advertiser voi host_ip Wi-Fi, chua start() thi chua co interface.
+    adv = MDNSAdvertiser("SignBoot-ABCD._remotepairing-pairable-host._tcp.local",
+                         "signboot.local", 49153,
+                         [("authTag", "0123456789abcdef")], host_ip="192.168.1.10")
+    assert adv.host_ip == "192.168.1.10"
+    assert adv.active_interface is None
+    print("sb_mdns self-test: goi tin + A=Wi-Fi IP + detect_wifi_ip + Wi-Fi-only OK")
     return 0
 
 
