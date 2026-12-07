@@ -1,3 +1,13 @@
+# signboot 8.4 — sửa theo LOG THẬT: correlationIdentifier + mDNS nhiều question
+
+## Có gì mới trong v8.4 (2026-12-07) — v8.3 vẫn kẹt, log thật cho thấy giả thuyết v8.3 SAI
+
+- **Bằng chứng trên iPhone thật (IMG_6100/IMG_6101, chạy v8.3, 15:14):** vẫn chỉ tới bước nhập mật khẩu máy, không tới ô nhập mã PIN. Log lúc 15:14:34 ghi đúng tin handshake máy gửi: `{"originatedBy":"host","sequenceNumber":0,"message":{"plain":{"_0":{"request":{"_0":{"handshake":{"_0":{"correlationIdentifier":{"value":"nVnsUG"},"wireProtocolVersion":26,"hostOptions":{...}}}}}}}}}` và dòng `requestIdentifier (muc envelope)=None`.
+- **Lỗi #1 — correlationIdentifier (nghi ngờ chính):** KHÔNG có `requestIdentifier` ở mức envelope như v8.3 tưởng. Identifier thật là `correlationIdentifier.value` (`"nVnsUG"`) NẰM TRONG `handshake._0`. v8.3 luôn trả `forRequestIdentifier: 0` nên máy bỏ qua phản hồi handshake, không bao giờ gửi M1. v8.4 đọc `correlationIdentifier.value` trong `handshake._0` (cả dạng `{"value": ...}` lẫn chuỗi trần, cả `requestIdentifier` ở mọi vị trí khác làm dự phòng), echo lại CẢ 2 dạng ở phản hồi (`forRequestIdentifier` + `correlationIdentifier {"value": ...}`), ghi log rõ giá trị + lấy từ đâu. `attemptPairVerify=true` giờ chỉ cảnh báo, không dừng chạy nữa.
+- **Lỗi #2 — mDNS query 631 byte giải không được (15:14:18):** parser cũ chỉ đọc 1 question, và gói response/announcement của mDNSResponder (có QR bit) cũng bị nhầm thành query rồi trả lời bừa bằng gói mặc định. v8.4: parse TẤT CẢ question trong 1 gói (có hỗ trợ con trỏ nén), phân biệt response/query bằng QR bit (response thì BỎ QUA, không trả lời), log `query hoi: <tên + loại>` khi giải được, log header + lý do + hex 100 byte đầu khi giải không được, trả lời echo TẤT CẢ question, gói giải không được vẫn lấy id từ header để trả lời.
+- **Giữ nguyên:** mọi sửa chữa v8.2 + v8.3 (envelope originatedBy/seq, pairingData dạng dict, udid="", K tối thiểu, sequenceNumber đếm lại từ 0 mỗi kết nối, mDNS join multicast để nghe), giao diện web, chờ 600 giây, thử lại khi kết nối rác/im lặng.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock gửi đúng tin handshake thật từ log + mock gửi query mDNS nhiều question); nếu chạy v8.4 mà vẫn lỗi, gửi ảnh log có dòng `Pair-Setup handshake: identifier cua may = ...` + `mDNS query: id=..., query hoi: ...` để sửa tiếp.
+
 # signboot 8.3 — sửa 2 lỗi handshake còn lại sau v8.2 (requestIdentifier + sequenceNumber)
 
 ## Có gì mới trong v8.3 (2026-12-07) — kiểm tra lại sau khi v8.2 VẪN KẸT

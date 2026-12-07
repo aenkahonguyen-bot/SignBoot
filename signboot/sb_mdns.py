@@ -1,4 +1,18 @@
-# sb_mdns.py — signboot v8.2: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v8.4: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+#
+# v8.4 (2026-12-07) — sua theo BANG CHUNG LOG THAT (IMG_6100, 15:14:18):
+#   goi query 631 byte tu 192.168.1.4:5353 "giai khong duoc — tra loi bang
+#   goi mac dinh". 2 kha nang: (a) iOS gui query NHIEU QUESTION trong 1
+#   goi (PTR dich vu + PTR _services._dns-sd + SRV/TXT/A) — parser cu
+#   chi doc 1 question; (b) goi do khong phai query ma la RESPONSE/
+#   announcement cua mDNSResponder (co QR bit) — parser cu tra None vi
+#   QR bit, roi duong string-match van tra loi bua bang goi mac dinh.
+#   v8.4: parse TAT CA question (co ho tro con tro nen), phan biet
+#   response/query bang QR bit (response thi BO QUA, khong tra loi),
+#   log "query hoi: <ten + loai>" khi giai duoc, log header + hex 100
+#   byte dau + ly do khi giai khong duoc, tra loi echo TAT CA question
+#   (qd = so question that), goi giai khong duoc van lay id tu header
+#   de tra loi (thay vi id=0).
 #
 # v8.2 (2026-12-07): JOIN nhom multicast 224.0.0.251 CHI DE NGHE query
 #   (gui multicast van bi chan, nhung join de nhan thi duoc va can thiet
@@ -201,23 +215,44 @@ def _parse_dns_name(data, off):
 
 
 def parse_mdns_query(data):
-    """Giai 1 goi query mDNS. Tra dict {id, qname, qtype, qclass} hoac None.
-    qname tra ve dang 'ten._tcp.local.' (co dau '.' cuoi) de so sanh de."""
+    """Giai 1 goi query mDNS. Tra dict {id, questions: [{qname, qtype,
+    qclass}, ...]} + cac khoa qname/qtype/qclass cua question DAU TIEN
+    (tuong thich nguoc voi code cu) — hoac None neu khong phai query /
+    giai khong duoc. v8.4: doc TAT CA question (qd co the > 1 — iOS
+    thuong gui PTR dich vu + PTR _services._dns-sd + SRV/TXT/A trong
+    1 goi), ho tro con tro nen giua cac question."""
+    parsed, _reason = parse_mdns_query_debug(data)
+    return parsed
+
+
+def parse_mdns_query_debug(data):
+    """Nhu parse_mdns_query nhung tra (ket_qua, ly_do): ly_do la chuoi
+    giai thich tai sao giai khong duoc (de ghi log khi gap goi la nhu
+    goi 631 byte o IMG_6100), hoac '' khi giai duoc."""
     if not data or len(data) < 12:
-        return None
+        return None, "goi qua ngan (%d byte, can >= 12)" % (len(data) if data else 0)
     qid, flags, qd, _an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
     if flags & 0x8000:
-        return None  # day la response, khong phai query
+        return None, "day la RESPONSE/announcement (QR bit=1, flags=0x%04x), khong phai query" % flags
     if qd < 1:
-        return None
+        return None, "qd=0 (khong co question nao, flags=0x%04x)" % flags
     try:
-        qname, end = _parse_dns_name(data, 12)
-        if end + 4 > len(data):
-            return None
-        qtype, qclass = struct.unpack(">HH", data[end:end + 4])
-    except Exception:
-        return None
-    return {"id": qid, "qname": qname, "qtype": qtype, "qclass": qclass}
+        off = 12
+        questions = []
+        for _i in range(qd):
+            qname, off = _parse_dns_name(data, off)
+            if off + 4 > len(data):
+                return None, ("question %d bi cat (can 4 byte qtype/qclass "
+                              "o offset %d, goi dai %d byte)" % (_i, off, len(data)))
+            qtype, qclass = struct.unpack(">HH", data[off:off + 4])
+            off += 4
+            questions.append({"qname": qname, "qtype": qtype, "qclass": qclass})
+    except Exception as e:
+        return None, "giai ten DNS loi: %s" % e
+    first = questions[0]
+    return {"id": qid, "questions": questions,
+            "qname": first["qname"], "qtype": first["qtype"],
+            "qclass": first["qclass"]}, ""
 
 
 def _question_bytes(q):
@@ -225,7 +260,14 @@ def _question_bytes(q):
     return _encode_name(q["qname"]) + struct.pack(">HH", q["qtype"], q["qclass"] & 0x7FFF)
 
 
-def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, host_ip=None, question=None):
+def _questions_bytes(questions):
+    """Ma hoa lai TOAN BO phan question de echo vao response (v8.4:
+    iOS gui nhieu question trong 1 goi thi phai echo het, qd = so
+    question that)."""
+    return b"".join(_question_bytes(q) for q in questions)
+
+
+def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, host_ip=None, question=None, questions=None):
     """Goi tra loi mDNS (response) gom PTR + SRV + TXT + A.
     service_instance: vd '<UUID>._remotepairing-pairable-host._tcp.local'
     host_name: vd 'signboot.local'. host_ip: IP Wi-Fi that — ban ghi A
@@ -233,7 +275,8 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
     hien, cuoi cung moi dung 10.7.0.1 (loopback qua VPN). Tra bytes.
     question: dict tu parse_mdns_query() — neu co, echo phan question
     vao goi tra loi (qd=1, id = id cua query) nhu mDNSResponder doi hoi;
-    neu None thi day la announcement tu phat (id=0, qd=0).
+    questions: list cac question (v8.4) — echo het, qd = len(questions);
+    neu ca 2 deu None thi day la announcement tu phat (id=0, qd=0).
     v7.6 — them ban ghi PTR cho _services._dns-sd._udp.local (liet ke
     dich vu): iOS browse dich vu bang cach hoi ten nay truoc; khong co
     no, may co the khong bao gio hoi toi ten dich vu cua minh."""
@@ -244,14 +287,19 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
         ip = "10.7.0.1"
         a_bytes = socket.inet_aton(ip)
     flags = 0x8400  # response, authoritative
-    qd = 1 if question is not None else 0
+    if questions is None and question is not None:
+        questions = [question]
+    qd = len(questions) if questions else 0
     qid = question["id"] if question is not None else 0
+    if questions:
+        # id lay tu query goc (question dau tien mang id do).
+        qid = questions[0].get("id", qid) if isinstance(questions[0], dict) else qid
     # PTR dich vu, SRV, TXT, A, PTR _services._dns-sd = 5 ban ghi answer,
     # them 1 ban ghi A o additional.
     an, ns, ar = 5, 0, 1
     pkt = struct.pack(">HHHHHH", qid, flags, qd, an, ns, ar)
-    if question is not None:
-        pkt += _question_bytes(question)
+    if questions:
+        pkt += _questions_bytes(questions)
     # PTR: _services._dns-sd._udp.local -> ten dich vu (de iOS liet ke)
     pkt += _encode_name("_services._dns-sd._udp.local")
     pkt += struct.pack(">HHIH", 12, 0x8001, ttl, len(_encode_name(SERVICE_TYPE)))
@@ -278,28 +326,38 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
 
 
 def _query_matches_us(q):
-    """Query nay co hoi dich vu cua minh khong? Tra True neu qname la
-    ten dich vu, ten instance, ten host, hoac _services._dns-sd.
+    """Query nay co hoi dich vu cua minh khong? Tra True neu BAT KY
+    question nao trong goi (v8.4: goi co the co nhieu question) hoi ten
+    dich vu, ten instance, ten host, hoac _services._dns-sd.
     Query khong giai duoc thi tra False (khong tra loi bua)."""
     if q is None:
         return False
-    name = q["qname"].lower()
-    return (name == SERVICE_TYPE + "."
-            or name == "_services._dns-sd._udp.local."
-            or name.endswith("._remotepairing-pairable-host._tcp.local.")
-            or name == "signboot.local.")
+    questions = q.get("questions") or [q]
+    for item in questions:
+        name = item.get("qname", "").lower()
+        if (name == SERVICE_TYPE + "."
+                or name == "_services._dns-sd._udp.local."
+                or name.endswith("._remotepairing-pairable-host._tcp.local.")
+                or name == "signboot.local."):
+            return True
+    return False
 
 
 def _is_mdns_query(data):
     """Query Bonjour co hoi dich vu cua minh khong? Giai DNS that (ten +
     loai), khong doan bang chuoi nua — v7.5 doan bang chuoi nen tra loi
-    ca nhung query khong lien quan, va khong biet may dang hoi gi."""
+    ca nhung query khong lien quan, va khong biet may dang hoi gi.
+    v8.4: goi co QR bit (= response/announcement cua mDNSResponder,
+    khong phai query) thi tra False NGAY — khong duoc tra loi no."""
+    if not data or len(data) < 12:
+        return False
+    flags = struct.unpack(">H", data[2:4])[0]
+    if flags & 0x8000:
+        return False
     q = parse_mdns_query(data)
     if q is not None:
         return _query_matches_us(q)
     # Giai khong duoc (goi la): giu duong cuoi la doan bang chuoi.
-    if not data or len(data) < 12:
-        return False
     return (b"_remotepairing-pairable-host" in data
             or b"_services._dns-sd" in data
             or b"remotepairing" in data)
@@ -386,21 +444,38 @@ class MDNSAdvertiser:
 
     def _reply_to_query(self, data, addr):
         """Tra loi 1 query: giai ten/loai, log ro, gui response co echo
-        question, TU port 5353 (socket chung). Tra True neu da tra loi."""
-        q = parse_mdns_query(data)
+        question, TU port 5353 (socket chung). Tra True neu da tra loi.
+        v8.4: (a) goi la RESPONSE (QR bit) thi BO QUA, khong tra loi;
+        (b) query giai duoc thi log "query hoi: <ten loai>" + echo TAT CA
+        question; (c) query giai khong duoc thi log header + ly do +
+        hex 100 byte dau, tra loi bang goi mac dinh NHUNG lay id tu
+        header cua query (thay vi id=0) de iOS con nhan ra."""
+        q, reason = parse_mdns_query_debug(data)
         if q is None:
-            # Giai khong duoc: tra loi bang goi announcement nhu cu.
-            warn("mDNS: query tu %s:%d giai khong duoc (%d byte) — tra loi bang goi mac dinh"
-                 % (addr[0], addr[1], len(data)))
-            packet = self.packet
+            if len(data) >= 12 and struct.unpack(">H", data[2:4])[0] & 0x8000:
+                log("mDNS: goi tu %s:%d la RESPONSE/announcement (%d byte) "
+                    "khong phai query — bo qua, khong tra loi"
+                    % (addr[0], addr[1], len(data)))
+                return False
+            qid = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else 0
+            hdr = struct.unpack(">HHHHHH", data[:12]) if len(data) >= 12 else None
+            warn("mDNS: query tu %s:%d giai khong duoc (%d byte, header=%s, "
+                 "ly do: %s) — tra loi bang goi mac dinh (lay id=0x%04x tu query)"
+                 % (addr[0], addr[1], len(data), hdr, reason, qid))
+            log("mDNS: goi la hex dau: %s" % data[:100].hex())
+            packet = bytearray(self.packet)
+            packet[0:2] = struct.pack(">H", qid)
+            packet = bytes(packet)
         elif not _query_matches_us(q):
             return False
         else:
-            log("mDNS query: id=%d ten=%s loai=%d lop=%d (tu %s:%d)"
-                % (q["id"], q["qname"], q["qtype"], q["qclass"], addr[0], addr[1]))
+            asked = ", ".join("%s (loai %d)" % (item["qname"], item["qtype"])
+                              for item in q["questions"])
+            log("mDNS query: id=0x%04x, query hoi: %s (tu %s:%d)"
+                % (q["id"], asked, addr[0], addr[1]))
             packet = build_mdns_packet(self._instance, self._host_name,
                                        self.port, self._txt, host_ip=self.host_ip,
-                                       question=q)
+                                       question=q, questions=q["questions"])
         try:
             if self._sock is not None:
                 self._sock.sendto(packet, addr)
@@ -617,10 +692,71 @@ def _self_test():
     q += _encode_name("_remotepairing-pairable-host._tcp.local")
     q += struct.pack(">HH", 12, 1)
     parsed = parse_mdns_query(q)
-    assert parsed == {"id": 0x1234, "qname": "_remotepairing-pairable-host._tcp.local.",
-                      "qtype": 12, "qclass": 1}, parsed
+    assert parsed["id"] == 0x1234 and parsed["qname"] == "_remotepairing-pairable-host._tcp.local." \
+        and parsed["qtype"] == 12 and parsed["qclass"] == 1, parsed
+    assert parsed["questions"] == [{"qname": "_remotepairing-pairable-host._tcp.local.",
+                                    "qtype": 12, "qclass": 1}], parsed
     assert _query_matches_us(parsed) is True
     assert _query_matches_us({"id": 1, "qname": "_http._tcp.local.", "qtype": 12, "qclass": 1}) is False
+    # v8.4 — query NHIEU QUESTION trong 1 goi (nhu iOS gui): PTR dich vu
+    # + PTR _services._dns-sd + SRV instance + A host — phai giai het,
+    # response echo het (qd=4, id giong query), cac ban ghi dap an van du.
+    inst_q = "ABCDEFGH-1234._remotepairing-pairable-host._tcp.local"
+    qm = struct.pack(">HHHHHH", 0x5678, 0x0000, 4, 0, 0, 0)
+    qm += _encode_name("_remotepairing-pairable-host._tcp.local") + struct.pack(">HH", 12, 1)
+    qm += _encode_name("_services._dns-sd._udp.local") + struct.pack(">HH", 12, 1)
+    qm += _encode_name(inst_q) + struct.pack(">HH", 33, 1)
+    qm += _encode_name("signboot.local") + struct.pack(">HH", 1, 1)
+    pm = parse_mdns_query(qm)
+    assert pm is not None and len(pm["questions"]) == 4, pm
+    assert [x["qtype"] for x in pm["questions"]] == [12, 12, 33, 1], pm["questions"]
+    assert _query_matches_us(pm) is True
+    respm = build_mdns_packet(inst_q, "signboot.local", 49153,
+                              [("name", "SignBoot"), ("authTag", "AbCdEfGh")],
+                              host_ip="192.168.1.10", question=pm, questions=pm["questions"])
+    _rid, _rfl, rqd, ran, _rns, _rar = struct.unpack(">HHHHHH", respm[:12])
+    assert _rid == 0x5678 and rqd == 4 and ran == 5, (_rid, rqd, ran)
+    assert respm[12:12 + len(qm) - 12] == qm[12:], "response phai echo het 4 question"
+    # v8.4 — question thu 2 dung CON TRO NEN tro ve ten cua question 1
+    # (offset 12): parser phai giai duoc ca 2 question.
+    qc = struct.pack(">HHHHHH", 0x9ABC, 0x0000, 2, 0, 0, 0)
+    qc += _encode_name("_remotepairing-pairable-host._tcp.local") + struct.pack(">HH", 12, 1)
+    qc += struct.pack(">H", 0xC00C) + struct.pack(">HH", 16, 1)
+    pc = parse_mdns_query(qc)
+    assert pc is not None and len(pc["questions"]) == 2, pc
+    assert pc["questions"][1]["qname"] == "_remotepairing-pairable-host._tcp.local.", pc["questions"]
+    assert pc["questions"][1]["qtype"] == 16, pc["questions"]
+    # v8.4 — goi RESPONSE (QR bit=1) chua chu "remotepairing" KHONG duoc
+    # coi la query, khong duoc tra loi (day la goi 631 byte o IMG_6100
+    # co the gap: announcement cua mDNSResponder, khong phai query).
+    qr = struct.pack(">HHHHHH", 0x1111, 0x8400, 0, 1, 0, 0)
+    qr += _encode_name("_remotepairing-pairable-host._tcp.local")
+    qr += struct.pack(">HHIH", 12, 0x8001, 120, 4) + b"\x00\x00\x00\x00"
+    assert parse_mdns_query(qr) is None
+    _p, _reason = parse_mdns_query_debug(qr)
+    assert _p is None and "RESPONSE" in _reason, _reason
+    assert _is_mdns_query(qr) is False
+    # v8.4 — goi cat (header noi qd=1 nhung het goi): debug phai noi ro ly do.
+    _p2, _reason2 = parse_mdns_query_debug(q[:14])
+    assert _p2 is None and ("cat" in _reason2 or "vuot qua" in _reason2), _reason2
+    # v8.4 — _reply_to_query voi goi response thi tra False (khong gui gi).
+    adv0 = MDNSAdvertiser(inst, host, 49153, txt, host_ip="192.168.1.10")
+    class _FakeSock0:
+        def __init__(self):
+            self.sent = []
+        def sendto(self, data, addr):
+            self.sent.append((data, addr))
+    fake0 = _FakeSock0()
+    adv0._sock = fake0
+    assert adv0._reply_to_query(qr, ("192.168.1.10", 5353)) is False
+    assert len(fake0.sent) == 0
+    # v8.4 — _reply_to_query voi query nhieu question: tra loi 1 goi duy
+    # nhat, id giong query, qd=4, chua du 5 ban ghi dap an.
+    assert adv0._reply_to_query(qm, ("192.168.1.10", 50001)) is True
+    assert len(fake0.sent) == 1
+    _rp = fake0.sent[0][0]
+    _rid2, _rfl2, rqd2, ran2, _rns2, _rar2 = struct.unpack(">HHHHHH", _rp[:12])
+    assert _rid2 == 0x5678 and rqd2 == 4 and ran2 == 5, (_rid2, rqd2, ran2)
     resp = build_mdns_packet("ABCDEFGH-1234._remotepairing-pairable-host._tcp.local",
                              "signboot.local", 49153,
                              [("name", "SignBoot"), ("authTag", "AbCdEfGh")],
@@ -670,7 +806,7 @@ def _self_test():
                                  % (adv3.queries_received, adv3.responses_sent))
     finally:
         adv3.stop()
-    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) + v8.2 (join multicast CHI DE NGHE) OK")
+    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) + v8.2 (join multicast CHI DE NGHE) + v8.4 (parse nhieu question + con tro nen + phan biet response/query + reply echo het question + goi la co ly do) OK")
     return 0
 
 
