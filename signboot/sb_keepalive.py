@@ -47,7 +47,7 @@ p.note{font-size:17px;font-weight:bold}</style></head>
 <p>Video nay chay de iOS khong tam dung a-Shell trong luc ban o Cai dat.
 Nut PiP phai bam bang tay 1 lan (iOS bat buoc) — sau do ma PIN hien
 luon tren cua so PiP noi tren man hinh.</p>
-<canvas id="c" width="320" height="180" style="display:none"></canvas>
+<canvas id="c" width="1280" height="720" style="display:none"></canvas>
 <video id="v" muted loop playsinline></video><br>
 <audio id="sil" loop></audio>
 <p id="msg"></p>
@@ -56,24 +56,50 @@ var PIN = "__PIN__";  // Python chen ma PIN 6 so vao day truoc khi ghi file.
 var cv = document.getElementById('c'), cx = cv.getContext('2d');
 var v = document.getElementById('v');
 var _frame = 0;
+// v11.0 — PiP NET (canvas 1280x720): canvas cu 320x180 la ly do PiP
+// mo. Nen gradient xanh SignDev ve 1 LAN ra canvas phu roi blit moi
+// frame; moi frame chi ve them: vong sang nhap nhay quanh PIN + dai
+// sang truot cheo + chu. Tat ca ve TREN canvas, KHONG file anh/video
+// ngoai — chay offline trong a-Shell.
+var _bg = document.createElement('canvas'); _bg.width = 1280; _bg.height = 720;
+(function(){ var b = _bg.getContext('2d');
+  var g = b.createLinearGradient(0, 0, 0, 720);
+  g.addColorStop(0, '#2D82B5'); g.addColorStop(0.55, '#015C92'); g.addColorStop(1, '#014a75');
+  b.fillStyle = g; b.fillRect(0, 0, 1280, 720);
+  var r = b.createRadialGradient(640, 180, 10, 640, 180, 520);
+  r.addColorStop(0, 'rgba(136,205,246,0.35)'); r.addColorStop(1, 'rgba(136,205,246,0)');
+  b.fillStyle = r; b.fillRect(0, 0, 1280, 720); })();
+function _rr(x, y, w, h, r){ cx.beginPath(); cx.moveTo(x + r, y); cx.arcTo(x + w, y, x + w, y + h, r); cx.arcTo(x + w, y + h, x, y + h, r); cx.arcTo(x, y + h, x, y, r); cx.arcTo(x, y, x + w, y, r); cx.closePath(); }
 function drawPin(){
   _frame++;
-  cx.fillStyle = '#015C92'; cx.fillRect(0,0,320,180);
+  var t = Date.now() / 1000;
+  cx.drawImage(_bg, 0, 0);
+  // Dai sang truot cheo (shimmer) moi ~4 giay — PiP trong nhu video dong.
+  var sx = ((t % 4) / 4) * 1800 - 300;
+  cx.save(); cx.translate(sx, 0); cx.rotate(-0.35);
+  var sg = cx.createLinearGradient(0, 0, 180, 0);
+  sg.addColorStop(0, 'rgba(255,255,255,0)'); sg.addColorStop(0.5, 'rgba(255,255,255,0.10)'); sg.addColorStop(1, 'rgba(255,255,255,0)');
+  cx.fillStyle = sg; cx.fillRect(0, -300, 180, 1300); cx.restore();
+  // Vong sang nhap nhay quanh PIN: khung bo tron, chu ky 2 giay.
+  var pulse = 0.5 + 0.5 * Math.sin(t * Math.PI);
+  cx.strokeStyle = 'rgba(188,230,255,' + (0.25 + 0.45 * pulse).toFixed(2) + ')';
+  cx.lineWidth = 6 + 4 * pulse; _rr(220, 210, 840, 280, 48); cx.stroke();
   // v8.8 (theo siboot/BariStore muc 9): 1 pixel doi mau moi lan ve
   // de stream luon gui frame moi.
   cx.fillStyle = (_frame % 2 ? '#010203' : '#020103'); cx.fillRect(0,0,1,1);
-  cx.fillStyle = '#BCE6FF'; cx.font = 'bold 20px sans-serif';
   cx.textAlign = 'center';
-  cx.fillText(PIN === '------' ? 'DANG CHO GHEP NOI' : (PIN === 'XONG' ? 'DA GHEP NOI' : 'MA PIN GHEP NOI'), 160, 38);
-  cx.fillStyle = '#fff'; cx.font = 'bold 64px sans-serif';
-  cx.fillText(PIN, 160, 110);   // MA PIN la nhan vat chinh cua cua so PiP.
-  cx.fillStyle = '#88CDF6'; cx.font = '16px sans-serif';
-  cx.fillText(PIN === '------' ? 'Mo Cai dat de Pair...' : (PIN === 'XONG' ? 'Da ghep noi xong! Dang mo buoc tiep...' : 'SignBoot dang cho...'), 160, 150);
+  cx.fillStyle = '#BCE6FF'; cx.font = 'bold 44px sans-serif';
+  cx.fillText(PIN === '------' ? 'DANG CHO GHEP NOI' : (PIN === 'XONG' ? 'DA GHEP NOI' : 'MA PIN GHEP NOI'), 640, 120);
+  cx.fillStyle = '#fff'; cx.font = 'bold 200px sans-serif';
+  cx.fillText(PIN, 640, 420);   // MA PIN la nhan vat chinh cua cua so PiP.
+  cx.fillStyle = '#88CDF6'; cx.font = '36px sans-serif';
+  cx.fillText(PIN === '------' ? 'Mo Cai dat de Pair...' : (PIN === 'XONG' ? 'Da ghep noi xong! Dang mo buoc tiep...' : 'SignBoot dang cho...'), 640, 560);
   cx.fillStyle = '#2D82B5';
-  cx.fillRect(20, 162, 280 * ((Date.now()/1000 % 5)/5), 8); }
-// v8.8 (theo siboot): ve bang setInterval 250ms, khong dung
+  cx.fillRect(140, 640, 1000 * ((t % 5) / 5), 14); }
+// v8.8 (theo siboot): ve bang setInterval, khong dung
 // requestAnimationFrame (rAF dung khi trang xuong nen).
-setInterval(drawPin, 250); drawPin();
+// v11.0: 100ms (10 khung/giay) cho vong nhap nhay + shimmer muot.
+setInterval(drawPin, 100); drawPin();
 // Cap nhat PIN neu Python viet lai pin.json (PIN tao lai): fetch file
 // local co the bi trinh duyet chan — PIN chen san trong HTML moi la
 // duong chinh, phan nay chi la them. Neu fetch loi thi giu PIN cu.
@@ -82,7 +108,7 @@ setInterval(function(){
     if (j && j.pin && j.pin !== PIN) { PIN = j.pin; }
   }).catch(function(){});
 }, 1000);
-try { v.srcObject = cv.captureStream(8); } catch(e){}
+try { v.srcObject = cv.captureStream(15); } catch(e){}  // v11.0: 15 khung/giay — du net, khong nang a-Shell
 // v8.8 (theo siboot): phat lai khi bi pause, khi trang an/hien, va
 // moi 1 giay trong luc o PiP — WebKit tam dung video khi a-Shell
 // roi khoi man hinh truoc.
@@ -220,57 +246,11 @@ def auto_open_pip_page(pin=None, path=PIP_HTML_PATH, popen=None,
     return None
 
 
-def _silent_wav_bytes():
-    """1 giay am thanh im lang (8kHz, 8-bit, gia tri 128 = im lang).
-    Dung cho che do giu a-Shell song bang am thanh (BariStore muc 9)."""
-    import struct as _st
-    data = bytes([128]) * 8000
-    hdr = (b"RIFF" + _st.pack("<I", 36 + len(data)) + b"WAVE"
-           + b"fmt " + _st.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
-           + b"data" + _st.pack("<I", len(data)))
-    return hdr + data
+# v11.0 — DA BO start_silent_audio + _silent_wav_bytes (afplay):
+# a-Shell KHONG co afplay (chung minh 2 lan o v8.4) — am thanh im lang
+# chi con <audio> WAV lap trong trang PiP/web UI (tao bang Blob JS),
+# khong chay tien trinh ngoai nao nua.
 
-
-def start_silent_audio(stop_event, path=None):
-    """THU giu a-Shell song bang am thanh im lang lap lai (BariStore muc 9).
-    Viet file WAV im lang roi chay `afplay -v 0` lap lai o thread rieng.
-    CHI LA THU — neu a-Shell khong co afplay thi ghi log 1 lan roi bo,
-    khong bao gio lam crash tool. Tra True neu dang phat, False neu khong.
-    Honest: Python trong a-Shell KHONG chac co afplay; PiP + watchdog van
-    la duong giu song chinh, am thanh chi la them."""
-    import tempfile
-    try:
-        if path is None:
-            fd, path = tempfile.mkstemp(suffix=".wav", prefix="signboot-silent-")
-            with os.fdopen(fd, "wb") as f:
-                f.write(_silent_wav_bytes())
-        def _loop():
-            fails = 0
-            while not stop_event.is_set():
-                try:
-                    proc = subprocess.Popen(
-                        ["afplay", "-v", "0", path],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except Exception as e:
-                    warn("keepalive: khong chay duoc afplay de phat am thanh im lang (%s) — bo qua, PiP + watchdog van giu song" % e)
-                    return
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-                if stop_event.is_set():
-                    return
-                if proc.returncode not in (0, None):
-                    fails += 1
-                    if fails >= 2:
-                        warn("keepalive: afplay thoat loi %d lan — tat am thanh im lang, PiP + watchdog van giu song" % fails)
-                        return
-        threading.Thread(target=_loop, daemon=True).start()
-        log("keepalive: da thu bat am thanh im lang lap lai (afplay -v 0) — neu a-Shell khong co afplay thi se ghi log va bo qua")
-        return True
-    except Exception as e:
-        warn("keepalive: khong bat duoc am thanh im lang (%s) — bo qua" % e)
-        return False
 
 
 class KeepAlive:
@@ -279,8 +259,15 @@ class KeepAlive:
     alive_fn: ham tra True neu moi thu con chay (mac dinh: advertiser.is_alive).
     v8.2: ghi log neu watchdog bi tre >3.5 giay giua 2 lan kiem tra — do la
     bang chung a-Shell bi iOS tam dung (suspend) trong luc user o Cai dat;
-    PiP mot minh khong du thi log nay se cho thay."""
-    def __init__(self, advertiser, restart_fn=None, interval=3.0, probe_fn=None):
+    PiP mot minh khong du thi log nay se cho thay.
+    v11.0 — on_suspend_fn: ham khong tham so, goi khi watchdog phat hien
+    a-Shell vua bi tam dung (gap > 3.5 giay). Theo siboot: luc nay phai
+    TAO LAI TOAN BO socket (quang ba mDNS + listener) GIU NGUYEN
+    identity + ten host + cong — run_pair_setup_host truyen ham nay
+    vao. Goi toi da 1 lan moi 10 giay de khong spam khi a-Shell cu
+    giat lien tuc."""
+    def __init__(self, advertiser, restart_fn=None, interval=3.0, probe_fn=None,
+                 on_suspend_fn=None):
         self.advertiser = advertiser
         self.restart_fn = restart_fn
         self.interval = interval
@@ -289,13 +276,38 @@ class KeepAlive:
         # Watchdog goi moi ~30 giay; neu probe loi thi ghi warn ro rang
         # (a-Shell co the bi tam dung / socket chet), khong gia vo song.
         self.probe_fn = probe_fn
+        self.on_suspend_fn = on_suspend_fn
+        self._last_suspend_call = 0.0
         self._stop = threading.Event()
         self._thread = None
         self.restarts = 0
+        self.suspends = 0  # v11.0: so lan phat hien tam dung
         # v8.9: gap watchdog lon nhat tu dau lan chay — de dong trang thai
         # 30 giay hien cho user (lan toi chup anh la biet a-Shell co bi
         # tam dung khong, khong can mo log tren).
         self.max_gap = 0.0
+
+    def _handle_suspend(self, gap):
+        """v11.0 — xu ly 1 lan a-Shell bi tam dung: dem + goi
+        on_suspend_fn (tao lai toan bo socket, giu nguyen identity +
+        cong). Goi toi da 1 lan moi 10 giay — a-Shell giat lien tuc
+        thi khong tao lai socket lien tuc. Khong bao gio nem loi ra
+        ngoai (watchdog khong duoc chet vi ham khoi phuc loi)."""
+        now = time.time()
+        if now - self._last_suspend_call < 10.0:
+            return
+        self._last_suspend_call = now
+        self.suspends += 1
+        warn("keepalive: PHAT HIEN TAM DUNG lan %d (gap %.1f giay) - "
+             "tao lai toan bo socket, giu nguyen identity + cong"
+             % (self.suspends, gap))
+        if self.on_suspend_fn is not None:
+            try:
+                self.on_suspend_fn()
+                log("keepalive: da tao lai socket sau khi tam dung (lan %d)"
+                    % self.suspends)
+            except Exception as e:
+                warn("keepalive: tao lai socket sau khi tam dung loi: %s" % e)
 
     def _alive(self):
         try:
@@ -304,11 +316,8 @@ class KeepAlive:
             return False
 
     def start(self):
-        # v8.2: thu am thanh im lang lap lai (best-effort, khong crash).
-        try:
-            start_silent_audio(self._stop)
-        except Exception:
-            pass
+        # v11.0: khong chay afplay nua (a-Shell khong co) — am thanh im
+        # lang chi chay trong trang PiP/web UI qua the <audio> WAV lap.
         def _run():
             last = time.time()
             checks = 0
@@ -327,6 +336,9 @@ class KeepAlive:
                     warn("keepalive: watchdog bi tre %.1f giay (dang le %.1f giay) — "
                          "a-Shell co the da bi iOS tam dung trong luc user o Cai dat; "
                          "PiP mot minh co the khong du" % (gap, self.interval))
+                    # v11.0: tam dung that — tao lai toan bo socket
+                    # (giu nguyen identity + cong) thay vi chi ghi log.
+                    self._handle_suspend(gap)
                 # v8.8: probe listener moi ~30 giay (10 lan kiem tra).
                 if self.probe_fn is not None and checks % 10 == 0:
                     try:
@@ -420,7 +432,7 @@ def _self_test():
     assert "captureStream" in html and "SignBoot" in html
     # v7.1: PIN phai co san trong HTML, ve TO len canvas (>= 56px).
     assert "201899" in html, "PIN khong co trong keepalive.html"
-    assert "bold 64px" in html, "co PIN tren canvas nho hon 56px"
+    assert "bold 200px" in html and 'width="1280"' in html and "captureStream(15)" in html, "PiP phai net: canvas 1280x720, PIN 200px, captureStream(15)"
     assert "MA PIN GHEP NOI" in html
     # pin.json: ghi + doc lai dung PIN.
     import json
@@ -493,12 +505,21 @@ def _self_test():
     ka2 = KeepAlive(fake2, interval=60)
     ka2.notify_returned()
     assert fake2.starts >= 10, "notify_returned khong burst"
-    # v8.2: am thanh im lang — chi kiem tra khong raise (afplay co the
-    # khong co o may nay, ham tu ghi log roi bo qua).
-    _stop_ev = threading.Event()
-    assert start_silent_audio(_stop_ev) in (True, False)
-    _stop_ev.set()
-    print("sb_keepalive self-test: PiP HTML (PIN 64px, nut to o dau) + pin.json + auto-open (3 cach, khong raise) + watchdog 3s + burst khi quay ve + v8.2 (watchdog gap log + am thanh im lang best-effort) OK")
+    # v11.0: tam dung — _handle_suspend goi on_suspend_fn 1 lan, goi
+    # lai trong 10 giay thi bi chan (khong spam tao lai socket).
+    _susp_calls = []
+    ka3 = KeepAlive(fake2, interval=60,
+                    on_suspend_fn=lambda: _susp_calls.append(1))
+    ka3._handle_suspend(5.0)
+    assert len(_susp_calls) == 1 and ka3.suspends == 1, "suspend phai goi on_suspend_fn 1 lan"
+    ka3._handle_suspend(6.0)
+    assert len(_susp_calls) == 1 and ka3.suspends == 1, "suspend trong 10 giay phai bi chan"
+    ka3._last_suspend_call = time.time() - 11.0
+    ka3._handle_suspend(4.0)
+    assert len(_susp_calls) == 2 and ka3.suspends == 2, "suspend sau 10 giay phai goi lai"
+    # v11.0: afplay DA BO — khong test start_silent_audio nua; am
+    # thanh im lang chi con <audio> WAV lap trong trang PiP/web UI.
+    print("sb_keepalive self-test: PiP HTML (canvas 1280x720, PIN 200px, nut to o dau) + pin.json + auto-open (3 cach, khong raise) + watchdog 3s + burst khi quay ve + v8.2 (watchdog gap log) + v11.0 (BO afplay, chi giu <audio> WAV; suspend hook goi 1 lan, chan lap trong 10 giay) OK")
     return 0
 
 

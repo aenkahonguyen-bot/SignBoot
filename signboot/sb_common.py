@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "10.0.0"
+SIGNBOOT_VERSION = "11.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -101,6 +101,25 @@ def _emit(msg):
 
 
 _log_sinks = []
+
+# v11.0 — CHE DO DEBUG GOI TIN (mac dinh TAT): luong khach chi log
+# 1 dong ngan moi buoc ra man hinh; hex day du cua goi tin chi ghi ra
+# FILE pairing.log (xem _packet_log). Bat bang `python3 signboot.py
+# --debug` hoac bien moi truong SIGNBOOT_DEBUG=1 — luc do man hinh
+# moi in them hex 200 byte dau + JSON day du cua handshake/envelope.
+DEBUG_PACKET_LOG = False
+
+
+def set_debug_packet_log(on=True):
+    """Bat/tat che do debug goi tin (in hex + JSON day du ra man hinh)."""
+    global DEBUG_PACKET_LOG
+    DEBUG_PACKET_LOG = bool(on)
+    return DEBUG_PACKET_LOG
+
+
+def debug_packet_log():
+    """True neu che do debug goi tin dang bat (--debug)."""
+    return DEBUG_PACKET_LOG
 
 
 def register_log_sink(fn):

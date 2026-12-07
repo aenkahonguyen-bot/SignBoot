@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-# signboot 10.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 11.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# v11.0: 4 CACH LAM CUA SIBOOT (chi hoc y tuong, code 100% cua minh):
+# (1) SRP DANG DUY NHAT — k=g384 ngay tu M2, dinh danh luon
+# "Pair-Setup", M3 chi thu 1 dang (siboot-single), du phong duy nhat
+# k=g1 sau 2 lan M3 that bai lien tiep; bo 16 bien the + xoay UUID.
+# (2) Kich hoat popup Mang cuc bo bang 1 goi cau hoi mDNS (PTR
+# _remotepairing._tcp.local) toi IP Wi-Fi:5353 — bo browse + TCP cu.
+# (3) Quang ba MU 3 duong, khong doi nghe query truoc.
+# (4) Khoi phuc sau khi ngu: watchdog gap > 3.5 giay thi tao lai
+# toan bo socket, giu nguyen identity + ten host + cong listener.
 # v10.0: HOI QUY v9.8 (loi that IMG_6139 + xac nhan 21:58) — v9.7 ghep
 # duoc (20:53:30) vi M5 khong khop van tiep tuc luu file; v9.8 doi
 # thanh "M5 khong khop thi DUNG LUONG + khong luu file" nen moi lan
@@ -125,56 +134,34 @@ def check_localdev(host="10.7.0.1", rppairing_port=49152, lockdown_port=62078):
 
 
 def _trigger_local_network_prompt(webui_port=None):
-    """v9.6: kich hoat popup quyen Mang cuc bo cho a-Shell — MANH HON.
-    iOS chi hien popup "Cho phep 'a-Shell mini' tim cac thiet bi tren
-    mang cuc bo?" khi app THAT SU tao luu luong mang cuc bo. v9.4/v9.5
-    that bai vi: (1) UDP broadcast toi .255:5353 bi Errno 13 trong
-    a-Shell nen gui khong di; (2) TCP connect toi (IP Wi-Fi, 49152) —
-    KHONG co gi nghe o 49152 truoc khi Pair-Setup mo listener nen
-    connect that bai, khong co luu luong that nao ca.
-    v9.6 lam 2 buoc THAT: (a) Bonjour browse that — query PTR
-    _services._dns-sd._udp.local toi IP Wi-Fi:5353 (unicast, duong
-    a-Shell gui duoc, v7.5) + lang nghe tra loi 2 giay; (b) TCP connect
-    toi (IP Wi-Fi, cong web UI) — web UI dang nghe o 0.0.0.0 nen day
-    la ket noi mang cuc bo THAT (khong phai loopback mien quyen).
-    Neu ca 2 deu khong tao duoc luu luong thi quyen co the da bi TU
-    CHOI tu truoc — iOS CHI HOI 1 LAN, khong bao gio hien popup lai,
-    phai bat tay trong Cai dat > Quyen rieng tu & Bao mat > Mang cuc
-    bo > bat a-Shell. Tra True neu it nhat 1 buoc tao duoc luu luong."""
+    """v11.0 — kich hoat popup quyen Mang cuc bo cho a-Shell (theo
+    siboot): gui DUNG 1 goi cau hoi mDNS (PTR _remotepairing._tcp.local)
+    bang UDP toi IP Wi-Fi cua chinh may, cong 5353 — truoc khi ghep
+    noi lan dau. Chi can luu luong mang cuc bo THAT la iOS hien popup
+    "Cho phep 'a-Shell mini' tim cac thiet bi tren mang cuc bo?".
+    BO cach cu v9.6 (browse Bonjour + TCP toi cong web UI): browse
+    chi hoi dich vu chung (khong phai _remotepairing) va TCP toi web
+    UI chi la luu luong phu — goi cau hoi _remotepairing moi la dung
+    thu iOS dung de hoi quyen. webui_port giu lai chi de tuong thich
+    chu ky goi cu, khong dung nua.
+    Neu quyen da bi TU CHOI tu truoc thi iOS CHI HOI 1 LAN, khong bao
+    gio hien popup lai — phai bat tay trong Cai dat > Quyen rieng tu
+    & Bao mat > Mang cuc bo > bat a-Shell. Tra True neu gui duoc goi."""
     try:
-        from sb_mdns import detect_wifi_ip
-        ip = detect_wifi_ip()
-    except Exception:
-        ip = None
-    if not ip:
-        warn("Khong xac dinh duoc IP Wi-Fi — khong kich hoat duoc popup Mang cuc bo")
-        return False
-    ok_any = False
-    try:
-        from sb_mdns import browse_local_network
-        sent, got_reply = browse_local_network(timeout=2.0)
-        ok_any = sent > 0
+        from sb_mdns import send_local_network_trigger
+        sent = send_local_network_trigger()
     except Exception as e:
-        warn("Browse mang cuc bo loi: %s" % e)
-    if webui_port:
-        try:
-            s = socket.create_connection((ip, int(webui_port)), timeout=2)
-            s.close()
-            ok_any = True
-            log("Da ket noi mang cuc bo toi %s:%d (web UI) — luu luong "
-                "that, iOS se hien popup neu chua hoi" % (ip, webui_port))
-        except Exception as e:
-            warn("Ket noi mang cuc bo toi %s:%d loi (%s) — web UI co the "
-                 "chua nghe o 0.0.0.0" % (ip, webui_port, e))
-    if ok_any:
-        log("Da gui yeu cau truy cap mang cuc bo toi %s — neu thay popup "
-            "'Cho phep a-Shell mini...' thi bam CHO PHEP" % ip)
+        warn("Kich hoat popup Mang cuc bo loi: %s" % e)
+        sent = False
+    if sent:
+        log("Da gui goi kich hoat Mang cuc bo — neu thay popup "
+            "'Cho phep a-Shell mini...' thi bam CHO PHEP")
     else:
-        warn("Khong tao duoc luu luong mang cuc bo nao toi %s — neu khong "
+        warn("Khong gui duoc goi kich hoat Mang cuc bo — neu khong "
              "thay popup, quyen co the da bi TU CHOI tu truoc: iOS chi hoi "
              "1 lan, mo Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo "
-             "> bat a-Shell roi chay lai" % ip)
-    return ok_any
+             "> bat a-Shell roi chay lai")
+    return sent
 
 
 def _self_test_check_localdev():
@@ -279,22 +266,30 @@ def selftest():
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
     assert sb_webui._self_test() == 0
-    print("  ✓ Web UI v10.0: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau + set_paired (ghep xong xoa PIN khoi trang, an the PIN + nut Pair, /api/status tra pin='' + paired=true) + chi so buoc moi (2 Pair-Setup, 3 Pair-Verify/TLS, 4 UDID, 5 Apple ID, 6 chung chi, 7 ky+cai) + goi y 30 giay khong co M1 + canh bao may tam khong phan hoi sau nhieu lan M3 that bai OK")
+    print("  ✓ Web UI v11.0: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau + set_paired (ghep xong xoa PIN khoi trang, an the PIN + nut Pair, /api/status tra pin='' + paired=true) + chi so buoc moi (2 Pair-Setup, 3 Pair-Verify/TLS, 4 UDID, 5 Apple ID, 6 chung chi, 7 ky+cai) + goi y 30 giay khong co M1 + canh bao may tam khong phan hoi sau nhieu lan M3 that bai OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
-    print("  ✓ mDNS unicast v7 + v8.8 (ten host doi theo identity + bc-subnet + duong loi tat vinh vien + nhip 1s/3s + query kich hoat Local Network) OK")
+    print("  ✓ mDNS unicast v11.0: ten host doi theo identity + bc-subnet (BO IPv6, chua chung minh) + duong loi tat vinh vien + nhip 1s/3s + QUANG BA MU 3 duong khong doi query + goi cau hoi _remotepairing kich hoat Local Network + sent_once + khoi dong lai cung identity OK")
     assert sb_keepalive._self_test() == 0
-    print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
+    print("  ✓ keepalive v11.0: PiP HTML + watchdog + burst + suspend hook (gap > 3.5 giay thi tao lai socket) OK — BO afplay (a-Shell khong co), chi giu <audio> WAV im lang")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v10.0: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 thu CA 16 bien the SRP (u/K/M pad/toi thieu x H(g) dang g1/g384, ghi ten bien the khop) + M3 sai proof gui M4 loi + PIN moi + DOI TO HOP SRP o M1 ke ('Pair-Setup' x k=g1/g384 roi UUID host x k=g1/g384) + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file + M5 thu 3 material chu ky (spec/host_pub/cu), sai thi CHI WARN + TIEP TUC luu file nhu v9.7 (HOI QUY v9.8) + dem tong M3 that bai + lich su to hop SRP + ghi thoi diem quang ba/M1 + set_paired cap nhat web/PiP ngay khi ghep xong OK")
+    print("  ✓ Pair-Setup host v11.0: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 chi thu DANG DUY NHAT siboot-single (k=g384, dinh danh luon Pair-Setup) + M3 sai proof gui M4 loi + PIN moi + DOI TO HOP o M1 ke chi giua k=g384/g1 (khong xoay UUID) + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file + M5 thu 3 material chu ky (spec/host_pub/cu), sai thi CHI WARN + TIEP TUC luu file nhu v9.7 (HOI QUY v9.8) + dem tong M3 that bai + lich su to hop SRP + ghi thoi diem quang ba/M1 + set_paired cap nhat web/PiP ngay khi ghep xong OK")
     assert sb_rppairing._self_test() == 0
-    print("  ✓ RPPairing v10.0: X25519/HKDF/SRP-3072 (N safe prime)/OPack + rppairing_lockdown tu chay tiep sau Pair-Setup (cap nhat buoc 2->3 tren web, khong doi nut bam) + TU KHOI PHUC stale-pairing (phan loai loi Pair-Verify stale/vpn/other + sao luu + xoa file cu + quay lai Pair-Setup, toi da 3 lan) + QUANG BA LAI VO HAN khi Pair-Setup that bai (khong dung sau 2 lan nhu v9.9) OK")
+    print("  ✓ RPPairing v11.0: chi quet cong 49152-49156 (BO quet 49152-65535) + X25519/HKDF/SRP-3072 (N safe prime)/OPack + rppairing_lockdown tu chay tiep sau Pair-Setup (cap nhat buoc 2->3 tren web, khong doi nut bam) + TU KHOI PHUC stale-pairing (phan loai loi Pair-Verify stale/vpn/other + sao luu + xoa file cu + quay lai Pair-Setup, toi da 3 lan) + QUANG BA LAI VO HAN khi Pair-Setup that bai (khong dung sau 2 lan nhu v9.9) OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
-    import sb_mockdevice
-    assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v10.0: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang padded/min-u/H(g)-g384 (host thu 16 bien the) + M3 voi k=g384 va dinh danh UUID (host doi to hop SRP qua cac lan Pair) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + TRON LUONG Pair-Setup -> Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType (MockRPPairingServer) + M5 dang host_pub van khop + M5 chu ky SAI thi CHI WARN + van luu file (hoi quy v9.7) + STALE PAIRING tu khoi phuc (file cu -> Broken pipe -> sao luu + xoa -> Pair-Setup moi -> tron luong toi QueryType) + M5 LA + STALE van tron luong toi QueryType + GHEP LAI SAU KHI HUY (2 lan Pair-Setup lien tiep, identity + ten host + PIN moi) + VPN TAT bao ro 'LocalDevVPN chua bat', KHONG xoa file + --diag OK")
+    # v11.0: mock CHI CO TRONG REPO, KHONG SHIP trong goi cai (install.sh
+    # khong tai sb_mockdevice.py) — tren may khach thi BO QUA phan nay
+    # thay vi crash ImportError; chay --selftest tu repo thi van du.
+    try:
+        import sb_mockdevice
+    except ImportError:
+        print("  - Mock iPhone: BO QUA (sb_mockdevice.py chi co trong repo, khong ship trong goi cai)")
+        sb_mockdevice = None
+    if sb_mockdevice is not None:
+        assert sb_mockdevice._self_test() == 0
+        print("  ✓ Mock iPhone nghiem ngat v11.0 (CHI TRONG REPO, KHONG SHIP TRONG GOI CAI): full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang duy nhat khop ngay lan 1 (k=g384) + M3 dang padded/min-u/H(g)-g384 bi TU CHOI (test am) + dinh danh UUID khong bao gio duoc thu (chi doi k g384<->g1) + GHEP LAI 2 lan deu khop ngay lan dau + KHOI PHUC SAU KHI NGU (advertiser restart cung identity + listener tao lai cung cong + phien Pair giua chung van xong) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + TRON LUONG Pair-Setup -> Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType (MockRPPairingServer) + M5 dang host_pub van khop + M5 chu ky SAI thi CHI WARN + van luu file (hoi quy v9.7) + STALE PAIRING tu khoi phuc (file cu -> Broken pipe -> sao luu + xoa -> Pair-Setup moi -> tron luong toi QueryType) + M5 LA + STALE van tron luong toi QueryType + GHEP LAI SAU KHI HUY (2 lan Pair-Setup lien tiep, identity + ten host + PIN moi) + VPN TAT bao ro 'LocalDevVPN chua bat', KHONG xoa file + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -461,12 +456,20 @@ def _run_flow(ipa_path, check_only, webui):
 
 def main():
     args = sys.argv[1:]
+    # v11.0: --debug bat che do debug goi tin (in hex + JSON day du ra
+    # man hinh); mac dinh TAT — luong khach chi log 1 dong moi buoc,
+    # hex day du chi ghi ra file pairing.log.
+    if "--debug" in args or os.environ.get("SIGNBOOT_DEBUG") == "1":
+        from sb_common import set_debug_packet_log
+        set_debug_packet_log(True)
+        print("signboot: che do --debug BAT — man hinh se in them hex goi tin (mac dinh TAT)")
     if "--help" in args or "-h" in args:
         print("signboot %s — cai %s (%s) lan dau, bang Apple ID cua chinh ban." % (SIGNBOOT_VERSION, TARGET_APP_NAME, TARGET_BUNDLE_ID))
         print("Dung: python3 signboot.py [--cli | --check | --selftest | --diag | --ipa <duong-dan-IPA>]")
         print("Mac dinh (v8): mo giao dien web tieng Viet o http://127.0.0.1:18080/")
         print("  --cli: chay luong terminal cu (go lenh trong a-Shell, debug).")
         print("  --diag: chan doan handshake+M1+M2 vs mock iPhone nghiem ngat (khong can may that).")
+        print("  --debug: in them hex goi tin + JSON day du ra man hinh (mac dinh chi log 1 dong moi buoc, hex chi ghi ra file pairing.log).")
         print("Can: iOS 27+, Wi-Fi, LocalDevVPN da Connect, a-Shell/a-Shell mini, Apple ID PHU.")
         print("Va: a-Shell duoc cap quyen Local Network (Cai dat > Mang cuc bo).")
         return 0
@@ -475,7 +478,13 @@ def main():
         return 0
     if "--diag" in args:
         # v8.7: chi chay handshake+M1+M2 vs mock, khong can may that.
-        from sb_mockdevice import run_diag
+        # v11.0: mock chi co trong repo — tren may khach (goi cai
+        # khong co sb_mockdevice.py) thi bao ro thay vi crash.
+        try:
+            from sb_mockdevice import run_diag
+        except ImportError:
+            print("Chan doan (mock) chi co trong repo — goi cai tren may nay khong co sb_mockdevice.py.")
+            return 2
         return run_diag()
 
     print("signboot %s — cai %s lan dau (chi 1 app nay, khong cai app khac)" % (SIGNBOOT_VERSION, TARGET_APP_NAME))

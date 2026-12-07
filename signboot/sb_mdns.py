@@ -110,6 +110,39 @@ def detect_wifi_ip():
     return None
 
 
+def send_local_network_trigger(ip=None):
+    """v11.0 — KICH HOAT POPUP MANG CUC BO (theo siboot): gui DUNG 1
+    goi cau hoi mDNS (PTR _remotepairing._tcp.local) bang UDP toi IP
+    Wi-Fi cua chinh may, cong 5353, TRUOC KHI ghep noi lan dau. Chi
+    can luu luong mang cuc bo THAT la iOS hien hop thoai "Cho phep
+    a-Shell tim cac thiet bi tren mang cuc bo?". Gọi ham nay o dau
+    luong chinh (signboot.py) truoc khi quang ba, va MDNSAdvertiser
+    cung goi lai o start() — gui 2 lan cung khong sao (iOS chi hoi
+    1 lan duy nhat). Tra True neu gui duoc, False neu khong co IP
+    Wi-Fi hoac gui loi. Neu quyen da bi TU CHOI tu truoc thi iOS
+    khong hien popup lai — phai bat tay trong Cai dat > Quyen rieng
+    tu & Bao mat > Mang cuc bo > bat a-Shell (trang web da huong dan
+    san)."""
+    ip = ip or detect_wifi_ip()
+    if not ip:
+        warn("mDNS: khong biet IP Wi-Fi — khong gui duoc goi kich hoat Mang cuc bo")
+        return False
+    try:
+        q = struct.pack(">HHHHHH", 0x0000, 0x0000, 1, 0, 0, 0)
+        q += _encode_name("_remotepairing._tcp.local") + struct.pack(">HH", 12, 1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.sendto(q, (ip, MDNS_PORT))
+        finally:
+            s.close()
+        log("mDNS: da gui 1 goi cau hoi kich hoat Mang cuc bo toi %s:5353 "
+            "(PTR _remotepairing._tcp.local — de iOS hoi cap quyen cho a-Shell)" % ip)
+        return True
+    except Exception as e:
+        warn("mDNS: gui goi kich hoat Mang cuc bo loi: %s" % e)
+        return False
+
+
 def browse_local_network(timeout=2.0):
     """v9.6 — BONJOUR BROWSE THAT de kich hoat popup quyen Mang cuc bo.
     Gui 1 query PTR cho _services._dns-sd._udp.local (danh sach dich
@@ -238,24 +271,10 @@ def _wifi_netmask(ip):
     return None
 
 
-def local_ipv6_addresses():
-    """Liet ke dia chi IPv6 cua may. Tra list (addr, scope_id).
-    Dung getaddrinfo tren hostname; loai ::1. Link-local (fe80::) giu
-    scope_id de sendto duoc. Khong tim duoc thi tra []."""
-    out, seen = [], set()
-    try:
-        infos = socket.getaddrinfo(socket.gethostname(), MDNS_PORT,
-                                   socket.AF_INET6, socket.SOCK_DGRAM)
-    except Exception:
-        return []
-    for _fam, _typ, _proto, _canon, sockaddr in infos:
-        addr = sockaddr[0]
-        scope = sockaddr[3] if len(sockaddr) > 3 else 0
-        if addr == "::1" or addr in seen:
-            continue
-        seen.add(addr)
-        out.append((addr, scope))
-    return out
+# v11.0 — DA BO local_ipv6_addresses: dich IPv6 la duong chua chung
+# minh (a-Shell gui multicast IPv6 gap Errno 65 o v6.1; quang ba unicast
+# IPv6 chua bao gio duoc may that nghe thay) — chi giu unicast Wi-Fi +
+# broadcast subnet, 2 duong da chung minh o v7.7/v10.0.
 
 
 def _encode_name(name):
@@ -475,7 +494,13 @@ class MDNSAdvertiser:
     """Quang ba mDNS UNICAST lap lai moi 1 giay cho den khi stop() duoc goi.
     Chay tren thread rieng, khong chan luong chinh.
     v7: KHONG multicast — chi gui unicast UDP toi: IP Wi-Fi cua may,
-    broadcast subnet, moi dia chi IPv6. Moi dich ghi log RIENG."""
+    broadcast subnet, moi dia chi IPv6. Moi dich ghi log RIENG.
+    v11.0 — QUANG BA MU (theo siboot): goi quang ba duoc GUI NGAY lap
+    tuc o moi chu ky, KHONG doi nghe duoc query truoc — query chi la
+    kich hoat phu (de tra loi unicast thang), khong phai dieu kien de
+    quang ba. sent_once = da gui thanh cong it nhat 1 goi (bang chung
+    luu luong Mang cuc bo that su chay — neu False mai thi quyen Mang
+    cuc bo co the da bi tu choi)."""
     def __init__(self, service_instance, host_name, port, txt_records, host_ip=None):
         self.host_ip = host_ip or detect_wifi_ip()
         self._instance = service_instance
@@ -492,6 +517,7 @@ class MDNSAdvertiser:
         self._sock = None  # v7.6: 1 socket duy nhat bind 0.0.0.0:5353, dung chung cho nghe + gui
         self._dead_dests = set()  # v8.7: dich nao loi thi tat vinh vien, khong spam
         self.send_count = 0
+        self.sent_once = False  # v11.0: da gui thanh cong it nhat 1 goi chua
         self.queries_received = 0  # v7.7: so query mDNS da nhan duoc
         self.responses_sent = 0    # v7.7: so tra loi query da gui duoc
         self.destinations = self._compute_destinations()
@@ -527,11 +553,12 @@ class MDNSAdvertiser:
             self.goodbye_packet = pkt
 
     def _compute_destinations(self):
-        """List cac dich unicast: ('v4', ip) / ('v6', addr, scope).
-        v8.7 (BariStore muc 4): CA 3 duong — uni-wifi + bc-subnet +
-        uni6, cung 1 ten + 1 identity + cung 1 goi tin. Broadcast
-        subnet duoc them lai (v7.7 xoa vi Errno 13 moi giay — co the
-        do socket khong bat SO_BROADCAST); neu duong nao loi thi
+        """List cac dich unicast: ('v4', ip) — CHI 2 duong IPv4.
+        v11.0: bo dich IPv6 (chua chung minh, xem ghi chu o dau file) —
+        chi giu unicast Wi-Fi + broadcast subnet, 2 duong da chung
+        minh o v7.7/v10.0, cung 1 ten + 1 identity + cung 1 goi tin.
+        Broadcast subnet duoc them lai (v7.7 xoa vi Errno 13 moi giay —
+        co the do socket khong bat SO_BROADCAST); neu duong nao loi thi
         _send_once se tat no vinh vien trong lan chay nay (ghi log
         1 lan), khong spam, khong lam dung cac duong khac."""
         dests = []
@@ -543,14 +570,11 @@ class MDNSAdvertiser:
                 bcast = None
             if bcast and bcast != self.host_ip:
                 dests.append(("v4", bcast))
-        for addr, scope in local_ipv6_addresses():
-            dests.append(("v6", addr, scope))
         return dests
 
     def _dest_label(self, d):
-        if d[0] == "v4":
-            return "%s:5353" % d[1]
-        return "[%s%%%d]:5353" % (d[1], d[2])
+        # v11.0: chi con dich IPv4 ('v4', ip) — khong con ('v6', ...).
+        return "%s:5353" % d[1]
 
     def _send_once(self, packet):
         """Gui 1 goi tin toi MOI dich, ghi log rieng tung dich.
@@ -579,22 +603,18 @@ class MDNSAdvertiser:
             if d in self._dead_dests:
                 continue
             try:
+                # v11.0: chi con dich IPv4 — gui don gian tu socket
+                # chung (da bind 0.0.0.0:5353) hoac socket tam co
+                # SO_BROADCAST; khong con nhanh IPv6 nao.
                 if self._sock is not None:
-                    if d[0] == "v4":
-                        self._sock.sendto(packet, (d[1], MDNS_PORT))
-                    else:
-                        self._sock.sendto(packet, (d[1], MDNS_PORT, 0, d[2]))
-                elif d[0] == "v4":
+                    self._sock.sendto(packet, (d[1], MDNS_PORT))
+                else:
                     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                     try:
                         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                         s.sendto(packet, (d[1], MDNS_PORT))
                     finally:
                         s.close()
-                else:
-                    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-                    s.sendto(packet, (d[1], MDNS_PORT, 0, d[2]))
-                    s.close()
                 ok_n += 1
                 if self.send_count == 0:
                     log("mDNS unicast: da gui toi %s (tu port 5353: %s)"
@@ -605,6 +625,8 @@ class MDNSAdvertiser:
                 warn("mDNS unicast: KHONG gui duoc toi %s: %s — tat duong "
                      "nay cho lan chay nay, cac duong khac van chay"
                      % (self._dest_label(d), e))
+        if ok_n > 0:
+            self.sent_once = True  # v11.0: bang chung luu luong that
         return ok_n
 
     def _reply_to_query(self, data, addr):
@@ -668,26 +690,12 @@ class MDNSAdvertiser:
         """v8.8 (theo siboot/BariStore): gui 1 goi query mDNS toi IP
         Wi-Fi cua chinh may TRUOC KHI ghep noi lan dau — de iOS hien
         hop thoai cap quyen Local Network cho a-Shell trong luc a-Shell
-        dang o truoc man hinh. Neu 20 giay sau van khong co query nao
-        toi, kha nang quyen Local Network da bi tu choi. Khong bao gio
-        lam crash: that bai thi chi ghi log."""
-        try:
-            q = struct.pack(">HHHHHH", 0x0000, 0x0000, 1, 0, 0, 0)
-            q += _encode_name(SERVICE_TYPE) + struct.pack(">HH", 12, 1)
-            if self._sock is not None:
-                self._sock.sendto(q, (self.host_ip, MDNS_PORT))
-            else:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                try:
-                    s.sendto(q, (self.host_ip, MDNS_PORT))
-                finally:
-                    s.close()
-            log("mDNS: da gui 1 query kich hoat Local Network toi %s:5353 "
-                "(de iOS hoi cap quyen Mang cuc bo cho a-Shell)" % self.host_ip)
-            return True
-        except Exception as e:
-            warn("mDNS: gui query kich hoat Local Network loi: %s" % e)
-            return False
+        dang o truoc man hinh. v11.0: uy thac cho ham dung chung
+        send_local_network_trigger() (PTR _remotepairing._tcp.local).
+        Neu 20 giay sau van khong co query nao toi, kha nang quyen
+        Local Network da bi tu choi. Khong bao gio lam crash: that bai
+        thi chi ghi log."""
+        return send_local_network_trigger(self.host_ip)
 
     def burst(self, times=3):
         """Gui gap `times` lan lien nhau (dung khi vua quay ve a-Shell)."""
@@ -696,6 +704,33 @@ class MDNSAdvertiser:
             self._send_once(self.packet)
             self.send_count += 1
             time.sleep(0.2)
+
+    def set_port(self, new_port):
+        """v11.0 — doi cong listener sau khi tao lai listener (cong cu
+        bi chiem): dung lai goi quang ba + goodbye voi SRV port moi.
+        Quang ba chu ky ke se dung cong moi ngay."""
+        if new_port == self.port:
+            return
+        log("mDNS: doi cong quang ba %d -> %d (listener tao lai sau khi tam dung)"
+            % (self.port, new_port))
+        self.port = new_port
+        self._refresh_packet()
+        self._refresh_goodbye()
+
+    def restart_same_identity(self):
+        """v11.0 — KHOI PHUC SAU KHI NGU (theo siboot): tao lai TOAN BO
+        socket mDNS (thread + socket 5353) nhung GIU NGUYEN identity,
+        ten host, cong listener va TXT — may van nhan ra cung 1 host,
+        khong can Pair lai tu dau. Khong gui goodbye (cung identity —
+        goodbye se lam iOS xoa muc Pair roi hien lai, nhap nhay khong
+        can thiet). Luong moi bat dau lai nhip 1 giay trong 30 giay dau
+        (nhu lan chay moi) roi 3 giay."""
+        log("mDNS: khoi dong lai quang ba VOI NGUYEN identity (%s, cong %d) "
+            "sau khi a-Shell bi tam dung" % (self._host_name, self.port))
+        self.stop(send_goodbye=False)
+        self._dead_dests = set()
+        self.start()
+        self.burst(3)
 
     def is_alive(self):
         """Keepalive watchdog: thread quang ba con chay khong?"""
@@ -770,11 +805,15 @@ class MDNSAdvertiser:
             _started_at = time.time()
             _warned_no_query_20s = False
             while not self._stop.is_set():
+                # v11.0 — QUANG BA MU: gui NGAY o dau moi chu ky, KHONG
+                # doi nghe duoc query truoc (siboot cung gui mu — iOS
+                # nhan goi tra loi khi cau hoi browse cua no dang mo).
                 self._refresh_packet()  # v10.0: ban ghi A luon la IP hien tai
                 self._send_once(self.packet)
                 self.send_count += 1
                 # Trong 1 chu ky: nghe query (neu co listener) roi tra
-                # loi unicast thang toi nguoi hoi, TU port 5353.
+                # loi unicast thang toi nguoi hoi, TU port 5353. Nghe
+                # query CHI LA PHU — quang ba van chay du khong co query nao.
                 _cycle = 1.0 if (time.time() - _started_at) < 30.0 else 3.0
                 deadline = time.time() + _cycle
                 while time.time() < deadline and not self._stop.is_set():
@@ -828,14 +867,17 @@ class MDNSAdvertiser:
         log("mDNS v7.7: dang quang ba unicast %s (moi 1 giay, IP Wi-Fi: %s) toi: %s"
             % (SERVICE_TYPE, self.host_ip or "khong biet", dests))
 
-    def stop(self):
+    def stop(self, send_goodbye=True):
         # v10.0 — gui goodbye TRUOC khi dung thread: luc nay self._sock
         # (bind 0.0.0.0:5353) van con song nen goodbye di TU port 5353,
         # iOS moi nhan va xoa muc Pair cu. Truoc day stop() join thread
         # truoc (thread tu dat self._sock=None khi thoat) roi moi gui
         # goodbye bang socket tam tu port ngau nhien — iOS bo qua, muc
         # Pair cu sot lai, user bam vao thi xoay mai.
-        if self.destinations:
+        # v11.0 — send_goodbye=False khi khoi dong lai VOI NGUYEN
+        # identity sau khi tam dung (restart_same_identity): khong xoa
+        # muc Pair cua chinh minh.
+        if send_goodbye and self.destinations:
             try:
                 self._refresh_goodbye()
                 for _i in range(2):
@@ -953,8 +995,9 @@ def _self_test():
     assert "IP_ADD_MEMBERSHIP" in code, "v8.2 phai join 224.0.0.251 de nghe query"
     assert "IP_MULTICAST_IF" not in code
     assert "ff02::fb" not in code
-    # Gui van chi unicast: khong co dich nao la multicast/broadcast.
-    assert not any(d[0] not in ("v4", "v6") for d in adv.destinations)
+    # Gui van chi unicast IPv4: khong co dich nao la multicast/broadcast/IPv6.
+    # v11.0: chi con dich ('v4', ip) — unicast Wi-Fi + broadcast subnet.
+    assert all(d[0] == "v4" for d in adv.destinations) and len(adv.destinations) >= 1
     # v7.6 — giai nguoc goi tin: 5 ban ghi answer (gom PTR _services),
     # SRV port == port listener, ban ghi A == IP Wi-Fi.
     _id, _fl, _qd, an, _ns, ar = struct.unpack(">HHHHHH", pkt[:12])

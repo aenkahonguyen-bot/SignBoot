@@ -15,12 +15,16 @@
 #       api/ping — truy cap mang cuc bo TU TRINH DUYET (WKWebView) la
 #       cach iOS hien popup xin quyen cho app chu (a-Shell mini), dung
 #       nhu siboot chuan bi qua trinh duyet.
-#   (3) The "BUOC 0 — Cho phep mang cuc bo" hien dau trang: huong dan
-#       to "Bam CHO PHEP o popup mang cuc bo, roi moi bam Pair" + nut
-#       "Da cho phep — Bat dau ghep noi"; luong chinh CHO nut nay
-#       (toi da 300 giay, het gio thi canh bao roi chay tiep — quyen
-#       co the da duoc cap tu truoc). Neu khong thay popup: huong dan
-#       vao Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell.
+#   (3) The xin quyen gon nhe o dau trang: 2 dong ngan + 1 nut lon
+#       "Bat dau ghep noi"; luong chinh CHO nut nay (toi da 300 giay,
+#       het gio thi canh bao roi chay tiep — quyen co the da duoc cap
+#       tu truoc). Neu khong thay popup: 1 dong huong dan vao Cai dat
+#       > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell.
+#       v11.0 (web gon): nut nay cung bat PiP + am thanh im lang
+#       trong cung 1 lan bam (xem enterPipOnce) — khong con nut PiP
+#       rieng; canvas/video/audio nam NGOAI the (khong trong the PIN
+#       display:none) de PiP mo duoc ngay tu lan bam dau, truoc ca
+#       khi co PIN.
 #   LUU Y THANH THAT: bind 0.0.0.0 nghia la trang web + file pairing.log
 #   (chi co salt/B cong khai cua phien SRP, KHONG co PIN/mat khau) mo
 #   duoc tu cac may khac tren CUNG Wi-Fi trong luc tool chay; server
@@ -58,10 +62,8 @@
 #   moi duong thoat do: client dong dot ngot KHONG BAO GIO duoc phep
 #   in traceback, KHONG BAO GIO duoc phep dung server hay luong ghep noi.
 #
-# v8.7: them nut "Chay chan doan (mock)" + /api/diag — chay rieng
-# handshake + M1 + M2 giua host that va mock iPhone nghiem ngat
-# (sb_mockdevice.run_diag), ket qua hien o the <pre id="diag">, de lan
-# toi may that loi thi so sanh voi lan chay local da biet dung nay.
+# v11.0: DA BO nut "Chay chan doan (mock)" + /api/diag — mock iPhone
+# chi co trong repo, khong ship trong goi cai cho khach.
 #
 # 100% code cua SignDev, viet moi tu dau. Chi dung Python stdlib
 # (http.server, khong them thu vien nao). Server nghe 0.0.0.0 tu v9.4
@@ -70,10 +72,14 @@
 #
 # Luong: signboot.py khoi dong server o thread rieng, tu mo trang web
 # trong trinh duyet noi bo a-Shell, roi chay 7 buoc o thread chinh.
-# Trang web hien: tien do 1/7..7/7, log truc tiep, ma PIN 6 so TO,
-# nut PiP (canvas captureStream — cua so PiP hien luon ma PIN),
-# va cac form chi hien khi toi buoc can: Apple ID, ma 2FA, mat khau P12,
-# UDID, duong dan IPA, nut "Tiep tuc".
+# v11.0 (web GON): trang chi hien — 1 nut lon "Bat dau ghep noi",
+# chi so 7 buoc + 1 dong trang thai, ma PIN 6 so TO khi co PIN, va
+# cac form CHI hien khi toi buoc can: Apple ID (buoc 5), ma 2FA, mat
+# khau P12, UDID, duong dan IPA. Khong con: nut xac nhan Pair, nut
+# tai log, the chan doan, doan van dai. Log 1 dong/buoc nam trong muc
+# "Nhat ky" dong san (collapsed); log goi tin day du chi co trong
+# file pairing.log (tai qua /api/pairing-log). PiP: canvas 1280x720
+# captureStream(15), mo ngay trong lan bam nut dau tien.
 #
 # BAO MAT: mat khau Apple ID / ma 2FA / mat khau P12 CHI giu trong bo
 # nho de dang nhap voi Apple, KHONG BAO GIO ghi log, KHONG ghi file,
@@ -130,7 +136,6 @@ class WebUIState:
         self.need_p12 = False
         self.need_udid = False
         self.need_ipa = False
-        self.need_pair_confirm = False
         self.need_continue = False
         self.done = False
         self.error = ""
@@ -139,7 +144,6 @@ class WebUIState:
         # thay gi nua, PiP van hien PIN cu 223707 mai).
         self.paired = False
         self.device_info = ""
-        self.diag_result = ""  # v8.7: ket qua lan chay chan doan gan nhat
         self.url = ""
         self.wifi_ip = ""  # v9.4: IP Wi-Fi cua may (de trang fetch toi, kich hoat popup quyen Mang cuc bo)
         self.port = WEBUI_PORT
@@ -164,7 +168,6 @@ class WebUIState:
         self._p12_event = threading.Event()
         self._udid_event = threading.Event()
         self._ipa_event = threading.Event()
-        self._pair_event = threading.Event()
         self._continue_event = threading.Event()
         self._apple_email = ""
         self._apple_password = ""
@@ -213,11 +216,6 @@ class WebUIState:
     def set_device_info(self, text):
         with self._lock:
             self.device_info = str(text or "")
-
-    def set_diag(self, text):
-        """v8.7: luu ket qua chan doan (chuoi nhieu dong) de web hien."""
-        with self._lock:
-            self.diag_result = str(text or "")
 
     def set_wifi_ip(self, ip):
         """v9.4: luu IP Wi-Fi de trang web fetch toi kich hoat popup
@@ -285,7 +283,6 @@ class WebUIState:
                 "need_appleid": self.need_appleid, "need_2fa": self.need_2fa,
                 "need_p12": self.need_p12, "need_udid": self.need_udid,
                 "need_ipa": self.need_ipa,
-                "need_pair_confirm": self.need_pair_confirm,
                 "need_continue": self.need_continue,
                 "need_permission": self.need_permission,
                 "paired": self.paired,  # v9.8: Pair-Setup da xong
@@ -297,7 +294,6 @@ class WebUIState:
                 "setup_attempts": self.setup_attempts,  # v10.0: so lan Pair-Setup da thu
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
-                "diag": self.diag_result,
             }
 
     # ---------- cho form tu trang web (thread chay 7 buoc doi) ----------
@@ -390,19 +386,6 @@ class WebUIState:
             self._ipa_path = str(path or "").strip()
             self._ipa_event.set()
 
-    def wait_pair_confirm(self, timeout=300):
-        with self._lock:
-            self.need_pair_confirm = True
-            self._pair_event.clear()
-        ok = self._pair_event.wait(timeout)
-        with self._lock:
-            self.need_pair_confirm = False
-        return ok
-
-    def submit_pair_confirm(self):
-        with self._lock:
-            self._pair_event.set()
-
     def wait_continue(self, timeout=900):
         with self._lock:
             self.need_continue = True
@@ -480,14 +463,19 @@ input:focus{border-color:#015C92}
 .note{font-size:13px;color:#2D82B5;line-height:1.5}
 .err{background:#fde8e8;color:#a11;border-radius:14px;padding:12px;font-weight:700}
 .okbox{background:#e6f7ec;color:#146c2e;border-radius:14px;padding:12px;font-weight:700}
-video{width:100%;max-width:320px;background:#015C92;border-radius:14px;display:block;margin:0 auto}
+button.linklike{width:auto;background:none;color:#BCE6FF;border:none;font-size:13px;font-weight:400;padding:4px 8px;margin-top:6px;text-decoration:underline}
+details{max-width:560px;margin:0 auto 14px;background:#fff;border-radius:20px;box-shadow:0 6px 24px rgba(1,92,146,.14);padding:14px 18px}
+details summary{font-weight:700;color:#015C92;cursor:pointer;font-size:15px}
+details pre{margin-top:10px}
 pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
   background:#0b2a3d;color:#BCE6FF;border-radius:14px;padding:12px;
   max-height:260px;overflow:auto;margin:0}
 .hidden{display:none}
-.warn{background:#fff4d6;color:#7a5200;border-radius:14px;padding:12px;font-size:14px;line-height:1.5}
 </style></head>
 <body>
+<canvas id="c" width="1280" height="720" style="display:none"></canvas>
+<video id="v" muted loop playsinline style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video>
+<audio id="sil" loop></audio>
 <div class="card"><h1>SignBoot — Cài SignDev</h1>
 <p class="sub">Chạy 1 lệnh là xong • Dùng Apple ID phụ • Mật khẩu chỉ gửi cho Apple</p>
 <div class="bar"><i id="bar" style="width:0%"></i></div>
@@ -497,43 +485,31 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 </div>
 
 <div class="card" id="permcard">
-<h1 style="font-size:19px">BƯỚC 0 — Cho phép mạng cục bộ</h1>
-<p class="note">SignBoot cần quyền <b>Mạng cục bộ</b> thì iPhone mới ghép nối được. Trang này vừa gửi 1 yêu cầu tới địa chỉ Wi-Fi của máy để iOS hiện popup xin quyền.</p>
 <p class="note" id="permstatus">Đang gửi yêu cầu mạng cục bộ…</p>
-<p class="note" id="lanstatus"></p>
-<p class="note"><b>Nếu thấy popup “Cho phép 'a-Shell mini' tìm các thiết bị trên mạng cục bộ?” thì bấm <span style="color:#015C92">CHO PHÉP</span>.</b></p>
-<p class="warn"><b>Chú ý — iOS chỉ hỏi 1 lần:</b> nếu trước đây bạn đã bấm <b>TỪ CHỐI</b> thì popup sẽ <b>KHÔNG bao giờ hiện lại nữa</b>, dù chạy tool bao nhiêu lần. Lúc đó phải bật tay: <b>Cài đặt &gt; Quyền riêng tư &amp; Bảo mật &gt; Mạng cục bộ &gt; bật a-Shell lên</b>, rồi quay lại đây bấm nút dưới.</p>
-<button id="permbtn" type="button">Đã cho phép — Bắt đầu ghép nối</button>
+<p class="note">Thấy popup “Cho phép a-Shell…” thì bấm <b>CHO PHÉP</b>. iOS chỉ hỏi 1 lần — đã bấm <b>TỪ CHỐI</b> thì bật tay: Cài đặt &gt; Mạng cục bộ &gt; a-Shell.</p>
+<button id="permbtn" type="button">Bắt đầu ghép nối</button>
 </div>
 
-<div class="card pin" id="pincard">
+<div class="card pin hidden" id="pincard">
 <div class="lbl">MÃ PIN GHÉP NỐI</div>
 <div class="num" id="pin">------</div>
-<div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
+<div class="hint">Cài đặt &gt; Chế độ nhà phát triển &gt; “Pair with signboot” — nhập mật khẩu máy rồi nhập mã này.</div>
 <div class="hint" id="pairhint" style="color:#B3261E;font-weight:bold"></div>
-<canvas id="c" width="320" height="180" style="display:none"></canvas>
-<video id="v" muted loop playsinline style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
-<audio id="sil" loop></audio>
-<button id="pip" type="button">Bật Picture-in-Picture</button>
-<p class="hint" id="pipmsg">Bấm nút này 1 lần để cửa sổ PiP hiện mã PIN nổi trên Cài đặt.</p>
+<button id="pip" type="button" class="linklike">Bật lại PiP</button>
+<p class="hint" id="pipmsg">Picture-in-Picture tự bật khi bấm “Bắt đầu ghép nối”.</p>
 </div>
 
-<div class="card hidden" id="paircard">
-<h1 style="font-size:19px">Đã bấm “Pair” trong Cài đặt chưa?</h1>
-<p class="note">Nếu bạn đã bấm “Pair with signboot” trong Cài đặt, đã nhập mật khẩu máy rồi nhập mã PIN, thì bấm nút dưới để SignBoot chạy tiếp.</p>
-<button id="pairbtn" type="button">Tôi đã bấm Pair xong — Chạy tiếp</button>
-</div>
 
 <div class="card hidden" id="continuecard">
 <h1 style="font-size:19px">Chưa nối được iPhone</h1>
-<p class="note">Hãy kiểm tra: LocalDevVPN đã Connect chưa, Wi-Fi đang bật không, a-Shell đã được cấp quyền Mạng cục bộ chưa. Muốn thử tiếp dù chưa nối được không?</p>
+<p class="note">Kiểm tra VPN / Wi-Fi / quyền Mạng cục bộ rồi thử tiếp?</p>
 <button id="yesbtn" type="button">Thử tiếp</button>
 <button id="nobtn" type="button" class="ghost">Dừng lại</button>
 </div>
 
 <div class="card hidden" id="applecard">
 <h1 style="font-size:19px">Đăng nhập Apple ID</h1>
-<p class="note">Nên dùng <b>Apple ID phụ</b>, không dùng Apple ID chính của SideStore. Mật khẩu chỉ gửi cho Apple, không lưu lại.</p>
+<p class="note">Dùng Apple ID phụ. Mật khẩu chỉ gửi cho Apple.</p>
 <label for="email">Email Apple ID</label>
 <input id="email" type="email" placeholder="vidu@icloud.com" autocomplete="username">
 <label for="pw">Mật khẩu Apple ID</label>
@@ -544,7 +520,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 
 <div class="card hidden" id="facard">
 <h1 style="font-size:19px">Nhập mã xác thực 2FA</h1>
-<p class="note">Apple vừa gửi mã 6 số về thiết bị tin cậy hoặc tin nhắn SMS tới số điện thoại của Apple ID đó. Nhập mã vào đây.</p>
+<p class="note">Apple vừa gửi mã 6 số — nhập vào đây.</p>
 <label for="code">Mã 2FA (6 số)</label>
 <input id="code" type="text" inputmode="numeric" maxlength="6" placeholder="123456">
 <button id="fabtn" type="button">Xác nhận mã</button>
@@ -552,7 +528,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 
 <div class="card hidden" id="p12card">
 <h1 style="font-size:19px">Đặt mật khẩu cho file P12</h1>
-<p class="note">File P12 dùng để SignDev ký app sau này. Đặt một mật khẩu dễ nhớ, ví dụ 123456.</p>
+<p class="note">Đặt mật khẩu cho file P12 (ví dụ 123456).</p>
 <label for="p12">Mật khẩu P12</label>
 <input id="p12" type="password" placeholder="Ví dụ: 123456">
 <button id="p12btn" type="button">Lưu mật khẩu P12</button>
@@ -560,7 +536,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 
 <div class="card hidden" id="udidcard">
 <h1 style="font-size:19px">Nhập UDID của máy</h1>
-<p class="note">UDID có 40 ký tự. Lấy ở udid.tech hoặc trong SideStore.</p>
+<p class="note">UDID 40 ký tự — lấy ở udid.tech hoặc SideStore.</p>
 <label for="udid">UDID (40 ký tự)</label>
 <input id="udid" type="text" maxlength="40" placeholder="00008030-...">
 <button id="udidbtn" type="button">Lưu UDID</button>
@@ -568,38 +544,67 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 
 <div class="card hidden" id="ipacard">
 <h1 style="font-size:19px">Đường dẫn file IPA chưa ký</h1>
-<p class="note">File IPA SignDev chưa ký, lấy từ GitHub Artifacts.</p>
+<p class="note">IPA SignDev chưa ký, lấy từ GitHub Artifacts.</p>
 <label for="ipa">Đường dẫn IPA</label>
 <input id="ipa" type="text" placeholder="/.../SignDev.ipa">
 <button id="ipabtn" type="button">Ký file IPA này</button>
 </div>
 
-<div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Vào Cài đặt &gt; Cài đặt chung &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev lên dùng. Sau này SignDev tự gia hạn trong tab Apple ID.</div></div>
+<div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Cài đặt &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev.</div></div>
 <div class="card hidden" id="errcard"><div class="err" id="errtext"></div></div>
-<div class="card"><h1 style="font-size:17px;text-align:left">Chẩn đoán ghép nối (mock iPhone)</h1><p class="note">Chạy thử handshake + M1 + M2 với một iPhone giả nghiêm ngặt ngay trên máy này (không cần iPhone thật). Nếu chẩn đoán ĐẠT mà máy thật vẫn lỗi, lỗi nằm ở phía máy thật / mạng / a-Shell bị tạm dừng — không phải ở dạng tin host gửi.</p><button id="diagbtn" type="button">Chạy chẩn đoán (mock)</button><pre id="diag">Chưa chạy chẩn đoán.</pre></div>
-<div class="card"><h1 style="font-size:17px;text-align:left">Log ghép nối (file pairing.log)</h1><p class="note">Mọi gói tin Pair-Setup (handshake, M1, M2…) đều được ghi ra file pairing.log trong Documents/.signboot/ — file này còn nguyên cả khi tool tắt, không cần copy log trên màn hình. Nếu máy thật vẫn kẹt ở M1, tải file này về gửi cho anh.</p><button id="logbtn" type="button">Tải log ghép nối</button></div>
-<div class="card"><h1 style="font-size:17px;text-align:left">Nhật ký chạy</h1><pre id="log">Đang chờ…</pre></div>
+<details id="logbox"><summary>Nhật ký</summary><pre id="log">Đang chờ…</pre></details>
 <script>
 var PIN="------";
 var cv=document.getElementById('c'),cx=cv.getContext('2d');
 var v=document.getElementById('v');
 var _frame=0;
+// v11.0 — PiP NET (canvas 1280x720): canvas cu 320x180 la ly do PiP
+// mo. Nen gradient xanh SignDev ve 1 LAN ra canvas phu roi blit moi
+// frame (re hon ve lai gradient 720p moi lan); moi frame chi ve them:
+// vong sang nhap nhay quanh PIN + dai sang truot cheo + chu. Tat ca
+// ve TREN canvas, KHONG file anh/video ngoai — chay offline trong
+// a-Shell, khong can mang.
+var _bg=document.createElement('canvas');_bg.width=1280;_bg.height=720;
+(function(){var b=_bg.getContext('2d');
+var g=b.createLinearGradient(0,0,0,720);
+g.addColorStop(0,'#2D82B5');g.addColorStop(0.55,'#015C92');g.addColorStop(1,'#014a75');
+b.fillStyle=g;b.fillRect(0,0,1280,720);
+var r=b.createRadialGradient(640,180,10,640,180,520);
+r.addColorStop(0,'rgba(136,205,246,0.35)');r.addColorStop(1,'rgba(136,205,246,0)');
+b.fillStyle=r;b.fillRect(0,0,1280,720);})();
+function _rr(x,y,w,h,r){cx.beginPath();cx.moveTo(x+r,y);cx.arcTo(x+w,y,x+w,y+h,r);cx.arcTo(x+w,y+h,x,y+h,r);cx.arcTo(x,y+h,x,y,r);cx.arcTo(x,y,x+w,y,r);cx.closePath();}
 function drawPin(){_frame++;
-cx.fillStyle='#015C92';cx.fillRect(0,0,320,180);
+var t=Date.now()/1000;
+cx.drawImage(_bg,0,0);
+// Dai sang truot cheo (shimmer): 1 dai trang mo truot qua man hinh
+// moi ~4 giay — PiP trong nhu video dong chu khong phai anh tinh.
+var sx=((t%4)/4)*1800-300;
+cx.save();cx.translate(sx,0);cx.rotate(-0.35);
+var sg=cx.createLinearGradient(0,0,180,0);
+sg.addColorStop(0,'rgba(255,255,255,0)');sg.addColorStop(0.5,'rgba(255,255,255,0.10)');sg.addColorStop(1,'rgba(255,255,255,0)');
+cx.fillStyle=sg;cx.fillRect(0,-300,180,1300);cx.restore();
+// Vong sang nhap nhay quanh PIN: khung bo tron, do dam + do day
+// dao dong theo sin (chu ky 2 giay).
+var pulse=0.5+0.5*Math.sin(t*Math.PI);
+cx.strokeStyle='rgba(188,230,255,'+(0.25+0.45*pulse).toFixed(2)+')';
+cx.lineWidth=6+4*pulse;_rr(220,210,840,280,48);cx.stroke();
 // v8.8 (theo siboot/BariStore muc 9): 1 pixel doi mau giua 2 gia tri
 // gan den o moi lan ve — de stream luon gui frame moi, WebKit khong
 // dung video lai khi a-Shell xuong nen.
 cx.fillStyle=(_frame%2?'#010203':'#020103');cx.fillRect(0,0,1,1);
-cx.fillStyle='#BCE6FF';cx.font='bold 20px sans-serif';cx.textAlign='center';
-cx.fillText(PIN==='------'?'ĐANG CHỜ GHÉP NỐI':'MÃ PIN GHÉP NỐI',160,38);
-cx.fillStyle='#fff';cx.font='bold 64px sans-serif';cx.fillText(PIN,160,110);
-cx.fillStyle='#88CDF6';cx.font='16px sans-serif';cx.fillText(PIN==='------'?'Mở Cài đặt để Pair…':'SignBoot đang chờ…',160,150);
-cx.fillStyle='#2D82B5';cx.fillRect(20,162,280*((Date.now()/1000%5)/5),8);}
-// v8.8 (theo siboot): ve bang setInterval 250ms, KHONG dung
+cx.textAlign='center';
+cx.fillStyle='#BCE6FF';cx.font='bold 44px sans-serif';
+cx.fillText(PIN==='------'?'ĐANG CHỜ GHÉP NỐI':'MÃ PIN GHÉP NỐI',640,120);
+cx.fillStyle='#fff';cx.font='bold 200px sans-serif';cx.fillText(PIN,640,420);
+cx.fillStyle='#88CDF6';cx.font='36px sans-serif';cx.fillText(PIN==='------'?'Mở Cài đặt để Pair…':'SignBoot đang chờ…',640,560);
+cx.fillStyle='#2D82B5';cx.fillRect(140,640,1000*((t%5)/5),14);}
+// v8.8 (theo siboot): ve bang setInterval, KHONG dung
 // requestAnimationFrame — rAF dung khi trang xuong nen, timer thi van
-// chay trong luc media dang phat.
-setInterval(drawPin,250);drawPin();
-try{v.srcObject=cv.captureStream(8);}catch(e){}
+// chay trong luc media dang phat. v11.0: 100ms (10 khung/giay) de vong
+// nhap nhay + shimmer muot; captureStream(15) — 15 khung/giay, du net
+// ma khong nang a-Shell.
+setInterval(drawPin,100);drawPin();
+try{v.srcObject=cv.captureStream(15);}catch(e){}
 // v8.8 (theo siboot): video KHONG BAO GIO display:none — de o hop
 // 2x2 px, opacity 0.02 (WebKit dung frame neu an han). Phat lai khi
 // bi pause, khi trang an/hien, va moi 1 giay trong luc o PiP.
@@ -646,7 +651,15 @@ dv.setUint32(24,sr,true);dv.setUint32(28,sr*2,true);dv.setUint16(32,2,true);
 dv.setUint16(34,16,true);ws(36,'data');dv.setUint32(40,n*2,true);
 var a=document.getElementById('sil');a.src=URL.createObjectURL(new Blob([buf],{type:'audio/wav'}));a.loop=true;a.play();return true;
 }catch(e){return false;}}
-document.getElementById('pip').onclick=function(){
+// v11.0 — PiP GAP VAO NUT DAU TIEN (giong siboot: 1 lan bam la xong):
+// iOS CHI cho requestPictureInPicture trong gesture bam nut, nen nut
+// "Da cho phep — Bat dau ghep noi" (nut dau tien user bam) vua xac
+// nhan quyen Mang cuc bo, vua bat am thanh im lang + mo PiP trong
+// cung 1 lan bam. Nut PiP cu chi con la nut mo lai du phong (neu PiP
+// tu tat), KHONG phai buoc bat buoc nua. PiP loi cung khong chan flow:
+// luong chinh van chay tiep khi bam nut.
+var _pipEntered=false;
+function enterPipOnce(){
 var au=startSilentAudio();
 var au2=startSilentWav();
 // v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
@@ -660,9 +673,12 @@ else if(v.requestPictureInPicture){v.requestPictureInPicture();}
 }catch(e){
 try{if(v.requestPictureInPicture){v.requestPictureInPicture();}}catch(e2){}}}
 _enterPip();keepPlaying();
+if(!_pipEntered){_pipEntered=true;
 v.addEventListener('webkitpresentationmodechanged',function(){
-try{if(v.webkitPresentationMode==='fullscreen'){_enterPip();}}catch(e){}});
-document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+((au||au2)?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');};
+try{if(v.webkitPresentationMode==='fullscreen'){_enterPip();}}catch(e){}});}
+document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+((au||au2)?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');
+return (au||au2);}
+document.getElementById('pip').onclick=function(){enterPipOnce();};
 function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
 function post(path,data,msgEl,btn){
 if(btn){btn.disabled=true;}
@@ -685,10 +701,9 @@ document.getElementById('udidbtn').onclick=function(){
 post('/api/udid',{udid:document.getElementById('udid').value},null,this);};
 document.getElementById('ipabtn').onclick=function(){
 post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
-document.getElementById('permbtn').onclick=function(){post('/api/permission-ok',{},null,this);};
-document.getElementById('pairbtn').onclick=function(){post('/api/pair-confirm',{},null,this);};
-document.getElementById('diagbtn').onclick=function(){document.getElementById('diag').textContent='Đang chạy chẩn đoán…';post('/api/diag',{},null,this);}; // ket qua hien qua tick() 1 giay/lan tu /api/status
-document.getElementById('logbtn').onclick=function(){window.open('/api/pairing-log','_blank');}; // v9.2: tai file pairing.log (log goi tin Pair-Setup, song ca khi tool tat)
+document.getElementById('permbtn').onclick=function(){enterPipOnce();post('/api/permission-ok',{},null,this);}; // v11.0: 1 lan bam = xac nhan quyen + bat PiP + bat dau ghep noi
+// v11.0 (web gon): nut xac nhan Pair + nut tai log da bo — Pair chay
+// tu dong khi M1 toi (khong cho nut), log chi xem o muc Nhat ky dong.
 document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answer:true},null,this);};
 document.getElementById('nobtn').onclick=function(){post('/api/continue',{answer:false},null,this);};
 var stepsEl=document.getElementById('steps');
@@ -711,13 +726,11 @@ if(ph){
 var now=Date.now()/1000, hint='';
 if(!j.paired && (!j.pin || j.pin==='------') && j.advertising_since>0){
 var sinceM1=j.last_m1_at>0?(now-j.last_m1_at):(now-j.advertising_since);
-var m3txt=j.m3_failures>0?(' (Đã thất bại '+j.m3_failures+' lần M3'+(j.m3_combo?(', '+j.m3_combo):'')+')'):'';
-if(j.m3_failures>=3 && sinceM1>60){hint='Máy tạm không phản hồi sau nhiều lần thử'+m3txt+' — đợi 1 phút rồi bấm Pair lại.';}
-else if(now-j.advertising_since>30){hint='Chưa thấy máy nối tới — kiểm tra: 1) LocalDevVPN đã bật chưa 2) Wi-Fi còn nối không 3) bấm lại Pair with SignBoot.'+m3txt+(j.setup_attempts>0?(' Đã thử ghép nối '+j.setup_attempts+' lần.'):'');}
+if(j.m3_failures>=3 && sinceM1>60){hint='Máy tạm không phản hồi — đợi 1 phút rồi bấm Pair lại.';}
+else if(now-j.advertising_since>30){hint='Chưa thấy máy nối tới — kiểm tra VPN/Wi-Fi rồi bấm lại Pair.';}
 }
 ph.textContent=hint;ph.style.display=hint?'':'none';}
 show('permcard',!!j.need_permission);
-show('paircard',!!j.need_pair_confirm && !j.paired); // v9.8: ghep xong roi thi an nut xac nhan Pair — khong can bam them gi nua
 show('continuecard',!!j.need_continue);
 show('applecard',!!j.need_appleid);
 show('facard',!!j.need_2fa);
@@ -726,9 +739,6 @@ show('udidcard',!!j.need_udid);
 show('ipacard',!!j.need_ipa);
 show('donecard',!!j.done);
 show('errcard',!!j.error);
-if(j.diag){document.getElementById('diag').textContent=j.diag;}
-var ls=document.getElementById('lanstatus');
-if(ls){ls.textContent=(typeof j.lan_pings==='number'&&j.lan_pings>0)?('Máy chủ đã nhận '+j.lan_pings+' yêu cầu mạng cục bộ qua Wi-Fi — yêu cầu đã tới được server, kiểm tra xem popup có hiện không.'):'Chưa nhận được yêu cầu mạng cục bộ nào qua Wi-Fi — nếu vẫn 0 thì kiểm tra Wi-Fi rồi tải lại trang.';}
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
 }).catch(function(){});}
@@ -743,9 +753,9 @@ var st=document.getElementById('permstatus');
 fetch('/api/lan-url').then(function(r){return r.json();}).then(function(j){
 if(!j.lan_url){st.textContent='Không xác định được IP Wi-Fi — kiểm tra Wi-Fi rồi tải lại trang.';return;}
 fetch(j.lan_url+'api/ping',{mode:'cors'}).then(function(){
-st.textContent='Đã gửi yêu cầu tới '+j.lan_url+' — nếu thấy popup thì bấm CHO PHÉP, rồi bấm nút “Đã cho phép” ở trên.';
+st.textContent='Đã gửi yêu cầu — thấy popup thì bấm CHO PHÉP rồi bấm “Bắt đầu ghép nối”.';
 }).catch(function(){
-st.textContent='Đã gửi yêu cầu mạng cục bộ (trình duyệt báo không tới được '+j.lan_url+' — popup vẫn có thể đã hiện, kiểm tra màn hình rồi bấm CHO PHÉP).';
+st.textContent='Không tới được '+j.lan_url+' — popup vẫn có thể đã hiện, kiểm tra màn hình rồi bấm CHO PHÉP.';
 });
 }).catch(function(){st.textContent='Không gửi được yêu cầu mạng cục bộ — thử tải lại trang.';});
 })();
@@ -959,24 +969,11 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     STATE.submit_ipa(body.get("path"))
                     self._send_json({"ok": True})
-            elif self.path == "/api/pair-confirm":
-                STATE.submit_pair_confirm()
-                self._send_json({"ok": True})
             elif self.path == "/api/permission-ok":
                 # v9.4: user bam "Da cho phep" sau khi bam CHO PHEP o
                 # popup Mang cuc bo — cho luong chinh chay tiep.
                 STATE.submit_permission()
                 self._send_json({"ok": True})
-            elif self.path == "/api/diag":
-                # v8.7: chay chan doan handshake+M1+M2 vs mock nghiem
-                # ngat (lazy import de tranh vong tron import).
-                from sb_mockdevice import run_diag
-                lines = []
-                code = run_diag(sink=lines.append)
-                text = "\n".join(lines)
-                STATE.set_diag(text)
-                self._send_json({"ok": True, "passed": code == 0,
-                                 "diag": text})
             elif self.path == "/api/continue":
                 STATE.submit_continue(bool(body.get("answer")))
                 self._send_json({"ok": True})
@@ -1093,6 +1090,12 @@ def _self_test():
         with urllib.request.urlopen(url, timeout=5) as r:
             html = r.read().decode("utf-8")
         assert "SignBoot" in html and "Picture-in-Picture" in html
+        # v11.0: PiP net (canvas 1280x720, captureStream 15fps) + PiP
+        # gap vao nut dau tien (permbtn goi enterPipOnce roi moi POST
+        # permission-ok); nut PiP cu chi con la nut mo lai du phong.
+        assert 'width="1280"' in html and "captureStream(15)" in html
+        assert "enterPipOnce" in html and "bold 200px" in html
+        assert "enterPipOnce();post('/api/permission-ok'" in html
         assert "MÃ PIN GHÉP NỐI" in html and "Đăng nhập Apple ID" in html
         assert "Bước " in html
         publish_pin("364426")
@@ -1179,15 +1182,15 @@ def _self_test():
         print("sb_webui self-test: RST dot ngot x3 (doc/ghi/khong gui gi) — "
               "khong traceback, server van phuc vu OK")
         # v9.4: the xin quyen Mang cuc bo + endpoint kich hoat.
-        # Trang co the "BƯỚC 0 — Cho phép mạng cục bộ" + nut
-        # "Đã cho phép — Bắt đầu ghép nối"; /api/lan-url tra dia chi
-        # Wi-Fi; /api/ping tra ok kem CORS; POST /api/permission-ok
-        # mo khoa cho luong chinh.
-        assert "BƯỚC 0" in html and "Đã cho phép" in html
-        assert "Cho phép mạng cục bộ" in html
-        # v9.6: canh bao iOS chi hoi 1 lan + dong trang thai lan_pings.
+        # v11.0 (web gon): chi 1 nut lon "Bắt đầu ghép nối" + 2 dong
+        # ngan (popup CHO PHEP / iOS chi hoi 1 lan + bat tay); /api/lan-url
+        # tra dia chi Wi-Fi; /api/ping tra ok kem CORS; POST
+        # /api/permission-ok mo khoa cho luong chinh.
+        assert "Bắt đầu ghép nối" in html and "Mạng cục bộ" in html
+        # v9.6: canh bao iOS chi hoi 1 lan + nut PiP chi con la link nho.
         assert "chỉ hỏi 1 lần" in html and "TỪ CHỐI" in html, html[:2000]
-        assert 'id="lanstatus"' in html
+        assert 'id="permstatus"' in html and 'id="logbox"' in html
+        assert 'id="paircard"' not in html and 'id="logbtn"' not in html
         STATE.set_wifi_ip("192.168.1.4")
         with urllib.request.urlopen(url + "api/lan-url", timeout=5) as r:
             _lan = json.loads(r.read().decode("utf-8"))

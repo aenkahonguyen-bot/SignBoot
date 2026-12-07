@@ -163,7 +163,10 @@ def _srp_k(g_form="g1"):
     theo RFC 5054), "g384" = pad 384 byte (dang HAP-spec: moi gia tri
     SRP deu co dinh 384 byte). k anh huong B gui o M2 nen KHONG the
     thu o M3 — phai chon dung dang o M2 (xem _srp_candidates o
-    sb_pairsetup.py). Cache theo tung dang."""
+    sb_pairsetup.py). Cache theo tung dang.
+    v11.0 — "g384" la DANG DUY NHAT CHINH (theo siboot, da chung minh
+    tren may that): host khoi dong bang g384, chi doi sang g1 sau 2
+    lan M3 that bai lien tiep (du phong duy nhat)."""
     global _SRP_K_CACHE
     if g_form not in _SRP_K_CACHE:
         _g_b = SRP_G.to_bytes(384, "big") if g_form == "g384" \
@@ -198,7 +201,12 @@ def srp_client_session(a, A, B, salt, pin, username="Pair-Setup"):
     """Tra session_key (SHA-512 cua S). pin = ma 6 so user nhap."""
     inner = hashlib.sha512(username.encode() + b":" + pin.encode()).digest()
     x = int.from_bytes(hashlib.sha512(salt + inner).digest(), "big")
-    k = _srp_k()
+    # v11.0 — DANG SRP DUY NHAT (theo siboot): k = H(N toi thieu ||
+    # g pad 384). Server (_srp_server_start) cung dung k dang nay o
+    # M2 — client ma dung k dang g1 (cu) thi S khac server, M3 khong
+    # bao gio khop. Chi dung trong self-test (host x client) — may
+    # that tinh bang code cua no, khong dung ham nay.
+    k = _srp_k("g384")
     u = int.from_bytes(hashlib.sha512(
         A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
     S = pow((B - k * pow(SRP_G, x, SRP_N)) % SRP_N, a + u * x, SRP_N)
@@ -268,15 +276,19 @@ def _set_step(n, title):
         pass
 
 
-def find_rppairing_port(timeout=0.3, workers=100):
-    """Tim cong RPPairing tren 10.7.0.1. Thu 49152 truoc; neu bi tu choi thi
-    quet 49152-65535 (tru 62078 = lockdownd, khong phai RPPairing) bang
-    nhieu luong song song. Chi kiem tra cong co mo TCP khong — cong mo
-    chua chac la RPPairing: handshake sau do se loai cong sai (magic
-    check). Tra so port dau tien mo duoc, hoac None neu khong thay cong nao.
-    Quet het khoang co the mat vai chuc giay — ghi log ro de user biet."""
-    import concurrent.futures
+# v11.0: quet hep — chi 5 cong dau 49152-49156 (49152 truoc). iOS luon
+# mo RPPairing o 49152; quet rong 49152-65535 la duong chua chung minh,
+# cham (vai chuc giay) va no cong sai — handshake sau do van loai cong
+# sai bang magic check. Chi 5 cong, thu tuan tu, nhanh hon nhieu.
+_RPPAIRING_SCAN_PORTS = (49152, 49153, 49154, 49155, 49156)
 
+
+def find_rppairing_port(timeout=0.3):
+    """Tim cong RPPairing tren 10.7.0.1. Thu 49152 truoc; neu bi tu choi
+    thi thu tuan tu 49153-49156. Chi kiem tra cong co mo TCP khong —
+    cong mo chua chac la RPPairing: handshake sau do se loai cong sai
+    (magic check). Tra so port dau tien mo duoc, hoac None neu khong
+    thay cong nao trong 5 cong."""
     def _probe(port):
         try:
             s = socket.create_connection((RPPAIRING_HOST, port), timeout=timeout)
@@ -291,18 +303,13 @@ def find_rppairing_port(timeout=0.3, workers=100):
         log("RPPairing: cong chuan %d mo" % RPPAIRING_PORT)
         return RPPAIRING_PORT
     except Exception as e:
-        log("RPPairing: cong chuan %d bi tu choi (%s) — quet 49152-65535 (tru 62078)..."
+        log("RPPairing: cong chuan %d bi tu choi (%s) — thu 49153-49156..."
             % (RPPAIRING_PORT, e))
-    ports = [p for p in range(49152, 65536) if p != 62078]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_probe, p): p for p in ports}
-        for fut in concurrent.futures.as_completed(futs):
-            found = fut.result()
-            if found:
-                for f in futs:
-                    f.cancel()
-                ok("RPPairing: tim thay cong mo %d (se thu handshake de chac chan)" % found)
-                return found
+    for port in _RPPAIRING_SCAN_PORTS[1:]:
+        found = _probe(port)
+        if found is not None:
+            ok("RPPairing: tim thay cong mo %d (se thu handshake de chac chan)" % found)
+            return found
     return None
 
 
@@ -311,8 +318,7 @@ class RPPairingSocket:
         self.port = port if port is not None else find_rppairing_port()
         if not self.port:
             raise SignBootError(
-                "Khong tim duoc cong RPPairing nao tren %s (da thu 49152 roi "
-                "quet 49152-65535 tru 62078). Hay chac chan LocalDevVPN dang "
+                "Khong tim duoc cong RPPairing nao tren %s (da thu 49152-49156). Hay chac chan LocalDevVPN dang "
                 "Connect va Developer Mode da bat." % RPPAIRING_HOST)
         self.sock = socket.create_connection((RPPAIRING_HOST, self.port), timeout=timeout)
         self.seq = 0            # sequence_number cho streamEncrypted
@@ -774,7 +780,7 @@ def rppairing_lockdown():
     vo han, cho toi khi 1 lan ghep duoc (user dung tool bang tay khi
     muon thoi). Khoi phuc stale toi da 3 lan (truoc day 1) roi moi
     bao loi da chan doan."""
-    log("Thu RPPairing %s (wire protocol 19, quet cong neu 49152 bi tu choi)..." % RPPAIRING_HOST)
+    log("Thu RPPairing %s (wire protocol 19, thu 49153-49156 neu 49152 bi tu choi)..." % RPPAIRING_HOST)
     setup_attempts = 0
     stale_recoveries = 0
     while True:
@@ -991,7 +997,7 @@ def _self_test():
             ("Pair-Verify M2: chu ky cua may khong dung — may khong phai may da ghep noi", "stale"),
             ("[Errno 61] Connection refused", "vpn"),
             ("[Errno 110] Connection timed out", "vpn"),
-            ("Khong tim duoc cong RPPairing nao tren 10.7.0.1 (da thu 49152 roi quet 49152-65535 tru 62078)", "vpn"),
+            ("Khong tim duoc cong RPPairing nao tren 10.7.0.1 (da thu 49152-49156)", "vpn"),
             ("[Errno 51] Network is unreachable", "vpn"),
             ("RPPairing tra ve magic sai: b'XXXXXXXXX'", "other"),
             ("createListener khong tra ve port", "other")):
