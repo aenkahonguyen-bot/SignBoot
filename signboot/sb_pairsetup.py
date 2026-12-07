@@ -1,4 +1,4 @@
-# sb_pairsetup.py — signboot v7.2: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v7.5: Pair-Setup HOST MODE, 100% code cua SignDev.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
@@ -270,7 +270,7 @@ def run_pair_setup_host(timeout=300):
     host_seed = secrets.token_bytes(32)
     _seed, host_pub = ed25519_keypair_from_seed(host_seed)
     salt, v, b, B, _x = _srp_server_start(pin, USERNAME)
-    log("Pair-Setup host mode v7.2 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v7.5 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
     print("  Mo Cai dat > Quyen rieng tu & Bao mat > Che do nha phat trien,")
     print("  bam 'Pair with signboot', nhap ma PIN tren khi may hoi.\n")
@@ -290,6 +290,10 @@ def run_pair_setup_host(timeout=300):
     # listener), nen truyen luon vao PiP: keepalive.html chen san PIN va
     # pin.json duoc ghi ngay, cua so PiP hien ma cho user doc khi dang
     # o Cai dat, khong can quay ve a-Shell doc ma nua.
+    # v7.5 — pip_instructions() TU MO trang keepalive.html trong trinh
+    # duyet noi bo a-Shell (auto_open_pip_page, chay nen, khong cho),
+    # va duoc goi TRUOC adv.start() o duoi, nen trang da mo san truoc
+    # khi bat dau quang ba mDNS. Neu tu mo that bai thi in huong dan tay.
     try:
         from sb_keepalive import KeepAlive, pip_instructions, write_pin_json
         pip_instructions(pin)

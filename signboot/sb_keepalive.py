@@ -1,4 +1,4 @@
-# sb_keepalive.py — signboot v7: giu a-Shell song trong luc user o Cai dat.
+# sb_keepalive.py — signboot v7.5: giu a-Shell song trong luc user o Cai dat.
 #
 # Van de: khi user chuyen sang Cai dat > Developer Mode de bam "Pair with
 # signboot", iOS co the tam dung (suspend) a-Shell o nen — quang ba mDNS
@@ -6,19 +6,23 @@
 #
 # GIOI HAN THAT — doc ky truoc khi dung:
 #   Python trong a-Shell KHONG tu bat duoc Picture-in-Picture (PiP). PiP
-#   chi mo duoc tu trinh duyet / video player cua iOS. Vi vay module nay
-#   lam 2 viec, va noi ro viec nao tu dong, viec nao can tay user:
+#   chi mo duoc tu trinh duyet / video player cua iOS, va can 1 cai bam
+#   cua user (quy tac iOS: requestPictureInPicture can user gesture).
+#   Vi vay v7.5 lam toi da co the:
+#   (0) TU DONG — tu mo trang keepalive.html trong trinh duyet noi bo
+#       cua a-Shell (auto_open_pip_page, thu lan luot internalbrowser
+#       -> open -> webbrowser, khong bao gio crash neu tat ca that bai).
+#       User chi con phai bam 1 nut "Bat Picture-in-Picture" tren trang.
 #   (1) TU DONG — watchdog: moi 3 giay kiem tra thread quang ba mDNS
 #       (advertiser.is_alive()) va goi ham khoi dong lai neu chet; khi
 #       user quay ve a-Shell thi quang ba gap (burst) ngay.
-#   (2) CAN TAY USER — PiP: tao file keepalive.html (canvas chay + video
-#       lay stream tu canvas) de user mo trong trinh duyet noi bo cua
-#       a-Shell (internalbrowser) roi bat PiP bang tay; cua so PiP giu
-#       a-Shell khong bi suspend trong luc o Cai dat. Neu khong bat duoc
-#       PiP, phuong an du phong la: quay ve a-Shell that nhanh roi bam
-#       Enter — watchdog se quang ba gap lai ngay.
+#   (2) CAN TAY USER — PiP: nut PiP to o dau trang keepalive.html, bam
+#       1 lan la xong; cua so PiP giu a-Shell khong bi suspend trong luc
+#       o Cai dat. Neu khong bat duoc PiP, phuong an du phong la: quay ve
+#       a-Shell that nhanh roi bam Enter — watchdog se quang ba gap lai.
 # 100% code cua SignDev, viet moi tu dau. CHUA TEST tren iPhone that.
 import os
+import subprocess
 import threading
 import time
 
@@ -33,14 +37,18 @@ PIP_HTML = """<!DOCTYPE html>
 <title>SignBoot keepalive</title>
 <style>body{font-family:-apple-system,sans-serif;text-align:center;padding:24px}
 video{width:100%;max-width:320px;background:#015C92;border-radius:12px}
-button{font-size:18px;padding:12px 20px;margin-top:16px}</style></head>
+button#pip{font-size:22px;font-weight:bold;padding:16px 24px;margin:12px 0;
+  background:#015C92;color:#fff;border:none;border-radius:14px;width:100%;max-width:320px}
+p.note{font-size:17px;font-weight:bold}</style></head>
 <body>
 <h2>SignBoot — giu a-Shell song</h2>
+<p class="note">Chi can bam 1 nut nay, roi sang Cai dat.</p>
+<button id="pip">Bat Picture-in-Picture</button>
 <p>Video nay chay de iOS khong tam dung a-Shell trong luc ban o Cai dat.
-Bam nut duoi de bat Picture-in-Picture, roi chuyen sang Cai dat.</p>
+Nut PiP phai bam bang tay 1 lan (iOS bat buoc) — sau do ma PIN hien
+luon tren cua so PiP noi tren man hinh.</p>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
 <video id="v" muted loop playsinline autoplay></video><br>
-<button id="pip">Bat Picture-in-Picture</button>
 <p id="msg"></p>
 <script>
 var PIN = "__PIN__";  // Python chen ma PIN 6 so vao day truoc khi ghi file.
@@ -99,6 +107,69 @@ def write_pip_html(path=PIP_HTML_PATH, pin=None):
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
     return path
+
+
+def auto_open_pip_page(pin=None, path=PIP_HTML_PATH, popen=None,
+                       system=None, webbrowser_open=None):
+    """v7.5 — TU MO trang keepalive.html trong trinh duyet noi bo a-Shell.
+    Thu lan luot, moi cach co timeout ngan, KHONG BAO GIO lam crash tool:
+      (a) subprocess.Popen(["internalbrowser", path]) — lenh co san cua a-Shell;
+      (b) os.system("open '<path>' ... &") — chay nen, khong cho;
+      (c) webbrowser.open("file://" + path).
+    Tra ten cach da mo duoc ("internalbrowser"/"open"/"webbrowser"),
+    hoac None neu tat ca that bai (khi do in huong dan tay nhu cu).
+    Chi mo TRANG — PiP van can user bam 1 nut tren trang (quy tac iOS),
+    ham nay khong the tu bat PiP duoc, va khong gia vo lam duoc.
+    popen/system/webbrowser_open: chi de test chen ham gia vao."""
+    import webbrowser
+    if popen is None:
+        popen = subprocess.Popen
+    if system is None:
+        system = os.system
+    if webbrowser_open is None:
+        webbrowser_open = webbrowser.open
+    if not os.path.exists(path):
+        try:
+            write_pip_html(path, pin=pin)
+        except Exception as e:
+            warn("keepalive: khong ghi duoc keepalive.html (%s)" % e)
+            return None
+    # (a) internalbrowser — lenh cua a-Shell, chay nen, khong cho.
+    try:
+        proc = popen(["internalbrowser", path],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+        if rc is None or rc == 0:
+            ok("keepalive: da tu mo trang PiP bang internalbrowser — "
+               "chi can bam 1 nut 'Bat Picture-in-Picture' tren trang")
+            return "internalbrowser"
+        log("keepalive: internalbrowser thoat ngay (rc=%s), thu cach khac" % rc)
+    except Exception as e:
+        log("keepalive: internalbrowser khong mo duoc (%s), thu cach khac" % e)
+    # (b) open — chay nen (&), khong cho; rc != 0 la that bai.
+    try:
+        rc = system("open '%s' >/dev/null 2>&1 &" % path.replace("'", "'\\''"))
+        if rc == 0:
+            ok("keepalive: da tu mo trang PiP bang open — "
+               "chi can bam 1 nut 'Bat Picture-in-Picture' tren trang")
+            return "open"
+        log("keepalive: open khong mo duoc (rc=%s), thu cach khac" % rc)
+    except Exception as e:
+        log("keepalive: open khong mo duoc (%s), thu cach khac" % e)
+    # (c) webbrowser — duong cuoi, tra True/False.
+    try:
+        if webbrowser_open("file://" + path):
+            ok("keepalive: da tu mo trang PiP bang trinh duyet — "
+               "chi can bam 1 nut 'Bat Picture-in-Picture' tren trang")
+            return "webbrowser"
+        log("keepalive: webbrowser tra False, khong mo duoc trang")
+    except Exception as e:
+        log("keepalive: webbrowser khong mo duoc (%s)" % e)
+    warn("keepalive: khong tu mo duoc trang PiP — lam bang tay theo huong dan duoi")
+    return None
 
 
 class KeepAlive:
@@ -163,23 +234,33 @@ class KeepAlive:
 
 
 def pip_instructions(pin=None):
-    """In huong dan PiP bang tay (Python khong tu bat PiP duoc).
+    """v7.5: ghi keepalive.html + pin.json, TU MO trang trong trinh duyet
+    noi bo a-Shell (auto_open_pip_page), roi in huong dan.
     pin: ma PIN 6 so — da duoc tao TRUOC khi ghi keepalive.html, nen
-    cua so PiP hien luon ma cho user doc khi dang o Cai dat."""
+    cua so PiP hien luon ma cho user doc khi dang o Cai dat.
+    Tra ten cach da mo duoc trang, hoac None neu phai mo bang tay."""
     path = write_pip_html(pin=pin)
     if pin:
         write_pin_json(pin)
         print("\n  >>> MA PIN GHEP NOI HIEN LUON TREN CUA SO PiP: %s" % pin)
+    opened = auto_open_pip_page(pin=pin, path=path)
     print("\n  --- GIU a-Shell SONG TRONG LUC O CAI DAT (PiP) ---")
-    print("  Python khong tu bat duoc PiP, lam bang tay 1 lan nay:")
-    print("  1) Trong a-Shell, mo file: %s" % path)
-    print("     (lenh: internalbrowser %s — hoac mo bang Files/Safari)" % path)
-    print("  2) Bam nut 'Bat Picture-in-Picture' tren trang, cua so video")
-    print("     nho se noi tren man hinh.")
-    print("  3) Chuyen sang Cai dat > Developer Mode, bam 'Pair with signboot'.")
-    print("  4) Neu khong bat duoc PiP: quay ve a-Shell THAT NHANH, bam Enter —")
-    print("     signboot se quang ba gap lai ngay.")
+    if opened:
+        print("  Trang PiP da tu mo (%s) — chi can bam 1 nut to" % opened)
+        print("  'Bat Picture-in-Picture' o dau trang, roi sang Cai dat >")
+        print("  Developer Mode, bam 'Pair with signboot', nhap ma PIN tren.")
+    else:
+        print("  Python khong tu mo duoc trang, lam bang tay 1 lan nay:")
+        print("  1) Trong a-Shell, mo file: %s" % path)
+        print("     (lenh: internalbrowser %s — hoac mo bang Files/Safari)" % path)
+        print("  2) Bam nut to 'Bat Picture-in-Picture' o dau trang, cua so")
+        print("     video nho se noi tren man hinh.")
+        print("  3) Chuyen sang Cai dat > Developer Mode, bam 'Pair with signboot'.")
+    print("  (PiP van can bam 1 nut bang tay — iOS bat buoc, khong tu bat duoc.)")
+    print("  Neu khong bat duoc PiP: quay ve a-Shell THAT NHANH, bam Enter —")
+    print("  signboot se quang ba gap lai ngay.")
     print("  ---------------------------------------------------\n")
+    return opened
 
 
 def _self_test():
@@ -198,6 +279,46 @@ def _self_test():
     import json
     pj = write_pin_json("201899", os.path.join(d, "pin.json"))
     assert json.load(open(pj, encoding="utf-8"))["pin"] == "201899"
+    # v7.5: auto_open_pip_page — thu dung thu tu, khong bao gio raise.
+    calls = []
+    class FakeProc:
+        def poll(self):
+            return None
+    def popen_fail(args, **kw):
+        calls.append("internalbrowser")
+        raise FileNotFoundError("no internalbrowser")
+    def popen_ok(args, **kw):
+        calls.append("internalbrowser")
+        assert args[0] == "internalbrowser" and args[1].endswith("keepalive.html")
+        return FakeProc()
+    def system_fail(cmd):
+        calls.append("open")
+        return 1
+    def system_ok(cmd):
+        calls.append("open")
+        return 0
+    def wb_fail(url):
+        calls.append("webbrowser")
+        return False
+    # Tat ca that bai -> None, khong raise, da thu dung thu tu.
+    assert auto_open_pip_page(pin="201899", path=p,
+                              popen=popen_fail, system=system_fail,
+                              webbrowser_open=wb_fail) is None
+    assert calls == ["internalbrowser", "open", "webbrowser"], calls
+    # internalbrowser duoc -> dung ngay, khong thu cach sau.
+    calls.clear()
+    assert auto_open_pip_page(pin="201899", path=p,
+                              popen=popen_ok, system=system_ok,
+                              webbrowser_open=wb_fail) == "internalbrowser"
+    assert calls == ["internalbrowser"], calls
+    # internalbrowser hong, open duoc -> "open".
+    calls.clear()
+    assert auto_open_pip_page(pin="201899", path=p,
+                              popen=popen_fail, system=system_ok,
+                              webbrowser_open=wb_fail) == "open"
+    assert calls == ["internalbrowser", "open"], calls
+    # Nut PiP to o dau trang + dong "Chi can bam 1 nut nay".
+    assert "Chi can bam 1 nut nay" in html and "font-size:22px" in html
     # Watchdog: advertiser gia chet -> restart_fn duoc goi trong <= 3 giay.
     class FakeAdv:
         def __init__(self):
@@ -225,7 +346,7 @@ def _self_test():
     ka2 = KeepAlive(fake2, interval=60)
     ka2.notify_returned()
     assert fake2.starts >= 10, "notify_returned khong burst"
-    print("sb_keepalive self-test: PiP HTML (PIN 64px) + pin.json + watchdog 3s + burst khi quay ve OK")
+    print("sb_keepalive self-test: PiP HTML (PIN 64px, nut to o dau) + pin.json + auto-open (3 cach, khong raise) + watchdog 3s + burst khi quay ve OK")
     return 0
 
 

@@ -1,4 +1,12 @@
-# signboot 7.4 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.5 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+## Có gì mới trong v7.5 (2026-12-07) — tự mở trang PiP, chỉ còn 1 nút bấm
+
+- **Yêu cầu của user (2026-12-07 ~12:02):** "Có cách nào tự chạy luôn file kia không em muốn tự làm ngắn gọn nhanh mà" — v7.4 đã chạy được trên iPhone thật (mDNS unicast nhận query từ 192.168.0.117 mỗi giây và trả lời được, IMG_6081), chỉ còn vướng tay là phải tự tìm file `Documents/.signboot/keepalive.html` rồi mở bằng tay.
+- **Sửa ở `signboot/sb_keepalive.py` — `auto_open_pip_page()` mới:** khi Pair-Setup bắt đầu (sau khi tạo PIN, trước khi quảng bá mDNS), tool ghi `keepalive.html` + `pin.json` rồi **tự mở trang đó trong trình duyệt nội bộ của a-Shell**, thử lần lượt, mỗi cách có timeout ngắn, không bao giờ làm crash tool nếu tất cả thất bại: (a) `internalbrowser <đường dẫn>` (lệnh có sẵn của a-Shell, chạy nền, không chờ), (b) `open <đường dẫn>` chạy nền, (c) `webbrowser.open("file://...")`. Ghi log rõ cách nào mở được / cách nào hỏng.
+- **Luồng mới:** dán lệnh 1 dòng → tool tự mở trang PiP → user **chỉ còn bấm 1 nút to "Bật Picture-in-Picture" ở đầu trang**, rồi sang Cài đặt > Developer Mode, bấm "Pair with signboot", nhập mã PIN hiện trên cửa sổ PiP. Nếu tự mở thất bại thì vẫn in hướng dẫn tay như cũ (đường dẫn + lệnh `internalbrowser`).
+- **KHÔNG làm được — nói thật:** PiP **không tự bật được**, iOS bắt buộc phải có 1 cái bấm của user (`requestPictureInPicture` cần user gesture), Python trong a-Shell không tự bật PiP được. v7.5 chỉ rút ngắn được tới "tự mở trang + 1 nút bấm", không rút được tới "0 nút bấm".
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline; việc `internalbrowser` có chạy được từ Python trong a-Shell hay không chỉ biết khi chạy trên máy thật, và log sẽ nói rõ cách nào mở được.
 
 ## Có gì mới trong v7.4 (2026-12-07) — sửa crash cryptography 3.4.8 ở bước [2/7] Pair
 
