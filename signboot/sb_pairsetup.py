@@ -129,7 +129,7 @@ def run_pair_setup_host(timeout=300):
     # v6.1: log dia chi that may se noi toi — listener 0.0.0.0 nghia la
     # tat ca interface, nhung iPhone se noi qua IP Wi-Fi (xem sb_mdns).
     wifi_ip = detect_wifi_ip()
-    log("Listener dang nghe 0.0.0.0:%d — iPhone se noi toi IP Wi-Fi %s:%d"
+    log("Listener dang nghe 0.0.0.0:%d — iPhone se noi toi IP Wi-Fi %s:%d (mDNS thu 3 duong: nghe+unicast, loopback VPN, IPv6)"
         % (LISTEN_PORT, wifi_ip or "khong biet", LISTEN_PORT))
     instance, host_name, txt, _auth_key = make_pairing_advertisement(LISTEN_PORT, identifier)
     adv = MDNSAdvertiser(instance, host_name, LISTEN_PORT, txt, host_ip=wifi_ip)

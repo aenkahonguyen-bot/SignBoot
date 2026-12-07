@@ -1,4 +1,4 @@
-# signboot 6.2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 6.3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -14,6 +14,14 @@ Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v6.3 (2026-12-07) — thử hết 3 cách tìm host không cần build app
+
+- **Vấn đề:** mDNS IPv4 multicast qua Wi-Fi vẫn lỗi `[Errno 65] No route to host`, cả khi tắt LocalDevVPN — iOS có vẻ chặn multicast IPv4 từ a-Shell Python. Cài đặt > Chế độ nhà phát triển cứ load mãi, không hiện "Pair with signboot".
+- **Cách 1 — Nghe + trả lời unicast:** join nhóm 224.0.0.251:5353, nghe gói query Bonjour của iPhone, trả lời unicast thẳng tới IP người hỏi. Log: `mDNS: nhan duoc query tu <ip>` rồi `mDNS: da tra loi unicast cho <ip>`.
+- **Cách 2 — Loopback VPN:** gửi qua IP_MULTICAST_IF=10.7.0.1 + unicast tới 10.7.0.1:5353 và 127.0.0.1:5353. Log riêng, không tính là thành công trên Wi-Fi.
+- **Cách 3 — IPv6 multicast:** gửi tới ff02::fb:5353. Log riêng.
+- Cả 3 đường chạy song song mỗi 2 giây, ghi log riêng từng đường để biết đường nào chạy được. Chưa test trên iPhone thật.
 
 ## Có gì mới trong v6.2 (2026-12-07) — sửa lỗi mDNS gửi nhầm qua loopback
 
