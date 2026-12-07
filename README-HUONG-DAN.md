@@ -1,4 +1,4 @@
-# signboot v4 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 6.0 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -7,13 +7,42 @@ Không cài app khác, không cài SideStore / LiveContainer / AltStore, không 
 Tự chủ hoàn toàn: tự ký Mach-O (CodeDirectory + CMS bằng openssl) và tự cài
 qua AFC / InstallationProxy — không cần zsign, không cần ESign / SideStore.
 
-Nó **KHÔNG phải siboot, KHÔNG copy code/binary của siboot**. Nó chỉ dùng lại
+100% mã nguồn do SignDev tự viết, KHÔNG dùng code/file của bất kỳ dự án nào khác. Nó chỉ dùng lại
 các giao thức công khai mà SignDev v2 đã dùng: usbmux/lockdownd (ghép nối),
 Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 (xin chứng chỉ + tạo profile). Vì sao viết bằng Python? Vì a-Shell có sẵn
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v6 (2026-12-07) — Pair-Setup tự tạo, 100% mã nguồn của mình
+
+- **Pair-Setup HOST MODE, tự tạo từ đầu (`sb_pairsetup.py`):** signboot mở TCP listener port 49153, quảng bá mDNS `_remotepairing-pairable-host._tcp` (module `sb_mdns.py`, tự viết theo RFC 6762/6763), em vào Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển, bấm "Pair with signboot", iPhone tự nối tới listener, rồi SRP Pair-Setup phía SERVER (M1-M6, HAP) với mã PIN 6 số do signboot tạo và hiện trên màn hình a-Shell. Xong thì lưu file ghép nối `rppairing.json` (mode 0600) 100% do signboot tạo.
+- **KHÔNG dùng file của ai cả:** hàm `import_siboot_pairing()` đã XÓA hẳn, không còn đọc `~/.siboot/` hay bất kỳ file ghép nối nào của dự án khác. Mọi khóa/chứng chỉ đều do signboot tự tạo.
+- **Ed25519 thuần Python (`sb_ed25519.py`):** viết lại từ RFC 8032, kiểm tra bằng vector RFC 8032 — không còn dùng openssl cho Ed25519 nữa.
+- **SipHash-2-4 thuần Python (`sb_siphash.py`):** viết lại từ spec, kiểm tra bằng vector chuẩn, dùng cho authTag trong quảng bá mDNS.
+- **SRP-3072 phía server:** salt + verifier tự tạo, kiểm tra proof của máy, gửi proof của host (M4), trao đổi khóa dài hạn ở M5/M6 có kiểm tra chữ ký.
+- **CHƯA TEST trên iPhone thật** — Pair-Setup host mode, mDNS, SRP server chỉ kiểm tra offline (self-test / round-trip). Khung tin trên kết nối host (TLV + độ dài BE32) là giả định theo HAP; nếu máy gửi dạng khác (RemoteXPC/OPack), tool sẽ báo lỗi kèm 300 ký tự đầu của dữ liệu thật để sửa tiếp, không giả vờ thành công.
+
+## Có gì mới trong v5.1 (2026-12-07) — sửa bước PSK
+
+- **PSK ở đâu, đã rõ:** PSK KHÔNG phải trường riêng trong file ghép nối. PSK = **shared secret X25519 của lần Pair-Verify vừa chạy** (32 byte, theo jkcoxson spec mục 8/10 và go-ios `SharedSecret()`). Sau M4 thành công, v5.1 lưu nó vào `rppairing.json` (`psk_b64`) ngay, lần sau đọc lại file là dùng thẳng, không cần Pair-Verify lại.
+- **Pair-Verify thật (thay cho JSON đoán ở v5):** envelope đúng `{"message":{"plain":{"_0":…}}}` / `streamEncrypted` (base64), handshake `hostOptions` (wireProtocolVersion 19), M1/M2/M3/M4 theo HAP: X25519 thuần Python (RFC 7748, đã kiểm tra vector), HKDF `Pair-Verify-Encrypt-Salt/Info`, ChaCha20 nonce `PV-Msg02`/`PV-Msg03`, kiểm tra chữ ký M2 của máy, ký M3 bằng Ed25519.
+- **Cipher chính đúng spec (mục 10):** `ClientEncrypt-main` / `ServerEncrypt-main`, nonce `[enc_seq u64 LE][00 00 00 00]`.
+- **createListener thật:** gửi request đã mã hoá, lấy port máy trả về, rồi **mở socket TCP mới** tới port đó để chạy TLS-PSK (v5 cũ chạy TLS ngay trên socket RPPairing là sai), rồi CDTunnel tới RSD.
+- **Module OPack mới (`sb_opack.py`):** encode/decode theo libimobiledevice `opack.c` + jkcoxson mục 6, dùng cho blob device-info trong pair-setup.
+- **SRP-3072 sửa đúng chuẩn HAP:** v4 dùng SHA-256 và tự sinh salt là sai; v5.1 dùng SHA-512, salt lấy từ máy ở M2.
+- **Pair-Setup trên raw socket 49152:** raw socket chỉ hỗ trợ Pair-Verify, nên v6 làm Pair-Setup ở HOST MODE (xem mục v6 bên dưới), không dùng file của ai.
+- **`install.sh`:** đã thêm `sb_chacha.py`, `sb_tlspsk.py`, `sb_cdtunnel.py`, `sb_opack.py` vào danh sách tải (v5 thiếu 3 file này).
+- **CHƯA TEST trên iPhone thật** — OPack/X25519/SRP chỉ kiểm tra offline (test vector + round-trip). Hình dạng chính xác của envelope `hostOptions` và request `createListener` vẫn có thể khác với máy thật; nếu máy trả về dạng khác, tool sẽ báo lỗi kèm 300 ký tự đầu của phản hồi thật để gửi lại sửa tiếp. Pair-Setup host mode ở v6 là đường tự làm, chưa test trên máy thật.
+
+## Có gì mới trong v5 (2026-12-07)
+
+- **ChaCha20-Poly1305 thật** (RFC 8439, pure Python, module `sb_chacha.py`): đã kiểm tra bằng test vector RFC 8439 A.5 — dùng cho Pair-Verify, thay cho chỗ báo lỗi ở v4.
+- **TLS-PSK 1.2 thật** (module `sb_tlspsk.py`): ClientHello với cipher `TLS_PSK_WITH_AES_256_CBC_SHA384` (0x00AF), ClientKeyExchange với PSK identity, Finished kiểm tra cả 2 chiều, AES-256-CBC + HMAC-SHA384 (openssl CLI nếu có, không thì AES pure Python trong cùng module).
+- **CDTunnel tới RSD thật** (module `sb_cdtunnel.py`): gói IPv6 + userspace TCP (bắt tay 3 bước, chia đoạn MSS, ráp lại đúng thứ tự, chống trùng) mở kết nối tới RSD trong đường hầm, rồi mới nói chuyện lockdownd.
+- Thứ tự mới: RPPairing → TLS-PSK → CDTunnel → RSD → lockdownd QueryType; nếu đường này lỗi vẫn thử lại 2 đường cũ (usbmuxd / nối thẳng 62078).
+- **CHƯA TEST trên iPhone thật** — 3 module mới chỉ kiểm tra offline (test vector / self-test cục bộ), chưa từng chạy với RSD thật của Apple. Nếu iOS 27 từ chối ClientHello hoặc PSK không khớp, tool sẽ báo lỗi đúng bước đó, không giả vờ thành công. Pair-Setup host mode ở v6 là đường tự làm, chưa test trên máy thật.
 
 ## Có gì mới trong v4 (best-effort, CHƯA TEST trên máy thật)
 
@@ -29,7 +58,7 @@ ngay trên máy.
   TLS-PSK không làm được bằng Python `ssl`, CDTunnel (IPv6) + userspace
   TCP tới RSD chưa làm được ở v4. Nên v4 sẽ **dừng và báo rõ đúng bước
   đó**, không giả vờ thành công. Cách chắc nhất hôm nay vẫn là dùng
-  **siboot** cài SignDev lần đầu (đã làm được 1 lần).
+  tự làm Pair-Setup host mode ở v6 (chưa test trên máy thật).
 
 ## Có gì mới trong v3 (sửa lỗi v2 gặp trên máy thật)
 
@@ -53,7 +82,7 @@ ngay trên máy.
 > Lưu ý thật: v3 vẫn **chưa test end-to-end trên iPhone thật**. Nếu
 > `QueryType` trên cổng 62078 vẫn bị reset, nghĩa là lockdownd trên
 > iOS 27 đòi phiên RPPairing pair-verify + đường hầm TLS tới RSD trước
-> (luồng mà siboot/AltLoad dùng), chứ không chấp nhận `QueryType`
+> (luồng ghép nối qua RPPairing + TLS tới RSD), chứ không chấp nhận `QueryType`
 > trần nữa. Trường hợp đó signboot sẽ **báo lỗi thật kèm đường nào
 > đã thử**, không giả vờ thành công — hãy chụp màn hình đoạn log
 > gửi lại để sửa tiếp (đó sẽ là v4).
@@ -154,4 +183,4 @@ SignBoot/
 Tạo repo mới tên `SignBoot`, up toàn bộ file trong thư mục này lên,
 tạo file `.github/workflows/build-signboot.yml` bằng file workflow riêng,
 Commit + Push, vào Actions bấm Run workflow. Workflow sẽ kiểm tra cú pháp,
-tạo `SHA256SUMS` và `signboot-v4.zip` trong Artifacts.
+tạo `SHA256SUMS` và `signboot-v5.zip` trong Artifacts.

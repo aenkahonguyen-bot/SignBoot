@@ -1,152 +1,652 @@
-# sb_rppairing.py — signboot v4: RPPairing (iOS 17+, wire protocol 19/26).
+# sb_rppairing.py — signboot 5.1: RPPairing (iOS 17+, wire protocol 19).
 #
-# Luong theo spec cong khai (jkcoxson RPPairing spec, idevice):
-#   TCP 10.7.0.1:49152 -> RPPairing socket (magic "RPPairing" + do dai
-#   BE 16-bit + JSON) -> Pair-Setup (SRP-3072, ma 6 so) / Pair-Verify
-#   (Ed25519 + X25519) -> createListener -> TLS-PSK 1.2
-#   (AES-256-CBC-SHA384) -> CDTunnel (IPv6) -> userspace TCP -> RSD
-#   -> lockdownd moi chap nhan QueryType.
+# Luong DUNG theo tai lieu cong khai (jkcoxson RPPairing spec,
+# go-ios rppair, pymobiledevice3 RemoteXPC.md, rPlayHub
+# REMOTEPAIRING-PROTOCOL.md, HAP pair-verify goc):
 #
-# HONEST LIMIT (v4): Python stdlib KHONG co Ed25519/X25519/ChaCha20-
-# Poly1305/SRP, va ssl KHONG lam duoc TLS-PSK. v4 lam that cac buoc
-# co the lam bang stdlib + openssl CLI, va BAO LOI RO RANG o buoc
-# khong lam duoc (TLS-PSK + CDTunnel + userspace TCP), KHONG gia vo
-# thanh cong. Dung siboot (thu vien idevice) de cai SignDev lan dau
-# van la duong chac nhat hom nay.
-import base64, hashlib, hmac, json, os, secrets, socket, struct, subprocess
+#   TCP 10.7.0.1:49152 (raw RPPairing socket, _remotepairing._tcp)
+#     -> khung: magic "RPPairing" + BE16 len + JSON envelope
+#        {"message": {"plain": {"_0": <obj>}}}  (chua ghep noi)
+#        {"message": {"streamEncrypted": {"_0": "<b64>"}}} (da ghep noi)
+#        {"event": {"_0": <obj>}}  (pairingData events)
+#        Binary trong JSON = base64 (go-ios).
+#     -> handshake: hostOptions request {wireProtocolVersion: 19}
+#     -> Pair-Verify (CHI DUONG NAY moi duoc ho tro tren raw socket;
+#        raw socket KHONG ho tro Pair-Setup — jkcoxson muc 2c):
+#        M1: TLV Method=0, State=0x01, PublicKey = X25519 tam
+#        M2: TLV State=0x02, PublicKey may, EncryptedData
+#            encKey = HKDF-SHA512(shared, "Pair-Verify-Encrypt-Salt",
+#                                 "Pair-Verify-Encrypt-Info", 32)
+#            giai ma bang ChaCha20-Poly1305, nonce "\x00\x00\x00\x00PV-Msg02"
+#            -> TLV Identifier + Signature; kiem tra chu ky:
+#            material = device_x_pub || identifier || our_x_pub
+#        M3: material = our_x_pub || identifier || device_x_pub,
+#            ky Ed25519 bang khoa lau dai cua host; TLV Signature +
+#            Identifier, ma hoa nonce "...PV-Msg03", gui State=0x03
+#        M4: State=0x04 = thanh cong.
+#        shared_secret (X25519 DH, 32 byte) = encryption_key
+#        VA LA TLS-PSK cho duong ham (go-ios SharedSecret()).
+#     -> Sau Pair-Verify, cipher chinh (jkcoxson muc 10):
+#        client_key = HKDF-SHA512(None, encryption_key,
+#                                 "ClientEncrypt-main", 32)
+#        server_key = HKDF-SHA512(None, encryption_key,
+#                                 "ServerEncrypt-main", 32)
+#        nonce gui/nhan: [encrypted_seq u64 LE][00 00 00 00],
+#        ChaCha20-Poly1305, AAD rong.
+#     -> createListener (request da ma hoa) -> may tra ve port
+#     -> MO SOCKET TCP MOI toi 10.7.0.1:<port do> (KHONG dung lai
+#        socket RPPairing cho TLS — go-ios Tunnel()/DialTunnel),
+#        TLS-PSK 1.2 (PSK = shared_secret) -> CDTunnel (IPv6)
+#        -> userspace TCP -> RSD -> lockdownd moi chap nhan QueryType.
+#
+# PSK O DAU (cau hoi cua v5): PSK KHONG phai truong rieng trong
+# file ghep noi. PSK = shared_secret X25519 cua lan Pair-Verify
+# vua chay xong. v5.1 luu no vao rppairing.json (psk_b64) ngay sau
+# M4 thanh cong, lan sau doc lai file thi dung thang PSK do ma
+# khong can Pair-Verify lai tu dau (chi can Pair-Verify lai neu
+# may bao file cu het hieu luc).
+#
+# Pair-Setup (lan dau, ma 6 so): v6 lam o HOST MODE — xem sb_pairsetup.py.
+# signboot mo listener + quang ba mDNS, iPhone tu noi toi, SRP server
+# (M1-M6) tao file ghep noi 100% do signboot tao. KHONG dung file cua ai.
+#
+# HONEST LIMIT: cac hinh dang envelope / createListener request
+# duoc lay theo tai lieu tren; neu may tra ve dang khac, code se
+# bao loi kem 300 ky tu dau cua phan hoi that thay vi doan tiep.
+# CHUA TEST tren iPhone that.
+import base64, hashlib, hmac, json, os, plistlib, secrets, socket, struct, subprocess
 from sb_common import HOME, RPPAIRING_HOST, RPPAIRING_PORT, SignBootError, log, ok, warn
+from sb_opack import opack_encode, opack_decode
 
 MAGIC = b"RPPairing"
 PAIRING_FILE = os.path.join(HOME, "rppairing.json")
+WIRE_PROTOCOL_VERSION = 19
 
 # --- TLV8 (type 1 byte, length 1 byte, value) ---
 def tlv_encode(items):
     out = b""
     for t, v in items:
-        if isinstance(v, str): v = v.encode()
+        if isinstance(v, str):
+            v = v.encode()
         while len(v) > 255:
-            out += bytes([t, 255]) + v[:255]; v = v[255:]
+            out += bytes([t, 255]) + v[:255]
+            v = v[255:]
         out += bytes([t, len(v)]) + v
     return out
 
 def tlv_decode(data):
     out, i = {}, 0
     while i + 2 <= len(data):
-        t, n = data[i], data[i+1]; i += 2
-        out.setdefault(t, b""); out[t] += data[i:i+n]; i += n
+        t, n = data[i], data[i + 1]
+        i += 2
+        out.setdefault(t, b"")
+        out[t] += data[i:i + n]
+        i += n
     return out
 
-# --- HKDF-SHA512 (stdlib: hashlib + hmac) ---
+# TLV types (HAP / jkcoxson muc 5)
+TLV_METHOD = 0x00
+TLV_IDENTIFIER = 0x01
+TLV_SALT = 0x02
+TLV_PUBLIC_KEY = 0x03
+TLV_PROOF = 0x04
+TLV_ENCRYPTED_DATA = 0x05
+TLV_STATE = 0x06
+TLV_ERROR = 0x07
+TLV_SIGNATURE = 0x0A
+TLV_INFO = 0x11
+
+# --- HKDF-SHA512 (stdlib) ---
 def hkdf_sha512(salt, ikm, info, length=32):
-    if salt is None: salt = b"\x00" * 64
+    if salt is None:
+        salt = b"\x00" * 64
+    if isinstance(info, str):
+        info = info.encode()
     prk = hmac.new(salt, ikm, hashlib.sha512).digest()
     out, t, c = b"", b"", 1
     while len(out) < length:
         t = hmac.new(prk, t + info + bytes([c]), hashlib.sha512).digest()
-        out += t; c += 1
+        out += t
+        c += 1
     return out[:length]
 
-# --- SRP-3072 (pure python, RFC 5054, N 3072-bit, g=5) ---
+# --- X25519 pure Python (RFC 7748, Montgomery ladder) ---
+_P = 2 ** 255 - 19
+_A24 = 121665
+
+def _cswap(swap, a, b):
+    return (b, a) if swap else (a, b)
+
+def x25519_scalarmult(k_bytes, u_bytes):
+    k = bytearray(k_bytes)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k = int.from_bytes(k, "little")
+    x1 = int.from_bytes(u_bytes, "little")
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in range(254, -1, -1):
+        k_t = (k >> t) & 1
+        swap ^= k_t
+        x2, x3 = _cswap(swap, x2, x3)
+        z2, z3 = _cswap(swap, z2, z3)
+        swap = k_t
+        A = (x2 + z2) % _P
+        AA = A * A % _P
+        B = (x2 - z2) % _P
+        BB = B * B % _P
+        E = (AA - BB) % _P
+        C = (x3 + z3) % _P
+        D = (x3 - z3) % _P
+        DA = D * A % _P
+        CB = C * B % _P
+        x3 = (DA + CB) ** 2 % _P
+        z3 = x1 * (DA - CB) ** 2 % _P
+        x2 = AA * BB % _P
+        z2 = E * (AA + _A24 * E) % _P
+    x2, x3 = _cswap(swap, x2, x3)
+    z2, z3 = _cswap(swap, z2, z3)
+    return ((x2 * pow(z2, _P - 2, _P)) % _P).to_bytes(32, "little")
+
+def x25519_keypair():
+    priv = secrets.token_bytes(32)
+    pub = x25519_scalarmult(priv, (9).to_bytes(32, "little"))
+    return priv, pub
+
+# --- SRP-3072 (HAP / RFC 5054, SHA-512) — sua loi v4 (v4 dung SHA-256
+# va tu sinh salt; dung phai: salt lay tu may o M2, x/u/k dung SHA-512) ---
 _SRP_N_HEX = ("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF")
-SRP_N = int(_SRP_N_HEX, 16); SRP_G = 5
+SRP_N = int(_SRP_N_HEX, 16)
+SRP_G = 5
+
 def _srp_k():
-    return int.from_bytes(hashlib.sha256(SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
-def srp_client_start(username, pin):
-    """Tra (A, a, x) — A gui cho server, a/x giu lai de tinh S."""
-    salt = secrets.token_bytes(16)
-    x = int.from_bytes(hashlib.sha256(salt + b":" + username.encode() + b":" + pin.encode()).digest(), "big")
+    return int.from_bytes(hashlib.sha512(
+        SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
+
+def srp_client_start():
+    """Tra (A, a) — A gui cho may, a giu lai. Salt lay tu may o M2."""
     a = secrets.randbelow(SRP_N - 2) + 2
-    return pow(SRP_G, a, SRP_N), a, x, salt
-def srp_client_session(a, x, B, salt):
-    k = _srp_k(); u = int.from_bytes(hashlib.sha256(
-        pow(SRP_G, a, SRP_N).to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
+    return pow(SRP_G, a, SRP_N), a
+
+def srp_client_session(a, A, B, salt, pin, username="Pair-Setup"):
+    """Tra session_key (SHA-512 cua S). pin = ma 6 so user nhap."""
+    inner = hashlib.sha512(username.encode() + b":" + pin.encode()).digest()
+    x = int.from_bytes(hashlib.sha512(salt + inner).digest(), "big")
+    k = _srp_k()
+    u = int.from_bytes(hashlib.sha512(
+        A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
     S = pow((B - k * pow(SRP_G, x, SRP_N)) % SRP_N, a + u * x, SRP_N)
     return hashlib.sha512(S.to_bytes(384, "big")).digest()
 
-# --- openssl CLI (Ed25519 / X25519) — co thi dung, khong thi bao loi that ---
+def srp_client_proof(A, B, session_key, salt, username="Pair-Setup"):
+    """M (SRP-6a proof) = H(H(N) xor H(g) || H(username) || salt || A || B || K)."""
+    h_n = hashlib.sha512(SRP_N.to_bytes(384, "big")).digest()
+    h_g = hashlib.sha512(SRP_G.to_bytes(1, "big")).digest()
+    h_xor = bytes(a ^ b for a, b in zip(h_n, h_g))
+    h_u = hashlib.sha512(username.encode()).digest()
+    return hashlib.sha512(h_xor + h_u + salt + A.to_bytes(384, "big")
+                          + B.to_bytes(384, "big") + session_key).digest()
+
+# --- openssl CLI (Ed25519) ---
 def openssl_available():
     try:
-        subprocess.run(["openssl", "version"], capture_output=True, timeout=10, check=True); return True
-    except Exception: return False
+        subprocess.run(["openssl", "version"], capture_output=True, timeout=10, check=True)
+        return True
+    except Exception:
+        return False
 
 def _run_openssl(args, inp=None):
     r = subprocess.run(["openssl"] + args, input=inp, capture_output=True, timeout=30)
-    if r.returncode != 0: raise SignBootError("openssl that bai (%s): %s" % (" ".join(args), r.stderr.decode(errors="replace")[:200]))
+    if r.returncode != 0:
+        raise SignBootError("openssl that bai (%s): %s" % (" ".join(args), r.stderr.decode(errors="replace")[:200]))
     return r.stdout
 
 def gen_ed25519_keypair():
-    if not openssl_available(): raise SignBootError("Can openssl de tao khoa Ed25519, nhung a-Shell khong co openssl")
-    priv = _run_openssl(["genpkey", "-algorithm", "ED25519"])
-    der = _run_openssl(["pkey", "-pubout", "-outform", "DER"], inp=priv)
-    return priv, der[-32:]  # 32 byte cuoi cua DER = raw public key
+    """Tao cap khoa Ed25519 PURE PYTHON (sb_ed25519), tra (seed_32, pub_32).
+    Giu ten ham cu; gia tri tra ve gio la seed thay vi PEM (xem _get_or_create_identity)."""
+    import secrets as _sec
+    from sb_ed25519 import keypair_from_seed
+    seed = _sec.token_bytes(32)
+    _s, pub = keypair_from_seed(seed)
+    return seed, pub
 
-def ed25519_sign(priv_pem, data):
-    if not openssl_available(): raise SignBootError("Can openssl de ky Ed25519, nhung a-Shell khong co openssl")
-    with open(os.path.join(HOME, "_ed_tmp.pem"), "wb") as f: f.write(priv_pem)
-    try: return _run_openssl(["pkeyutl", "-sign", "-inkey", os.path.join(HOME, "_ed_tmp.pem"), "-rawin", "-in", "/dev/stdin"], inp=data)
-    finally:
-        try: os.remove(os.path.join(HOME, "_ed_tmp.pem"))
-        except Exception: pass
+def _ed_pub_pem_from_raw(raw_pub):
+    # SPKI DER cho Ed25519: 302a300506032b6570032100 + 32 byte raw pub.
+    der = bytes.fromhex("302a300506032b6570032100") + raw_pub
+    return _run_openssl(["pkey", "-pubin", "-inform", "DER", "-outform", "PEM"], inp=der)
 
-def x25519_derive(priv_pem, peer_pub_raw):
-    raise SignBootError("X25519 derive qua openssl CLI chua du tin cay trong a-Shell (can peer key dang PEM) — dung o buoc Pair-Verify, xem README v4")
+def ed25519_sign(priv_seed_or_pem, data):
+    """Ky Ed25519 PURE PYTHON. Nhan seed 32 byte (v6) hoac PEM cu (se bao loi
+    ro rang neu la PEM — hay xoa rppairing.json de tao identity moi)."""
+    from sb_ed25519 import sign as _pure_sign
+    if isinstance(priv_seed_or_pem, (bytes, bytearray)) and len(priv_seed_or_pem) == 32 and not priv_seed_or_pem.startswith(b"-----"):
+        return _pure_sign(bytes(priv_seed_or_pem), data)
+    raise SignBootError("Khoa Ed25519 cu dang PEM/openssl — xoa rppairing.json de signboot tao identity moi (pure Python)")
+
+def ed25519_verify(raw_pub, data, signature):
+    """Tra True neu chu ky dung, False neu sai (khong nem loi). Pure Python."""
+    from sb_ed25519 import verify as _pure_verify
+    return _pure_verify(raw_pub, data, signature)
+
+def x25519_derive(priv_bytes, peer_pub_raw):
+    # v5: da co X25519 pure Python — khong can openssl nua.
+    return x25519_scalarmult(priv_bytes, peer_pub_raw)
 
 def chacha20_poly1305_encrypt(key, nonce, plaintext, aad=b""):
-    raise SignBootError("ChaCha20-Poly1305 KHONG co trong Python stdlib; openssl enc khong ho tro AEAD tag — khong the ma hoa tin RPPairing mot cach dung. Dung o buoc Pair-Verify.")
+    from sb_chacha import chacha20_poly1305_encrypt as _enc
+    return _enc(key, nonce, plaintext, aad)
 
-# --- RPPairing socket: magic + BE16 len + JSON ---
+def chacha20_poly1305_decrypt(key, nonce, ciphertext_and_tag, aad=b""):
+    from sb_chacha import chacha20_poly1305_decrypt as _dec
+    return _dec(key, nonce, ciphertext_and_tag, aad)
+
+def _pad_nonce(text):
+    # Nonce ChaCha 12 byte: "\x00\x00\x00\x00" + ten 8 byte (PV-Msg02...).
+    return b"\x00\x00\x00\x00" + text.encode()
+
+
+# --- RPPairing socket: magic + BE16 len + JSON envelope ---
 class RPPairingSocket:
     def __init__(self, timeout=15):
         self.sock = socket.create_connection((RPPAIRING_HOST, RPPAIRING_PORT), timeout=timeout)
-    def send(self, obj):
+        self.seq = 0            # sequence_number cho streamEncrypted
+        self.enc_seq = 0        # encrypted_sequence_number
+        self.client_cipher_key = None
+        self.server_cipher_key = None
+
+    def _send_json(self, obj):
         data = json.dumps(obj).encode()
         self.sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
-    def recv(self):
-        hdr = self._exact(11)
-        if hdr[:9] != MAGIC: raise SignBootError("RPPairing tra ve magic sai: %r" % hdr[:9])
-        n = struct.unpack(">H", hdr[9:11])[0]
-        return json.loads(self._exact(n).decode())
+
     def _exact(self, n):
         buf = b""
         while len(buf) < n:
             c = self.sock.recv(n - len(buf))
-            if not c: raise SignBootError("RPPairing dong ket noi giua chung")
+            if not c:
+                raise SignBootError("RPPairing dong ket noi giua chung")
             buf += c
         return buf
-    def close(self):
-        try: self.sock.close()
-        except Exception: pass
 
+    def recv_json(self):
+        hdr = self._exact(11)
+        if hdr[:9] != MAGIC:
+            raise SignBootError("RPPairing tra ve magic sai: %r" % hdr[:9])
+        n = struct.unpack(">H", hdr[9:11])[0]
+        raw = self._exact(n)
+        try:
+            return json.loads(raw.decode())
+        except Exception:
+            raise SignBootError("RPPairing tra ve JSON khong doc duoc: %s" % raw[:300])
+
+    def send_plain(self, obj):
+        # {"message": {"plain": {"_0": obj}}}
+        self._send_json({"message": {"plain": {"_0": obj}}})
+
+    def send_event(self, obj):
+        # {"event": {"_0": obj}} — pairingData events (jkcoxson muc 8).
+        self._send_json({"event": {"_0": obj}})
+
+    def _unwrap(self, msg):
+        """Tra payload trong (plain / streamEncrypted / event)."""
+        if not isinstance(msg, dict):
+            raise SignBootError("RPPairing tra ve dang khong biet: %s" % str(msg)[:300])
+        if "message" in msg:
+            inner = msg["message"]
+            if "plain" in inner:
+                return inner["plain"].get("_0"), False
+            if "streamEncrypted" in inner:
+                b64 = inner["streamEncrypted"].get("_0", "")
+                return base64.b64decode(b64), True
+        if "event" in msg:
+            return msg["event"].get("_0"), False
+        if "error" in msg:
+            raise SignBootError("RPPairing bao loi: %s" % msg.get("error"))
+        raise SignBootError("RPPairing tra ve dang khong biet: %s" % str(msg)[:300])
+
+    def recv_plain(self):
+        payload, enc = self._unwrap(self.recv_json())
+        if enc:
+            raise SignBootError("RPPairing: doi tin plain nhung nhan duoc tin ma hoa")
+        return payload
+
+    def send_encrypted(self, obj):
+        # jkcoxson muc 10: JSON bytes -> ChaCha20-Poly1305 (client key),
+        # nonce = [enc_seq u64 LE][00 00 00 00], AAD rong, gui dang
+        # streamEncrypted + sequence_number hien tai.
+        if self.client_cipher_key is None:
+            raise SignBootError("Gui request ma hoa khi chua co client cipher (chua Pair-Verify xong)")
+        data = json.dumps(obj).encode()
+        nonce = struct.pack("<Q", self.enc_seq) + b"\x00\x00\x00\x00"
+        ct = chacha20_poly1305_encrypt(self.client_cipher_key, nonce, data)
+        self._send_json({"message": {"streamEncrypted": {"_0": base64.b64encode(ct).decode()}},
+                         "sequenceNumber": self.seq})
+        self.seq += 1
+
+    def recv_encrypted(self):
+        payload, enc = self._unwrap(self.recv_json())
+        if not enc:
+            raise SignBootError("RPPairing: doi tin ma hoa nhung nhan duoc tin plain: %s" % str(payload)[:200])
+        if self.server_cipher_key is None:
+            raise SignBootError("Nhan tin ma hoa khi chua co server cipher (chua Pair-Verify xong)")
+        nonce = struct.pack("<Q", self.enc_seq) + b"\x00\x00\x00\x00"
+        plain = chacha20_poly1305_decrypt(self.server_cipher_key, nonce, payload)
+        self.enc_seq += 1
+        try:
+            return json.loads(plain.decode())
+        except Exception:
+            raise SignBootError("Tin ma hoa giai ra khong phai JSON: %s" % plain[:200])
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _derive_main_ciphers(encryption_key):
+    # jkcoxson muc 10 — chinh xac theo spec.
+    client_key = hkdf_sha512(None, encryption_key, "ClientEncrypt-main", 32)
+    server_key = hkdf_sha512(None, encryption_key, "ServerEncrypt-main", 32)
+    return client_key, server_key
+
+
+# --- Pairing file (rppairing.json, mode 0600) ---
 def load_rppairing_file():
     if os.path.exists(PAIRING_FILE):
-        with open(PAIRING_FILE) as f: return json.load(f)
+        with open(PAIRING_FILE) as f:
+            return json.load(f)
     return None
 
 def save_rppairing_file(obj):
-    with open(PAIRING_FILE, "w") as f: json.dump(obj, f)
+    with open(PAIRING_FILE, "w") as f:
+        json.dump(obj, f)
     os.chmod(PAIRING_FILE, 0o600)
+
+def _b64(b):
+    return base64.b64encode(b).decode()
+
+def _ub64(s):
+    return base64.b64decode(s) if s else None
+
+def _get_or_create_identity():
+    """Tra (pairing_dict, ed_priv_seed_bytes, ed_pub_raw). Neu chua co
+    file thi tao identity moi (Ed25519 PURE PYTHON + identifier UUID) va luu.
+    100% do signboot tao — KHONG doc file cua bat ky du an nao khac."""
+    import uuid
+    from sb_ed25519 import keypair_from_seed
+    saved = load_rppairing_file()
+    if saved and saved.get("ed_private_seed_b64"):
+        import base64 as _b64mod
+        priv = _b64mod.b64decode(saved["ed_private_seed_b64"])
+        pub = _ub64(saved.get("ed_public_b64") or "")
+        return saved, priv, pub
+    if saved and saved.get("ed_private_pem_b64"):
+        # File cu (v5.x, openssl PEM): khong dung nua, tao identity moi.
+        warn("File ghep noi cu dung PEM/openssl — tao identity Ed25519 moi (pure Python)")
+        saved = None
+    import secrets as _sec
+    seed = _sec.token_bytes(32)
+    _seed, pub_raw = keypair_from_seed(seed)
+    ident = str(uuid.uuid4()).upper()
+    obj = {"identifier": ident, "ed_private_seed_b64": _b64(seed),
+           "ed_private_pem_b64": None,
+           "ed_public_b64": _b64(pub_raw), "alt_irk_b64": _b64(secrets.token_bytes(16)),
+           "psk_b64": None, "shared_secret_b64": None, "source": "signboot-new"}
+    save_rppairing_file(obj)
+    return obj, seed, pub_raw
+
+
+def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
+    """Pair-Verify that (HAP M1-M4). Tra shared_secret (32 byte) = PSK.
+    Luu PSK vao rppairing.json ngay sau M4 thanh cong."""
+    ident = pairing["identifier"]
+    x_priv, x_pub = x25519_keypair()
+    # M1: Method=0, State=0x01, PublicKey = X25519 tam.
+    tlv = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01"),
+                      (TLV_PUBLIC_KEY, x_pub)])
+    sock.send_event({"pairingData": _b64(tlv)})
+    # M2: State=0x02, PublicKey may, EncryptedData.
+    payload = sock.recv_plain()
+    tlv2 = tlv_decode(_ub64(payload.get("pairingData", "")) if isinstance(payload, dict) else b"")
+    if TLV_ERROR in tlv2:
+        raise SignBootError("Pair-Verify M2 bao loi: %s" % tlv2[TLV_ERROR])
+    if tlv2.get(TLV_STATE) != b"\x02":
+        raise SignBootError("Pair-Verify M2: doi State=0x02, nhan duoc %s" % tlv2.get(TLV_STATE))
+    dev_x_pub = tlv2[TLV_PUBLIC_KEY]
+    enc_data = tlv2[TLV_ENCRYPTED_DATA]
+    shared_secret = x25519_scalarmult(x_priv, dev_x_pub)
+    enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared_secret,
+                          "Pair-Verify-Encrypt-Info", 32)
+    plain2 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PV-Msg02"), enc_data)
+    tlv2d = tlv_decode(plain2)
+    dev_ident = tlv2d.get(TLV_IDENTIFIER, b"").decode(errors="replace")
+    dev_sig = tlv2d.get(TLV_SIGNATURE)
+    # Kiem tra chu ky M2 neu co khoa cong khai lau dai cua may.
+    dev_ed_pub = _ub64(pairing.get("device_ed_public_b64") or "")
+    if dev_sig and dev_ed_pub:
+        material = dev_x_pub + dev_ident.encode() + x_pub
+        if not ed25519_verify(dev_ed_pub, material, dev_sig):
+            raise SignBootError("Pair-Verify M2: chu ky cua may khong dung — may khong phai may da ghep noi")
+        ok("Chu ky M2 cua may dung")
+    elif dev_sig:
+        warn("Khong co khoa cong khai lau dai cua may de kiem tra chu ky M2 — bo qua buoc kiem tra (se biet o M4/createListener neu sai)")
+    # M3: material = our_x_pub || identifier || device_x_pub, ky Ed25519.
+    material = x_pub + ident.encode() + dev_x_pub
+    sig = ed25519_sign(ed_priv_pem, material)
+    m3_plain = tlv_encode([(TLV_SIGNATURE, sig), (TLV_IDENTIFIER, ident)])
+    m3_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PV-Msg03"), m3_plain)
+    tlv3 = tlv_encode([(TLV_STATE, b"\x03"), (TLV_ENCRYPTED_DATA, m3_enc)])
+    sock.send_event({"pairingData": _b64(tlv3)})
+    # M4: State=0x04 = thanh cong (co the la event hoac plain).
+    payload4 = sock.recv_plain()
+    tlv4 = tlv_decode(_ub64(payload4.get("pairingData", "")) if isinstance(payload4, dict) else b"")
+    if TLV_ERROR in tlv4:
+        raise SignBootError("Pair-Verify M4 bao loi: %s" % tlv4[TLV_ERROR])
+    if tlv4.get(TLV_STATE) not in (b"\x04", b""):
+        warn("Pair-Verify M4: State khong phai 0x04 (%s), van thu tiep" % tlv4.get(TLV_STATE))
+    # PSK = shared_secret — luu NGAY, lan sau dung lai khong can verify lai.
+    pairing["psk_b64"] = _b64(shared_secret)
+    pairing["shared_secret_b64"] = _b64(shared_secret)
+    pairing["source"] = "pair-verify"
+    save_rppairing_file(pairing)
+    ok("Pair-Verify xong — PSK (shared secret X25519) da luu vao rppairing.json")
+    log("PSK: tu Pair-Verify vua chay (shared secret), KHONG phai tu file cu")
+    return shared_secret
+
+
+def pair_setup_not_supported():
+    """v6: Pair-Setup KHONG con 'khong ho tro' nua — chay host mode.
+    Goi run_pair_setup_host() trong sb_pairsetup.py (tu tao, khong dung
+    file cua ai). Ham nay chi giu ten cu de code cu khong vo."""
+    from sb_pairsetup import run_pair_setup_host
+    return run_pair_setup_host()
+
+
+def _find_port(obj):
+    """Tim port trong response createListener (nhieu dang co the)."""
+    if isinstance(obj, dict):
+        for k in ("port", "listenerPort", "servicePort", "tunnelPort", "localPort"):
+            if isinstance(obj.get(k), int) and obj[k] > 0:
+                return obj[k]
+        for v in obj.values():
+            p = _find_port(v)
+            if p:
+                return p
+    if isinstance(obj, list):
+        for v in obj:
+            p = _find_port(v)
+            if p:
+                return p
+    return None
+
 
 def rppairing_lockdown():
     """Thu mo lockdownd qua RPPairing. Tra socket lockdownd neu thanh cong.
-    Hien tai DUNG o buoc TLS-PSK/CDTunnel — bao loi ro buoc do."""
+    Luong that (v6): neu chua co file ghep noi -> Pair-Setup host mode
+    (sb_pairsetup) -> handshake -> Pair-Verify -> luu PSK ->
+    createListener (ma hoa) -> socket TCP MOI toi port listener ->
+    TLS-PSK (PSK = shared_secret) -> CDTunnel -> RSD."""
     log("Thu RPPairing %s:%d (wire protocol 19)..." % (RPPAIRING_HOST, RPPAIRING_PORT))
-    if not openssl_available():
-        raise SignBootError("RPPairing can openssl (Ed25519/X25519), nhung a-Shell khong co openssl — khong the ghep noi RPPairing")
-    saved = load_rppairing_file()
+    # v6: Ed25519 pure Python (sb_ed25519) — khong can openssl nua.
+    pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
+    if not pairing.get("device_ed_public_b64"):
+        log("Chua co file ghep noi cua may — chay Pair-Setup host mode (tu tao, khong dung file ai)")
+        pairing = pair_setup_not_supported()
+        pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
     sock = RPPairingSocket()
+    handed_off = False
     try:
-        if saved:
-            log("Co file RPPairing cu — thu Pair-Verify...")
-            sock.send({"method": "pairVerify", "pairingFile": saved})
-            resp = sock.recv()
-            if resp.get("error"): raise SignBootError("Pair-Verify that bai: %s" % resp.get("error"))
-        else:
-            log("Chua co file RPPairing — can Pair-Setup (SRP-3072, ma 6 so trong Cai Dat)")
-            raise SignBootError("Pair-Setup can SRP-3072 + ChaCha20-Poly1305 de doi ma 6 so — ChaCha20-Poly1305 khong lam duoc bang stdlib/openssl CLI (xem sb_rppairing.py: chacha20_poly1305_encrypt). Hay ghep noi lan dau bang siboot, roi dung lai file RPPairing do.")
-        sock.send({"method": "createListener"})
-        resp = sock.recv()
-        if resp.get("error"): raise SignBootError("createListener that bai: %s" % resp.get("error"))
-        # Buoc tiep theo: TLS-PSK 1.2 + CDTunnel + userspace TCP -> RSD.
-        raise SignBootError("RPPairing da xac thuc, nhung buoc tiep theo KHONG lam duoc o day: TLS-PSK (Python ssl khong ho tro PSK) + CDTunnel (IPv6) + userspace TCP toi RSD. Day la phan kho nhat cua v4 — can thu vien idevice (nhu siboot) hoac dich vu ngoai. Khong gia vo thanh cong.")
+        # 1) Handshake: hostOptions wireProtocolVersion=19 (jkcoxson muc 16).
+        sock.send_plain({"request": {"_0": {"hostOptions": {"wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}})
+        try:
+            hs = sock.recv_plain()
+            log("Handshake tra ve: %s" % str(hs)[:200])
+        except SignBootError as e:
+            warn("Handshake khong doc duoc phan hoi (%s) — van thu Pair-Verify" % e)
+        # 2) Pair-Verify (hoac dung PSK cu neu file da co psk va may chap nhan).
+        #    Luon chay Pair-Verify de lay shared_secret moi; PSK cu chi
+        #    dung lam du phong neu Pair-Verify bao may khong nhan dien.
+        try:
+            shared_secret = pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw)
+            psk_source = "pair-verify-moi"
+        except SignBootError as e:
+            saved_psk = _ub64(pairing.get("psk_b64") or "")
+            if saved_psk:
+                warn("Pair-Verify that bai (%s) — thu dung PSK da luu tu lan truoc" % e)
+                shared_secret = saved_psk
+                psk_source = "psk-da-luu"
+            else:
+                raise
+        # 3) Cipher chinh cho request ma hoa (jkcoxson muc 10).
+        client_key, server_key = _derive_main_ciphers(shared_secret)
+        sock.client_cipher_key = client_key
+        sock.server_cipher_key = server_key
+        # 4) createListener (request da ma hoa).
+        sock.send_encrypted({"request": {"_0": {"createListener": {"transportProtocolType": "tcp"}}}})
+        resp = sock.recv_encrypted()
+        log("createListener tra ve: %s" % str(resp)[:300])
+        port = _find_port(resp)
+        if not port:
+            raise SignBootError("createListener khong tra ve port (phan hoi: %s) — khong mo duoc duong ham" % str(resp)[:300])
+        ok("createListener xong — listener o port %d" % port)
+        # 5) Socket TCP MOI toi listener, TLS-PSK voi PSK = shared_secret.
+        log("PSK dung cho TLS: tu %s (shared secret X25519, 32 byte)" % psk_source)
+        tun_sock = socket.create_connection((RPPAIRING_HOST, port), timeout=15)
+        try:
+            from sb_tlspsk import tls_psk_connect
+            from sb_cdtunnel import cdtunnel_connect
+            tls = tls_psk_connect(tun_sock, shared_secret, pairing["identifier"])
+            log("TLS-PSK xong — mo CDTunnel toi RSD...")
+            stream = cdtunnel_connect(_TLSStreamAdapter(tls), "::1", "::1", 62078)
+        except Exception:
+            try:
+                tun_sock.close()
+            except Exception:
+                pass
+            raise
+        ok("CDTunnel toi RSD xong — lockdownd san sang")
+        handed_off = True
+        return _TunnelSocket(stream)
     finally:
-        sock.close()
+        if not handed_off:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def ids_host_id():
+    """HostID dung lam PSK identity (luu o host.json, nhu sb_pairing)."""
+    import json
+    hp = os.path.join(HOME, "host.json")
+    if os.path.exists(hp):
+        with open(hp) as f:
+            return json.load(f).get("HostID", "signboot")
+    return "signboot"
+
+
+class _TLSStreamAdapter:
+    """TLSRecordLayer.recv() khong nhan tham so n; CDTunnel can recv(n)
+    tra dung n byte — lop nay dem them bo nho dem de dap ung."""
+    def __init__(self, layer):
+        self.layer = layer
+        self._buf = bytearray()
+
+    def send(self, data):
+        return self.layer.send(data)
+
+    def recv(self, n):
+        while len(self._buf) < n:
+            chunk = self.layer.recv()
+            if not chunk:
+                raise SignBootError("TLS-PSK: duong ham dong giua chung")
+            self._buf += chunk
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def settimeout(self, t):
+        return None
+
+
+class _TunnelSocket:
+    """Adapter de socket lockdownd (sendall/recv/close) chay tren
+    CDTunnelStream (send/recv/close)."""
+    def __init__(self, stream):
+        self.stream = stream
+
+    def sendall(self, data):
+        self.stream.send(data)
+
+    def recv(self, n):
+        return self.stream.recv(n)
+
+    def close(self):
+        try:
+            self.stream.close()
+        except Exception:
+            pass
+
+
+def _self_test():
+    ok_lines = []
+    # X25519: vector da kiem tra cheo voi openssl pkeyutl -derive
+    # (vector RFC 7748 ghi nho bi thieu 1 ky tu nen khong dung nua).
+    alice_priv = bytes.fromhex("787ac5a53b66cc01b4324d7be12e32fcfefabcfb4042a1a612ce459c4cd68454")
+    alice_pub_want = bytes.fromhex("a1cefcef8f2b9ea0fcf03a1f2286e9c5e61b51891aedd040c41f756fd402f569")
+    assert x25519_scalarmult(alice_priv, (9).to_bytes(32, "little")) == alice_pub_want
+    bob_priv = bytes.fromhex("48d28e4297331d98b5eecf14f5b2f6b80c748ae753960b717e72ed8ee87e415f")
+    bob_pub = bytes.fromhex("016997d411d4af111bdc5d5abe8e7c18de1fb05223034d7e9afcf1052199b556")
+    shared_want = bytes.fromhex("94da88b166ac7b620a912d4ee9243e22f2bf88ebc8adf69dd3002dbae96b400d")
+    assert x25519_scalarmult(alice_priv, bob_pub) == shared_want
+    assert x25519_scalarmult(bob_priv, alice_pub_want) == shared_want
+    ok_lines.append("X25519 vector OK (kiem tra cheo openssl, DH 2 chieu giong nhau)")
+    # HKDF pair-verify: xac dinh + dung do dai; PSK = shared secret.
+    k1 = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared_want, "Pair-Verify-Encrypt-Info", 32)
+    k2 = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared_want, "Pair-Verify-Encrypt-Info", 32)
+    assert len(k1) == 32 and k1 == k2
+    ok_lines.append("HKDF-SHA512 Pair-Verify-Encrypt xac dinh, 32 byte OK")
+    # Main ciphers muc 10: 2 key khac nhau, 32 byte.
+    ck, sk = _derive_main_ciphers(shared_want)
+    assert len(ck) == 32 and len(sk) == 32 and ck != sk
+    ok_lines.append("Main ciphers ClientEncrypt-main/ServerEncrypt-main OK")
+    # SRP: A/B hop le, session key 64 byte, proof 64 byte, xac dinh.
+    A, a = srp_client_start()
+    assert 1 < A < SRP_N
+    sess = srp_client_session(a, A, 123456789, b"\x00" * 16, "123456")
+    assert len(sess) == 64
+    assert srp_client_session(a, A, 123456789, b"\x00" * 16, "123456") == sess
+    assert len(srp_client_proof(A, 123456789, sess, b"\x00" * 16)) == 64
+    ok_lines.append("SRP-3072 (SHA-512) A/session-key/proof OK")
+    # OPack device-info blob round-trip (dung trong pair-setup).
+    blob = {"altIRK": bytes(range(16)), "model": "iPhone18,2"}
+    assert opack_decode(opack_encode(blob)) == blob
+    ok_lines.append("OPack device-info blob round-trip OK")
+    for line in ok_lines:
+        print("PASS:", line)
+    print("sb_rppairing self-test: %d/%d passed" % (len(ok_lines), len(ok_lines)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())

@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 4.0.0
+# install.sh — signboot 6.0.0
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
@@ -7,7 +7,7 @@
 #   2) Kiem tra SHA-256 cua file tai ve (neu co file .sha256 trong repo).
 #   3) Dat vao ~/.signboot/, them lenh `signboot` de chay lai sau nay.
 #   4) Chay `python3 signboot.py` ngay.
-# KHONG tai code/binary cua siboot, KHONG gui mat khau di dau.
+# KHONG tai code/file cua bat ky du an nao khac, KHONG gui mat khau di dau.
 # Neu tai ve that bai (mang chan raw.githubusercontent.com), thu doi
 # REPO_RAW thanh https://cdn.jsdelivr.net/gh/aenkahonguyen-bot/SignBoot@main/
 
@@ -23,13 +23,13 @@ fi
 rm -f "$DEST/.write-test" 2>/dev/null || true
 BIN="$DEST/bin"
 
-echo "signboot 4.0.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 6.0.0 — cai dat (chi tai code Python cua SignDev)"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
 curl -fsSL "$REPO_RAW/signboot.py" -o "$DEST/signboot.py"
 mkdir -p "$DEST/signboot"
-for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_signer.py sb_installer.py; do
+for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_chacha.py sb_tlspsk.py sb_cdtunnel.py sb_ed25519.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_signer.py sb_installer.py; do
   echo "-> Dang tai signboot/$f ..."
   curl -fsSL "$REPO_RAW/signboot/$f" -o "$DEST/signboot/$f"
 done

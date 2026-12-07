@@ -1,6 +1,6 @@
 # sb_common.py — signboot: dung chung (log, cau hinh, HTTP, plist)
 # signboot la tool RIENG cua SignDev, viet moi tu dau (Python stdlib only).
-# KHONG copy code/binary cua siboot. Chi dung lai cac giao thuc cong khai
+# KHONG dung code/file cua bat ky du an nao khac. Chi dung lai cac giao thuc cong khai
 # da duoc dung trong SignDev v2 (Anisette v3, GSA SRP-6a, portal v1) va
 # libimobiledevice (usbmux/lockdownd).
 # Chay bang python3 co san trong a-Shell / a-Shell mini (native, co socket).
@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "4.0.0"
+SIGNBOOT_VERSION = "6.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 

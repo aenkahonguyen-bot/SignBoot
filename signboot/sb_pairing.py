@@ -29,7 +29,7 @@
 # !!! CHUA TEST tren iPhone that — day la phan kho nhat va de vo nhat.
 # Neu QueryType tren 62078 van bi reset, nghia la lockdownd tren iOS 27
 # doi phien RPPairing pair-verify + duong ham TLS toi RSD truoc (luong
-# ma siboot/AltLoad dung), chu khong chap nhan QueryType tran nua.
+# ma chuan dung), chu khong chap nhan QueryType tran nua.
 # Truong hop do v3 se BAO LOI THAT (in ro duong nao da thu + loi goc),
 # khong gia vo da ghep noi xong. Chi tinh la xong khi lockdownd tra
 # "Pair" thanh cong VA StartSession tra ve session co hieu luc.

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-# signboot 4.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 6.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
 #   python3 signboot.py --selftest     (tu test phan lam duoc offline)
 #   python3 signboot.py --help
 #
-# KHONG copy code/binary cua siboot. Chi dung lai cac giao thuc cong khai
+# KHONG dung code/file cua bat ky du an nao khac. Chi dung lai cac giao thuc cong khai
 # (usbmux/lockdownd, Anisette v3, GSA SRP-6a, portal v1, zsign).
 # Mat khau Apple ID CHI gui cho Apple, KHONG ghi log, KHONG luu file
 # (tru khi user chon luu, file quyen 0600). Hay dung Apple ID PHU.
