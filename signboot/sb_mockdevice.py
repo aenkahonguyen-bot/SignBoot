@@ -1,5 +1,11 @@
 # sb_mockdevice.py — signboot v9.1: mock iPhone NGHIEM NGAT + che do chan doan.
 #
+# v9.8 (2026-12-07): them MockRPPairingServer — mock phia MAY cho phan
+#   SAU Pair-Setup (Pair-Verify + createListener + TLS-PSK server +
+#   CDTunnel server + RSD lockdownd chi tra QueryType) de test TRON
+#   LUONG THAT cua host (sb_pairing.connect_lockdown) trong 1 lan chay,
+#   khong can iPhone that; send_m5 co the ky theo 3 material (spec /
+#   host_pub / legacy / bad) de test M5; test (15) tron luong, (16) M5.
 # v9.0 (2026-12-07): mock doi theo dang BariStore (forRequestIdentifier=0
 #   SO NGUYEN, KHONG correlationIdentifier) — tu choi dang echo v8.9;
 #   them test (7): M1 cham 20 giay tren CUNG ket noi (mo phong nhap
@@ -37,7 +43,10 @@
 # 100% code cua SignDev, chi dung tai lieu cong khai lam tai lieu tham khao.
 import base64
 import hashlib
+import hmac
 import json
+import os
+import plistlib
 import secrets
 import socket
 import struct
@@ -45,6 +54,9 @@ import threading
 import time
 
 from sb_common import HOME, log, ok, warn
+from sb_cdtunnel import (FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN,
+                         IPPROTO_TCP, ipv6_build, ipv6_parse, tcp_build,
+                         tcp_parse, _mss_option)
 from sb_cryptolib import (chacha20_poly1305_decrypt,
                           chacha20_poly1305_encrypt,
                           ed25519_keypair_from_seed, ed25519_sign,
@@ -52,10 +64,18 @@ from sb_cryptolib import (chacha20_poly1305_decrypt,
 from sb_opack import opack_decode
 from sb_pairsetup import (MAGIC, _accessory_x, _pad_nonce,
                           _recv_envelope, _setup_cipher_key)
-from sb_rppairing import (SRP_G, SRP_N, _min_bytes, tlv_decode, tlv_encode,
+from sb_rppairing import (SRP_G, SRP_N, _derive_main_ciphers, _min_bytes,
+                          hkdf_sha512, tlv_decode, tlv_encode,
+                          x25519_keypair, x25519_scalarmult,
                           TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_IDENTIFIER,
                           TLV_INFO, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
                           TLV_SALT, TLV_SIGNATURE, TLV_STATE)
+from sb_tlspsk import (TLSRecordLayer, _finished_verify_data,
+                       _hs_msg, derive_psk_keys, _HS_CLIENT_HELLO,
+                       _HS_CLIENT_KEY_EXCHANGE, _HS_FINISHED,
+                       _HS_SERVER_HELLO, _HS_SERVER_HELLO_DONE,
+                       _RT_CHANGE_CIPHER_SPEC, _RT_HANDSHAKE,
+                       PSK_SUITE, TLS_VERSION)
 
 HANDSHAKE_DEADLINE = 5.0
 MOCK_DEVICE_IDENT = "MOCK-DEVICE-1"
@@ -168,6 +188,8 @@ class StrictMockDevice:
             "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
             for _ in range(6))
         self.salt = self.B = self.A = self.a = self.sess = None
+        self.dev_seed = None  # v9.8: khoa lau dai cua may (Ed25519), dat o send_m5
+        self.dev_pub = None   # v9.8: khoa cong khai lau dai cua may, dung cho Pair-Verify sau
 
     def _v(self, passed, text):
         self.verdicts.append((bool(passed), text))
@@ -476,11 +498,33 @@ class StrictMockDevice:
                        "(nhan %r)" % (m4.get(TLV_ERROR) or b"").hex())
 
     # ---------- M5 / M6 ----------
-    def send_m5(self):
+    def send_m5(self, m5_material="spec", host_pub=None):
+        """v9.8 — ky M5 theo HAP spec: dev_pub || ident || dev_pub.
+        m5_material="host_pub": dev_pub || ident || host_pub (dang
+        Pair-Verify M2, host_pub truyen vao vi mock chi biet khoa host
+        o M6); "legacy": dev_pub || ident || A-384 (dang cu sai tren
+        may that). Luu dev_seed/dev_pub tren self de test Pair-Verify
+        sau dung lai khoa lau dai cua may."""
         dev_seed = secrets.token_bytes(32)
         _ds, dev_pub = ed25519_keypair_from_seed(dev_seed)
-        sig5 = ed25519_sign(dev_seed, dev_pub + MOCK_DEVICE_IDENT.encode()
-                             + self.A.to_bytes(384, "big"))
+        self.dev_seed = dev_seed
+        self.dev_pub = dev_pub
+        if m5_material == "host_pub":
+            _hp = host_pub if host_pub is not None else getattr(self, "host_pub", None)
+            if _hp is None:
+                raise ValueError("send_m5(host_pub): can host_pub (lay tu ctx['host_pub'])")
+            _mat5 = dev_pub + MOCK_DEVICE_IDENT.encode() + _hp
+        elif m5_material == "legacy":
+            _mat5 = dev_pub + MOCK_DEVICE_IDENT.encode() \
+                + self.A.to_bytes(384, "big")
+        elif m5_material == "bad":
+            # v9.8 — test am: ky 1 material HOAN TOAN SAI (khong phai
+            # bat ky dang nao host thu) — host PHAI bao loi M5, dung
+            # luong, khong luu file ghep noi.
+            _mat5 = b"material sai hoan toan - khong phai M5"
+        else:  # "spec" — mac dinh, dung HAP spec
+            _mat5 = dev_pub + MOCK_DEVICE_IDENT.encode() + dev_pub
+        sig5 = ed25519_sign(dev_seed, _mat5)
         plain5 = tlv_encode([(TLV_IDENTIFIER, MOCK_DEVICE_IDENT),
                              (TLV_PUBLIC_KEY, dev_pub),
                              (TLV_SIGNATURE, sig5),
@@ -644,6 +688,326 @@ class StrictMockDevice:
                 pass
 
 
+class MockRPPairingServer:
+    """v9.8 — mock phia MAY cho phan sau Pair-Setup: Pair-Verify +
+    createListener (RPPairing) + TLS-PSK server + CDTunnel server +
+    RSD lockdownd (chi tra QueryType). Dung de test TRON LUONG THAT
+    cua host (sb_pairing.connect_lockdown) ma khong can iPhone that.
+    Chi dung trong test — khong phai code chay that.
+
+    Khoa lau dai cua may (dev_seed/dev_pub) phai la cua mock Pair-Setup
+    (lay tu mock.run_full) — neu khong thi Pair-Verify se loi chu ky
+    (dung nhu may that neu file ghep noi sai)."""
+
+    def __init__(self, pairing, dev_seed, dev_pub,
+                 dev_ident=MOCK_DEVICE_IDENT):
+        self.pairing = pairing
+        self.dev_seed = dev_seed
+        self.dev_pub = dev_pub
+        self.dev_ident = dev_ident
+        self.host_ed_pub = base64.b64decode(pairing["ed_public_b64"])
+        self.identifier = pairing["identifier"]
+        self.shared_secret = None
+        self._srv = None
+        self.port = None
+        self._err = None
+        self._stop = threading.Event()
+
+    # ---------- RPPairing framing ----------
+    def _recv_frame(self, conn):
+        hdr = b""
+        while len(hdr) < 11:
+            c = conn.recv(11 - len(hdr))
+            if not c:
+                raise SignBootError("mock rppairing: dong ket noi khi doc header")
+            hdr += c
+        assert hdr[:9] == MAGIC, hdr
+        n = struct.unpack(">H", hdr[9:11])[0]
+        buf = b""
+        while len(buf) < n:
+            c = conn.recv(n - len(buf))
+            if not c:
+                raise SignBootError("mock rppairing: dong ket noi khi doc body")
+            buf += c
+        return json.loads(buf.decode())
+
+    def _send_frame(self, conn, obj):
+        data = json.dumps(obj, separators=(",", ":")).encode()
+        conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+
+    @staticmethod
+    def _event_tlv(tlv_bytes):
+        return {"event": {"_0": {"pairingData":
+                                 base64.b64encode(tlv_bytes).decode()}}}
+
+    @staticmethod
+    def _unwrap_tlv(frame):
+        try:
+            return base64.b64decode(
+                frame["event"]["_0"]["pairingData"])
+        except Exception:
+            raise SignBootError("mock rppairing: frame khong co event pairingData")
+
+    # ---------- handshake ----------
+    def _handshake(self, conn):
+        """Nhan handshake plain cua host (request hostOptions
+        wireProtocolVersion=19) roi tra phan hoi plain. Host chi log
+        phan hoi nay (khong kiem tra ky) — nhung PHAI tra, neu khong
+        host cho recv_plain mai roi bao dong ket noi."""
+        frame = self._recv_frame(conn)
+        req = frame.get("message", {}).get("plain", {}).get("_0", {})
+        assert "request" in req, req
+        self._send_frame(conn, {"message": {"plain": {"_0": {
+            "response": {"_0": {"hostOptions": {
+                "wireProtocolVersion": 19}}}}}}})
+
+    # ---------- Pair-Verify ----------
+    def _pair_verify(self, conn):
+        frame = self._recv_frame(conn)
+        tlv = tlv_decode(self._unwrap_tlv(frame))
+        # Gia tri TLV la bytes tho (khong phai int): State=1 la b"\x01".
+        assert tlv.get(TLV_METHOD) == b"\x00" and tlv.get(TLV_STATE) == b"\x01", tlv
+        host_x_pub = tlv[TLV_PUBLIC_KEY]
+        dev_priv, dev_x_pub = x25519_keypair()
+        self.shared_secret = x25519_scalarmult(dev_priv, host_x_pub)
+        enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt",
+                              self.shared_secret,
+                              b"Pair-Verify-Encrypt-Info", 32)
+        sig = ed25519_sign(
+            self.dev_seed,
+            dev_x_pub + self.dev_ident.encode() + host_x_pub)
+        plain = tlv_encode([(TLV_IDENTIFIER, self.dev_ident.encode()),
+                            (TLV_SIGNATURE, sig)])
+        enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PV-Msg02"),
+                                        plain)
+        self._send_frame(conn, self._event_tlv(tlv_encode(
+            [(TLV_STATE, b"\x02"), (TLV_PUBLIC_KEY, dev_x_pub),
+             (TLV_ENCRYPTED_DATA, enc)])))
+        frame = self._recv_frame(conn)
+        tlv = tlv_decode(self._unwrap_tlv(frame))
+        assert tlv.get(TLV_STATE) == b"\x03", tlv
+        plain = chacha20_poly1305_decrypt(
+            enc_key, _pad_nonce("PV-Msg03"), tlv[TLV_ENCRYPTED_DATA])
+        m3 = tlv_decode(plain)
+        host_ident = m3[TLV_IDENTIFIER].decode()
+        assert host_ident == self.identifier, host_ident
+        ok = ed25519_verify(
+            self.host_ed_pub,
+            host_x_pub + host_ident.encode() + dev_x_pub,
+            m3[TLV_SIGNATURE])
+        assert ok, "mock rppairing: chu ky M3 cua host khong khop"
+        self._send_frame(conn, self._event_tlv(tlv_encode(
+            [(TLV_STATE, b"\x04")])))
+
+    # ---------- createListener ----------
+    def _create_listener(self, conn, client_key, server_key):
+        # Chu y: host (sb_rppairing) chi tang enc_seq KHI NHAN — gui
+        # luon dung nonce 0. Nen phia may cung phai dung 2 bo dem RIENG:
+        # rx_seq (giai ma request cua host, bat dau 0) va tx_seq (ma
+        # hoa phan hoi, bat dau 0). Dung chung 1 bo dem (nhan 0 -> gui
+        # 1) lam host giai ma that bai — dung loi gap o test (15).
+        rx_seq = 0
+        tx_seq = 0
+
+        def _recv_enc():
+            nonlocal rx_seq
+            frame = self._recv_frame(conn)
+            nonce = struct.pack("<Q", rx_seq) + b"\x00" * 4
+            rx_seq += 1
+            return json.loads(chacha20_poly1305_decrypt(
+                client_key, nonce,
+                base64.b64decode(
+                    frame["message"]["streamEncrypted"]["_0"])).decode())
+
+        def _send_enc(obj):
+            nonlocal tx_seq
+            nonce = struct.pack("<Q", tx_seq) + b"\x00" * 4
+            tx_seq += 1
+            enc = chacha20_poly1305_encrypt(
+                server_key, nonce,
+                json.dumps(obj, separators=(",", ":")).encode())
+            self._send_frame(conn, {"message": {"streamEncrypted": {
+                "_0": base64.b64encode(enc).decode()}},
+                "sequenceNumber": 0})
+
+        req = _recv_enc()
+        assert "createListener" in json.dumps(req), req
+        # Mo TCP listener cho TLS-PSK truoc roi moi tra port.
+        tls_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tls_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tls_srv.bind(("127.0.0.1", 0))
+        tls_srv.listen(1)
+        tls_srv.settimeout(20)
+        self._tls_srv = tls_srv
+        _send_enc({"response": {"_0": {"createListener": {
+            "port": tls_srv.getsockname()[1]}}}})
+
+    # ---------- TLS-PSK server ----------
+    def _tls_psk_server(self, conn):
+        psk = self.shared_secret
+        layer = TLSRecordLayer(conn)
+        mtype, body = layer.read_handshake_msg()
+        assert mtype == _HS_CLIENT_HELLO, mtype
+        client_random = body[2:34]
+        server_random = os.urandom(32)
+        transcript = bytearray()
+        transcript += _hs_msg(_HS_CLIENT_HELLO, body)
+        sh_body = (TLS_VERSION + server_random + b"\x00"
+                   + struct.pack(">H", PSK_SUITE) + b"\x00"
+                   + struct.pack(">H", 0))
+        sh_msg = _hs_msg(_HS_SERVER_HELLO, sh_body)
+        transcript += sh_msg
+        layer._send_all(layer._encrypt_record(_RT_HANDSHAKE, sh_msg))
+        shd_msg = _hs_msg(_HS_SERVER_HELLO_DONE, b"")
+        transcript += shd_msg
+        layer._send_all(layer._encrypt_record(_RT_HANDSHAKE, shd_msg))
+        keys = derive_psk_keys(psk, client_random, server_random)
+        layer._install_keys(keys["server_mac_key"], keys["server_enc_key"],
+                            keys["client_mac_key"], keys["client_enc_key"])
+        mtype, body = layer.read_handshake_msg()
+        assert mtype == _HS_CLIENT_KEY_EXCHANGE, mtype
+        transcript += _hs_msg(_HS_CLIENT_KEY_EXCHANGE, body)
+        ident_len = struct.unpack(">H", body[:2])[0]
+        ident = body[2:2 + ident_len].decode()
+        assert ident == self.identifier, ident
+        rtype, payload = layer._read_record()
+        assert rtype == _RT_CHANGE_CIPHER_SPEC and payload == b"\x01", \
+            (rtype, payload)
+        layer._recv_encrypted = True
+        mtype, body = layer.read_handshake_msg()
+        assert mtype == _HS_FINISHED, mtype
+        expect = _finished_verify_data(
+            keys["master_secret"], bytes(transcript), b"client finished")
+        assert hmac.compare_digest(expect, body), "mock TLS: Finished sai"
+        transcript += _hs_msg(_HS_FINISHED, body)
+        layer._send_all(bytes([_RT_CHANGE_CIPHER_SPEC]) + TLS_VERSION
+                        + struct.pack(">H", 1) + b"\x01")
+        layer._send_encrypted = True
+        fin = _finished_verify_data(
+            keys["master_secret"], bytes(transcript), b"server finished")
+        layer._send_all(layer._encrypt_record(
+            _RT_HANDSHAKE, _hs_msg(_HS_FINISHED, fin)))
+        return layer
+
+    # ---------- CDTunnel server ----------
+    def _cdtunnel_server(self, layer):
+        """TCP server 1 phia cho luong lockdownd: SYN -> SYN-ACK,
+        ACK, data -> ACK + tra loi plist (khi du 1 tin nhan day du)."""
+        server_isn = secrets.randbits(31)
+        client_isn = None
+        client_next = None
+        server_next = None
+        client_port = None
+        buf = bytearray()
+
+        def _send_seg(flags, payload=b"", seq=None, ack=None):
+            seg = tcp_build(62078, client_port,
+                            server_isn if seq is None else seq,
+                            0 if ack is None else ack, flags, 65535,
+                            payload,
+                            _mss_option() if flags & FLAG_SYN else b"",
+                            src="::1", dst="::1")
+            layer.send(ipv6_build("::1", "::1", seg))
+
+        while not self._stop.is_set():
+            raw = layer.recv()
+            if not raw:
+                break
+            try:
+                pkt = ipv6_parse(raw)
+                if pkt["next_header"] != IPPROTO_TCP:
+                    continue
+                seg = tcp_parse(pkt["payload"], pkt["src"], pkt["dst"])
+            except Exception:
+                continue
+            if seg["dst_port"] != 62078:
+                continue
+            client_port = seg["src_port"]
+            flags = seg["flags"]
+            if flags & FLAG_RST:
+                break
+            if flags & FLAG_SYN and client_isn is None:
+                client_isn = seg["seq"]
+                client_next = (client_isn + 1) & 0xFFFFFFFF
+                server_next = (server_isn + 1) & 0xFFFFFFFF
+                _send_seg(FLAG_SYN | FLAG_ACK, seq=server_isn,
+                          ack=client_next)
+                continue
+            if client_isn is None:
+                continue
+            if seg["payload"]:
+                if seg["seq"] == client_next:
+                    buf += seg["payload"]
+                    client_next = (client_next
+                                   + len(seg["payload"])) & 0xFFFFFFFF
+                _send_seg(FLAG_ACK, seq=server_next, ack=client_next)
+                # Tra loi tung tin lockdownd day du trong buf.
+                while len(buf) >= 4:
+                    n = struct.unpack(">I", bytes(buf[:4]))[0]
+                    if len(buf) < 4 + n:
+                        break
+                    req = plistlib.loads(bytes(buf[4:4 + n]))
+                    del buf[:4 + n]
+                    resp = self._lockdownd_reply(req)
+                    data = (struct.pack(">I", len(resp)) + resp)
+                    _send_seg(FLAG_PSH | FLAG_ACK, data,
+                              seq=server_next, ack=client_next)
+                    server_next = (server_next + len(data)) & 0xFFFFFFFF
+            elif flags & FLAG_FIN:
+                break
+
+    @staticmethod
+    def _lockdownd_reply(req):
+        if req.get("MessageType") == "QueryType":
+            body = {"Type": "com.apple.mobile.lockdown",
+                    "Result": "Success",
+                    "UniqueDeviceID": "MOCK-UDID-00000000000000000000000000000000",
+                    "DeviceName": "Mock iPhone",
+                    "ProductVersion": "27.0",
+                    "ProductType": "iPhone18,2"}
+        else:
+            body = {"Result": "Success"}
+        return plistlib.dumps(body, fmt=plistlib.FMT_XML)
+
+    # ---------- main ----------
+    def serve(self):
+        """Chay 1 luong day du tren 1 cong RPPairing. Tra port da mo
+        (127.0.0.1:port) truoc khi accept."""
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self._srv.settimeout(30)
+        self.port = self._srv.getsockname()[1]
+        try:
+            conn, _addr = self._srv.accept()
+            conn.settimeout(15)
+            try:
+                self._handshake(conn)
+                self._pair_verify(conn)
+                client_key, server_key = _derive_main_ciphers(
+                    self.shared_secret)
+                self._create_listener(conn, client_key, server_key)
+                tls_conn, _a = self._tls_srv.accept()
+                tls_conn.settimeout(15)
+                layer = self._tls_psk_server(tls_conn)
+                self._cdtunnel_server(layer)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            self._err = e
+        finally:
+            self._stop.set()
+            for s in (self._srv, getattr(self, "_tls_srv", None)):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+
 def run_diag(sink=None):
     """Chan doan: host that (_try_session) vs mock nghiem ngat, chi
     handshake + M1 + M2, qua socketpair. sink: ham nhan tung dong
@@ -696,7 +1060,9 @@ def run_diag(sink=None):
 def _self_test():
     """Full M1-M6 giua host that (_try_session) va mock nghiem ngat +
     2 test am (host sai dang v8.5, host dang echo v8.9) + test cham
-    M1 tren cung ket noi (v9.0)."""
+    M1 tren cung ket noi (v9.0) + v9.8: tron luong Pair-Setup ->
+    Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
+    QueryType (15) + M5 candidate thu 2 / chu ky sai (16)."""
     from sb_pairsetup import _make_session_ctx, _try_session
 
     # (1) Full M1-M6: PIN doc tu noi user thay (web STATE.pin) — chung
@@ -1289,7 +1655,194 @@ def _self_test():
     assert host14["res"]["identifier"] == ctx14["identifier"], host14
     srv14.close()
     print("PASS: M3 voi dinh danh UUID host — lan 1-4 M4 loi (doi to hop sau 2 lan that bai), lan 5 doi dung dinh danh, tron M1-M6 OK")
-    print("sb_mockdevice self-test: 14/14 passed")
+
+    # (15) v9.8 — TRON LUONG: Pair-Setup (mock nghiem ngat) ->
+    # Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
+    # QueryType, TRONG 1 LAN CHAY, KHONG can user bam them (chung minh
+    # auto-continue sau Pair-Setup — dung loi 20:53:30 tren may that:
+    # ghep xong roi khong thay gi nua).
+    import tempfile as _tf
+    import sb_pairing as _sbp
+    import sb_rppairing as _sbrp
+    _tmp15 = _tf.mkdtemp(prefix="signboot-v98-fullflow-")
+    _old_pf = _sbrp.PAIRING_FILE
+    _old_host = _sbrp.RPPAIRING_HOST
+    _old_find = _sbrp.find_rppairing_port
+    try:
+        from sb_webui import STATE as _STATE15
+        _STATE15.pin = "------"
+        _sbrp.PAIRING_FILE = os.path.join(_tmp15, "rppairing.json")
+        import sb_pairsetup as _sbps
+        _sbps.PAIRING_FILE = os.path.join(_tmp15, "rppairing.json")
+        _sbrp.RPPAIRING_HOST = "127.0.0.1"
+        ctx15 = _make_session_ctx("123456")
+        h15, m15s = socket.socketpair()
+        mock15 = StrictMockDevice(m15s, ctx15["identifier"], ctx15["alt_irk"])
+        stats15 = {"connections": 0, "last_step": "cho ket noi",
+                   "last_error": "", "probes": 0}
+        host15 = {}
+
+        def _host15():
+            host15["res"] = _try_session(
+                h15, ("127.0.0.1", 0), ctx15, stats=stats15,
+                msg_timeout=10, save=True)
+
+        t15 = threading.Thread(target=_host15, daemon=True)
+        t15.start()
+        passed15 = mock15.run_full("123456")
+        t15.join(timeout=15)
+        assert passed15, [t2 for p, t2 in mock15.verdicts if not p]
+        assert isinstance(host15.get("res"), dict), host15
+        # File ghep noi PHAI duoc luu (mode 0600) — neu khong thi
+        # Pair-Verify sau khong co gi de doc.
+        _pf15 = os.path.join(_tmp15, "rppairing.json")
+        assert os.path.exists(_pf15), "rppairing.json phai duoc luu sau Pair-Setup"
+        assert oct(os.stat(_pf15).st_mode & 0o777) == "0o600", oct(os.stat(_pf15).st_mode)
+        with open(_pf15) as _f15:
+            _pairing15 = json.load(_f15)
+        assert mock15.dev_seed is not None and mock15.dev_pub is not None, \
+            "mock phai luu khoa lau dai cua may o send_m5"
+        # Mock may phia sau Pair-Setup.
+        _srv15 = MockRPPairingServer(_pairing15, mock15.dev_seed,
+                                     mock15.dev_pub)
+        _t15s = threading.Thread(target=_srv15.serve, daemon=True)
+        _t15s.start()
+        for _ in range(50):
+            if _srv15.port:
+                break
+            time.sleep(0.1)
+        assert _srv15.port, "mock RPPairing server phai mo cong"
+        _sbrp.find_rppairing_port = lambda: _srv15.port
+        # Luong that cua host: doc file ghep noi -> Pair-Verify ->
+        # createListener -> TLS-PSK -> CDTunnel -> lockdownd.
+        _tun15 = _sbp.connect_lockdown()
+        try:
+            _resp15 = _sbp._lockdown_send_recv(
+                _tun15, {"MessageType": "QueryType", "Label": "signboot"})
+        finally:
+            _tun15.close()
+        assert _resp15.get("Type") == "com.apple.mobile.lockdown", _resp15
+        assert _resp15.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp15
+        _t15s.join(timeout=15)
+        assert _srv15._err is None, "mock RPPairing server loi: %r" % (_srv15._err,)
+        print("PASS: TRON LUONG v9.8 — Pair-Setup -> Pair-Verify -> "
+              "createListener -> TLS-PSK -> CDTunnel -> lockdownd "
+              "QueryType (Type=com.apple.mobile.lockdown) trong 1 lan "
+              "chay, khong can user bam them")
+    finally:
+        _sbrp.PAIRING_FILE = _old_pf
+        _sbrp.RPPAIRING_HOST = _old_host
+        _sbrp.find_rppairing_port = _old_find
+        import sb_pairsetup as _sbps2
+        _sbps2.PAIRING_FILE = _old_pf
+
+    # (16) v9.8 — M5: (a) chu ky dang Pair-Verify (dev_pub||ident||
+    # host_pub) van duoc chap nhan (du phong thu 2); (b) chu ky SAI
+    # hoan toan -> host DUNG LUONG, KHONG luu file ghep noi xau, bao
+    # loi ro "Chữ ký M5 không khớp".
+    import tempfile as _tf16
+    import sb_pairsetup as _sbps16
+    import sb_rppairing as _sbrp16
+    # (16a) M5 dang host_pub.
+    _tmp16a = _tf16.mkdtemp(prefix="signboot-v98-m5a-")
+    _old16 = _sbrp16.PAIRING_FILE
+    try:
+        from sb_webui import STATE as _STATE16a
+        _STATE16a.pin = "------"
+        _sbps16.PAIRING_FILE = os.path.join(_tmp16a, "rppairing.json")
+        _sbrp16.PAIRING_FILE = os.path.join(_tmp16a, "rppairing.json")
+        ctx16a = _make_session_ctx("123456")
+        h16a, m16as = socket.socketpair()
+        mock16a = StrictMockDevice(m16as, ctx16a["identifier"], ctx16a["alt_irk"])
+        stats16a = {"connections": 0, "last_step": "cho ket noi",
+                    "last_error": "", "probes": 0}
+        host16a = {}
+
+        def _host16a():
+            host16a["res"] = _try_session(
+                h16a, ("127.0.0.1", 0), ctx16a, stats=stats16a,
+                msg_timeout=10, save=True)
+
+        t16a = threading.Thread(target=_host16a, daemon=True)
+        t16a.start()
+        # Mock gui M5 dang host_pub thay vi spec — host phai khop
+        # candidate thu 2 roi tron M1-M6.
+        _orig_send_m5 = mock16a.send_m5
+        mock16a.send_m5 = lambda: _orig_send_m5(
+            "host_pub", host_pub=ctx16a["host_pub"])
+        passed16a = mock16a.run_full("123456")
+        t16a.join(timeout=15)
+        assert passed16a, [t2 for p, t2 in mock16a.verdicts if not p]
+        assert isinstance(host16a.get("res"), dict), host16a
+        print("PASS: M5 dang Pair-Verify (dev_pub||ident||host_pub) — "
+              "host khop candidate thu 2, tron M1-M6 OK")
+    finally:
+        _sbps16.PAIRING_FILE = _old16
+        _sbrp16.PAIRING_FILE = _old16
+
+    # (16b) M5 chu ky SAI hoan toan.
+    _tmp16b = _tf16.mkdtemp(prefix="signboot-v98-m5b-")
+    try:
+        from sb_webui import STATE as _STATE16b
+        _STATE16b.pin = "------"
+        _STATE16b.error = None
+        _sbps16.PAIRING_FILE = os.path.join(_tmp16b, "rppairing.json")
+        _sbrp16.PAIRING_FILE = os.path.join(_tmp16b, "rppairing.json")
+        ctx16b = _make_session_ctx("123456")
+        h16b, m16bs = socket.socketpair()
+        mock16b = StrictMockDevice(m16bs, ctx16b["identifier"], ctx16b["alt_irk"])
+        stats16b = {"connections": 0, "last_step": "cho ket noi",
+                    "last_error": "", "probes": 0}
+        host16b = {}
+
+        # Dung _wait_for_session qua 1 listener that de test loi
+        # M5 o cap _wait_for_session (noi loi duoc bao len tren).
+        _srv16b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _srv16b.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _srv16b.bind(("127.0.0.1", 0))
+        _srv16b.listen(8)
+        _port16b = _srv16b.getsockname()[1]
+        _host16b = {}
+
+        def _host16b2():
+            try:
+                host16b["res"] = _wfs(
+                    _srv16b, ctx16b, time.time() + 30, msg_timeout=10,
+                    stats=stats16b, save=True, port=_port16b)
+            except Exception as e:
+                host16b["err"] = e
+
+        t16b = threading.Thread(target=_host16b2, daemon=True)
+        t16b.start()
+        _c16b = socket.create_connection(("127.0.0.1", _port16b), timeout=5)
+        mock16b.conn = _c16b
+        mock16b.send_handshake()
+        assert mock16b.recv_validate_handshake(), "16b: handshake phai dat"
+        mock16b.send_m1()
+        assert mock16b.recv_validate_m2() is not None, "16b: M2 phai dat"
+        mock16b.send_m3("123456")
+        assert mock16b.recv_validate_m4(), "16b: M4 phai dat"
+        _orig16b = mock16b.send_m5
+        mock16b.send_m5 = lambda: _orig16b("bad")
+        mock16b.send_m5()
+        # Host phai dong hoac gui M6 loi — nhung QUAN TRONG: _wait_for_session
+        # phai nem SignBootError chu M5, khong tra dict, khong luu file.
+        t16b.join(timeout=30)
+        _srv16b.close()
+        assert "err" in host16b, "16b: host PHAI bao loi M5, khong duoc tra ket qua"
+        assert "M5" in str(host16b["err"]), host16b["err"]
+        _pf16b = os.path.join(_tmp16b, "rppairing.json")
+        assert not os.path.exists(_pf16b), \
+            "16b: M5 sai -> KHONG duoc luu file ghep noi xau"
+        assert _STATE16b.error and "M5" in _STATE16b.error, \
+            "16b: web phai hien loi ro 'Chữ ký M5 không khớp'"
+        print("PASS: M5 chu ky SAI — host dung luong, KHONG luu file "
+              "ghep noi, bao loi ro 'Chữ ký M5 không khớp' tren web")
+    finally:
+        _sbps16.PAIRING_FILE = _old16
+        _sbrp16.PAIRING_FILE = _old16
+
+    print("sb_mockdevice self-test: 16/16 passed")
     return 0
 
 

@@ -36,6 +36,17 @@ PAIRING_PATH = os.path.join(HOME, "pairing.plist")
 HOST_ID_PATH = os.path.join(HOME, "host.json")
 
 
+def _set_step(n, title):
+    """v9.8 — cap nhat chi so buoc tren trang web + log (neu co web UI).
+    Goi kieu lazy-import de khong vo vong tron import; loi thi bo qua
+    (luong terminal van chay binh thuong)."""
+    try:
+        from sb_webui import STATE as _WS
+        _WS.set_step(n, title)
+    except Exception:
+        pass
+
+
 def _host_ids():
     import json
     if os.path.exists(HOST_ID_PATH):
@@ -242,11 +253,25 @@ def save_pair_record(record):
 
 
 def pair(udid_hint=None):
-    """Ghep noi (hoac dung lai file cu). Tra (udid, pair_record)."""
+    """Ghep noi (hoac dung lai file cu). Tra (udid, pair_record).
+
+    v9.8 — TU CHAY TIEP, KHONG DOI USER BAM NUT NAO:
+    Pair-Setup xong -> connect_lockdown() tu chay Pair-Verify ->
+    createListener -> TLS-PSK -> CDTunnel -> lockdownd (xem
+    rppairing_lockdown, buoc 2->3) -> QueryType lay UDID (buoc 4) ->
+    gui lockdownd Pair ngay. v9.7 doi o day toi 300 giay cho nut
+    'Toi da bam Pair xong' tren trang web — user da bam Pair trong
+    Cai Dat tu buoc Pair-Setup roi nen nut do khong bao gio duoc bam,
+    trang web + PiP dung yen o buoc 2/7 (loi 20:53:30 tren may that:
+    'ghep noi duoc roi khong thay gi nua'). Da XOA cho doi do: yeu cau
+    Pair cua lockdownd TU NO hien hop 'Tin cay may tinh nay?' tren
+    may va doi user bam Tin cay tren MAY (khong phai tren trang web);
+    neu may da tin cay roi thi tra ve ngay."""
     ids = _host_ids()
     sock = connect_lockdown()
     try:
         # Buoc 0: hoi loai may de chac chan dang noi lockdownd that.
+        _set_step(4, "Đang lấy UDID từ máy…")
         resp = _lockdown_send_recv(sock, {"MessageType": "QueryType",
                                           "Label": "signboot"})
         qtype = resp.get("Type")
@@ -278,23 +303,11 @@ def pair(udid_hint=None):
         log("Dang gui yeu cau Pair toi lockdownd (chung chi host)...")
         print("\n  >>> NEU iOS HOI 'Tin cay may tinh nay?': bam Tin cay.")
         print("  (Buoc Pair-Setup + ma PIN 6 so da xong o tren roi.)\n")
-        # v8: o che do web UI thi khong doi Enter o terminal (user dang o
-        # trinh duyet) — doi nut "Toi da bam Pair xong" tren trang web.
-        _webui_on = False
-        try:
-            from sb_webui import STATE as _ws, is_webui_active as _on
-            _webui_on = _on()
-        except Exception:
-            _ws = None
-        if _webui_on:
-            log("Web UI: doi ban bam 'Toi da bam Pair xong' tren trang web...")
-            if not _ws.wait_pair_confirm(timeout=300):
-                raise SignBootError(
-                    "Het 5 phut cho ban bam 'Toi da bam Pair xong' tren trang "
-                    "web — neu iOS hoi 'Tin cay may tinh nay?' thi bam Tin "
-                    "cay roi bam nut do")
-        else:
-            input("  Bam Enter o a-Shell SAU KHI da bam 'Pair' trong Cai Dat... ")
+        # v9.8: GUI NGAY, KHONG DOI nut 'Toi da bam Pair xong' tren
+        # trang web nua (loi v9.7: cho 300 giay vo ich — user da Pair
+        # trong Cai Dat roi). Yeu cau Pair tu hien hop 'Tin cay may
+        # tinh nay?' tren may va doi user bam Tin cay TREN MAY; neu
+        # may da tin cay thi tra ve ngay lap tuc.
         host_cert, host_key = _host_cert()
         pair_req = {"MessageType": "Pair",
                     "PairRecord": {"HostID": ids["HostID"],

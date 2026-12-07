@@ -257,6 +257,16 @@ def _pad_nonce(text):
 
 
 # --- RPPairing socket: magic + BE16 len + JSON envelope ---
+def _set_step(n, title):
+    """v9.8 — cap nhat chi so buoc tren trang web + log (neu co web UI).
+    Goi kieu lazy-import de khong vo vong tron import; loi thi bo qua."""
+    try:
+        from sb_webui import STATE as _WS
+        _WS.set_step(n, title)
+    except Exception:
+        pass
+
+
 def find_rppairing_port(timeout=0.3, workers=100):
     """Tim cong RPPairing tren 10.7.0.1. Thu 49152 truoc; neu bi tu choi thi
     quet 49152-65535 (tru 62078 = lockdownd, khong phai RPPairing) bang
@@ -557,14 +567,20 @@ def rppairing_lockdown():
     Luong that (v6): neu chua co file ghep noi -> Pair-Setup host mode
     (sb_pairsetup) -> handshake -> Pair-Verify -> luu PSK ->
     createListener (ma hoa) -> socket TCP MOI toi port listener ->
-    TLS-PSK (PSK = shared_secret) -> CDTunnel -> RSD."""
+    TLS-PSK (PSK = shared_secret) -> CDTunnel -> RSD.
+    v9.8: TU CHAY TIEP sau Pair-Setup — khong doi user bam gi; cap nhat
+    chi so buoc tren trang web o moi doan (2 Pair-Setup -> 3 Pair-Verify
+    / TLS / CDTunnel) de user thay tien do thay vi dung yen o buoc 2/7
+    nhu loi 20:53:30 tren may that."""
     log("Thu RPPairing %s (wire protocol 19, quet cong neu 49152 bi tu choi)..." % RPPAIRING_HOST)
     # v7: Ed25519/X25519/ChaCha qua `cryptography` (sb_cryptolib).
     pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
     if not pairing.get("device_ed_public_b64"):
         log("Chua co file ghep noi cua may — chay Pair-Setup host mode (tu tao, khong dung file ai)")
+        _set_step(2, "Ghép nối iPhone (Pair-Setup)…")
         pairing = pair_setup_not_supported()
         pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
+    _set_step(3, "Đang xác nhận lại ghép nối (Pair-Verify)…")
     sock = RPPairingSocket()
     handed_off = False
     try:
@@ -589,6 +605,7 @@ def rppairing_lockdown():
         sock.client_cipher_key = client_key
         sock.server_cipher_key = server_key
         # 4) createListener (request da ma hoa).
+        _set_step(3, "Đang mở đường hầm TLS tới RSD…")
         log("createListener: gui request ma hoa (transportProtocolType=tcp)...")
         sock.send_encrypted({"request": {"_0": {"createListener": {"transportProtocolType": "tcp"}}}})
         resp = sock.recv_encrypted()

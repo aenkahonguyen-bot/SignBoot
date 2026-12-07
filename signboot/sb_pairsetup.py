@@ -523,6 +523,14 @@ class _MsgTimeout(SignBootError):
     """May noi roi nhung khong gui du 1 tin nhan trong MSG_TIMEOUT giay."""
 
 
+class _M5BadSignature(SignBootError):
+    """v9.8 — Chu ky M5 cua may khong khop BAT KY material gia dinh nao
+    (da thu ca 3 dang). Khong phai loi mang: hoac session key K sai
+    (to hop SRP khop M3 la duong tinh gia), hoac material ky cua may
+    dung dang thu 4 chua biet. Khong duoc luu file ghep noi xau — dung
+    ca luong de user ghep lai."""
+
+
 def _pad_nonce(text):
     return b"\x00\x00\x00\x00" + text.encode()
 
@@ -1629,10 +1637,47 @@ def _continue_from_m5(conn, ctx, m5_tlv, conn_no, stats=None):
     if not dev_pub or not dev_sig:
         raise SignBootError("Pair-Setup M5: thieu khoa cong khai / chu ky cua may")
     material = dev_pub + dev_ident.encode() + A.to_bytes(384, "big")
-    if ed25519_verify(dev_pub, material, dev_sig):
-        ok("Chu ky M5 cua may dung — may: %s" % dev_ident)
+    # v9.8 — SAI GOC o v9.7 tro ve truoc: material M5 dung SRP A (384
+    # byte) — may that KHONG ky dang do (log that 20:53:30: "Chu ky M5
+    # cua may KHONG khop material gia dinh"). HAP spec: may ky
+    # dev_pub || dev_ident || dev_pub (khoa lau dai cua chinh may o
+    # ca 2 dau). Dang thu 2 (Pair-Verify M2): dev_pub || ident ||
+    # host_pub. Dang cu (A 384) giu lam du phong cuoi. Thu ca 3, ghi
+    # ro dang nao khop; khong dang nao khop thi DUNG LUONG (khong luu
+    # file ghep noi xau, khong tiep tuc am tham).
+    _m5_candidates = [
+        ("dev_pub||ident||dev_pub (HAP)",
+         dev_pub + dev_ident.encode() + dev_pub),
+        ("dev_pub||ident||host_pub (Pair-Verify)",
+         dev_pub + dev_ident.encode() + host_pub),
+        ("dev_pub||ident||A-384 (cu)",
+         dev_pub + dev_ident.encode() + A.to_bytes(384, "big")),
+    ]
+    _m5_matched = None
+    for _name, _mat in _m5_candidates:
+        if ed25519_verify(dev_pub, _mat, dev_sig):
+            _m5_matched = _name
+            break
+    if _m5_matched is not None:
+        ok("Chu ky M5 cua may dung (%s) — may: %s" % (_m5_matched, dev_ident))
     else:
-        warn("Chu ky M5 cua may KHONG khop material gia dinh — van tiep tuc, se biet o Pair-Verify sau neu sai")
+        _msg = ("Chữ ký M5 không khớp — khóa phiên có thể sai, cần ghép lại. "
+                "Đã thử cả 3 dạng material (dev_pub||ident||dev_pub, "
+                "dev_pub||ident||host_pub, dev_pub||ident||A-384) mà không "
+                "dạng nào khớp. File ghép nối KHÔNG được lưu. Bấm 'Pair with "
+                "signboot' lại (máy sẽ cấp mã PIN mới) hoặc chạy lại tool.")
+        # v9.8 — ghi lai cac truong tho cua M5 de lan sau khong phai
+        # doan dang thu 4: neu may that bao loi nay thi log nay co du
+        # lieu de tim dung material (dev_pub/dev_ident/A/host_pub).
+        warn("M5 KHONG khop — dev_pub=%s dev_ident=%s host_pub=%s A(384B)=%s... (len %d)"
+             % (dev_pub.hex(), dev_ident, host_pub.hex(),
+                A.to_bytes(384, "big")[:32].hex(), 384))
+        try:
+            from sb_webui import STATE as _WS
+            _WS.set_error(_msg)
+        except Exception:
+            pass
+        raise _M5BadSignature(_msg)
     # M6: State=6, EncryptedData: Identifier + PublicKey host +
     # Signature (ky tren accessory_x || identifier || host_ltpk) + Info.
     if stats is not None:
@@ -1910,6 +1955,15 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
             ok("Pair-Setup xong (test: khong ghi file)")
         _mark("xong")
         return _res
+    except _M5BadSignature as e:
+        # v9.8: chu ky M5 khong khop bat ky material nao — DUNG CA
+        # LUONG, khong cho ket noi tiep theo (ghep lai cung se dung
+        # cung session key sai neu to hop SRP sai; user can chay lai
+        # hoac Pair lai de doi to hop).
+        warn("Pair-Setup M5: chu ky khong khop — dung luong (%s)" % e)
+        if stats is not None:
+            stats["last_error"] = str(e)[:200]
+        return "m5-bad-signature"
     except _PairVerifyAsked as e:
         warn("Pair-Setup: may hoi pair-verify (%s) — dung luong, hay "
              "chay lai de tao identity + ten host moi" % e)
@@ -2000,6 +2054,11 @@ def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
         if isinstance(res, dict):
             holder["pairing"] = res
             done.set()
+        elif res == "m5-bad-signature":
+            # v9.8: chu ky M5 khong khop — dung ca luong, bao loi ro
+            # (khong cho ket noi tiep theo, khong luu file xau).
+            holder["pairing"] = "m5-bad-signature"
+            done.set()
         elif res == "pair-verify":
             holder["pairing"] = "pair-verify"
             done.set()
@@ -2088,6 +2147,12 @@ def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
         threading.Thread(target=_worker, args=(conn, addr, stats["connections"]),
                          daemon=True).start()
     res = holder["pairing"]
+    if res == "m5-bad-signature":
+        raise SignBootError(
+            "Chữ ký M5 không khớp — khóa phiên có thể sai, cần ghép lại. "
+            "Đã thử cả 3 dạng material mà không dạng nào khớp. File ghép "
+            "nối KHÔNG được lưu. Bấm 'Pair with signboot' lại để máy cấp "
+            "mã PIN mới, hoặc chạy lại tool (tổ hợp SRP sẽ đổi).")
     if res == "pair-verify":
         raise SignBootError(
             "iPhone hoi pair-verify (da ghep noi voi identity nay roi) — "
@@ -2218,9 +2283,27 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
         deadline = time.time() + timeout
         stats = {"connections": 0, "last_step": "cho ket noi",
                  "last_error": ""}
-        return _wait_for_session(srv, ctx, deadline, adv=adv,
-                                 keepalive=keepalive, stats=stats,
-                                 port=listen_port)
+        _pairing = _wait_for_session(srv, ctx, deadline, adv=adv,
+                                     keepalive=keepalive, stats=stats,
+                                     port=listen_port)
+        # v9.8 — Pair-Setup xong: cap nhat NGAY trang web + PiP sang
+        # trang thai "da ghep noi" (xoa ma PIN cu khoi man hinh — truoc
+        # day PiP van hien PIN cu + "SignBoot dang cho..." mai sau khi
+        # ghep xong, user tuong tool dung lai). Luong chinh tiep tuc
+        # Pair-Verify ngay sau do, khong doi user bam gi them.
+        if isinstance(_pairing, dict):
+            try:
+                from sb_webui import STATE as _WS
+                _WS.set_paired()
+            except Exception:
+                pass
+            try:
+                from sb_keepalive import write_pin_json
+                write_pin_json("XONG")  # v9.8: PiP hien "DA GHEP NOI / XONG"
+            except Exception:
+                pass
+            ok("Da ghep noi xong — dang mo Pair-Verify (khong can bam them gi)")
+        return _pairing
     finally:
         adv.stop()
         if keepalive is not None:
@@ -3063,7 +3146,7 @@ def _self_test():
     assert _r3_res.get("ok"), _r3_res
     assert _r3_pairing.get("res", {}).get("device_identifier") == "TEST-DEVICE-9.3", _r3_pairing
     assert _r3_stats["connections"] == 1, _r3_stats  # M1-M6 tron tren CUNG ket noi #1 nhu may that
-    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) + v8.3 (requestIdentifier muc envelope + frame chia 2 doan + sequenceNumber dem lai tu 0 + raw frame log + mock nghiem test am) + v8.4 (correlationIdentifier.value trong handshake._0 + hoi quy requestIdentifier so o envelope + correlationIdentifier chuoi tran) + v8.5 (ket noi tham do 0 byte tra 'probe' + khong doi SRP ctx + TLS ClientHello bao magic sai co hex + accept 0.5s + frame dau 10s) + v8.6 (phan hoi handshake DUNG DANG BARISTORE: forRequestIdentifier=0 so nguyen, KHONG correlationIdentifier + log toan bo request/response JSON gon + thoi gian xu ly handshake ms + mock nghiem tu choi dang v8.5) + v8.7 (B day 384 byte toi thieu + attemptPairVerify=true tra 'pair-verify' + N 3072-bit dung) + v9.0 (phan hoi handshake ve dang BariStore + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + handshake->M1 giay + accept ngay khong doi 0.05 giay + backlog 16) + v9.1 (recv/sendall RST/BrokenPipe doi thanh _PeerClosed 1 dong + mock TCP RST giua handshake tra sach) + v9.2 (M1 thang tren ket noi khac handshake van toi M2 cung PIN/ctx dung chung + M1 thang chua handshake bi tu choi + M1 tre 20 giay van toi M2 + log goi tin ra file pairing.log co SEND/RECV + hex + ket noi #1/#2) + v9.3 (M1 THAT dang event long trong plain — kind setupManualPairing, startNewSession true, sendingHost 'iPhone cua Hoang Da', data 'AAEABgEB' — host gui M2 tren cung ket noi + tron M1-M6 voi M3/M5 cung dang long + log 'M1 nhan duoc, dang gui M2' truoc SRP + M2 thu lai 1 lan neu loi) + v9.7 (M3 thu 16 bien the: 8 cu + H(g) dang g384; dinh danh/k doi qua cac lan Pair — 'Pair-Setup' x k=g1/g384 roi UUID host x k=g1/g384) OK")
+    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) + v8.3 (requestIdentifier muc envelope + frame chia 2 doan + sequenceNumber dem lai tu 0 + raw frame log + mock nghiem test am) + v8.4 (correlationIdentifier.value trong handshake._0 + hoi quy requestIdentifier so o envelope + correlationIdentifier chuoi tran) + v8.5 (ket noi tham do 0 byte tra 'probe' + khong doi SRP ctx + TLS ClientHello bao magic sai co hex + accept 0.5s + frame dau 10s) + v8.6 (phan hoi handshake DUNG DANG BARISTORE: forRequestIdentifier=0 so nguyen, KHONG correlationIdentifier + log toan bo request/response JSON gon + thoi gian xu ly handshake ms + mock nghiem tu choi dang v8.5) + v8.7 (B day 384 byte toi thieu + attemptPairVerify=true tra 'pair-verify' + N 3072-bit dung) + v9.0 (phan hoi handshake ve dang BariStore + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + handshake->M1 giay + accept ngay khong doi 0.05 giay + backlog 16) + v9.1 (recv/sendall RST/BrokenPipe doi thanh _PeerClosed 1 dong + mock TCP RST giua handshake tra sach) + v9.2 (M1 thang tren ket noi khac handshake van toi M2 cung PIN/ctx dung chung + M1 thang chua handshake bi tu choi + M1 tre 20 giay van toi M2 + log goi tin ra file pairing.log co SEND/RECV + hex + ket noi #1/#2) + v9.3 (M1 THAT dang event long trong plain — kind setupManualPairing, startNewSession true, sendingHost 'iPhone cua Hoang Da', data 'AAEABgEB' — host gui M2 tren cung ket noi + tron M1-M6 voi M3/M5 cung dang long + log 'M1 nhan duoc, dang gui M2' truoc SRP + M2 thu lai 1 lan neu loi) + v9.7 (M3 thu 16 bien the: 8 cu + H(g) dang g384; dinh danh/k doi qua cac lan Pair — 'Pair-Setup' x k=g1/g384 roi UUID host x k=g1/g384) + v9.8 (M5 thu 3 material chu ky, sai thi dung luong + bao loi ro, khong luu file xau + set_paired cap nhat web/PiP ngay khi ghep xong) OK")
     return 0
 
 

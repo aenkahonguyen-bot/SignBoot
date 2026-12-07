@@ -105,12 +105,12 @@ WEBUI_PORT = 18080
 STEP_TITLES = [
     "",
     "Kiểm tra LocalDevVPN + mạng",
-    "Ghép nối iPhone với chính nó",
-    "Lấy Anisette",
+    "Ghép nối iPhone (Pair-Setup)",
+    "Xác nhận lại + mở đường hầm (Pair-Verify → TLS → CDTunnel)",
+    "Lấy UDID từ máy",
     "Đăng nhập Apple ID",
     "Tạo chứng chỉ + profile",
-    "Ký IPA SignDev",
-    "Cài SignDev lên máy",
+    "Ký + cài SignDev",
 ]
 
 
@@ -134,6 +134,10 @@ class WebUIState:
         self.need_continue = False
         self.done = False
         self.error = ""
+        # v9.8: Pair-Setup da xong — trang web + PiP phai hien "da
+        # ghep noi" thay vi ma PIN cu (loi v9.7: ghep xong roi khong
+        # thay gi nua, PiP van hien PIN cu 223707 mai).
+        self.paired = False
         self.device_info = ""
         self.diag_result = ""  # v8.7: ket qua lan chay chan doan gan nhat
         self.url = ""
@@ -178,6 +182,17 @@ class WebUIState:
     def set_pin(self, pin):
         with self._lock:
             self.pin = str(pin or "")
+
+    def set_paired(self):
+        """v9.8: Pair-Setup xong — xoa ma PIN khoi trang web (keo user
+        tuong tool dung lai nhu v9.7: PiP/trang van hien PIN cu +
+        "SignBoot dang cho...") va danh dau da ghep noi. Trang JS da
+        tu an the PIN khi pin rong: show('pincard', !!j.pin).
+        PiP thi doi qua pin.json rieng (write_pin_json("XONG"))."""
+        with self._lock:
+            self.pin = ""
+            self.paired = True
+        self.add_log("✓ Đã ghép nối xong — đang mở Pair-Verify (không cần bấm thêm gì)")
 
     def set_error(self, msg):
         with self._lock:
@@ -242,6 +257,7 @@ class WebUIState:
                 "need_pair_confirm": self.need_pair_confirm,
                 "need_continue": self.need_continue,
                 "need_permission": self.need_permission,
+                "paired": self.paired,  # v9.8: Pair-Setup da xong
                 "lan_pings": self.lan_ping_hits,  # v9.6: so lan fetch /api/ping toi duoc server qua IP Wi-Fi
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
@@ -650,7 +666,7 @@ document.getElementById('device').textContent=j.device_info||'';
 if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
 show('pincard',!!j.pin);
 show('permcard',!!j.need_permission);
-show('paircard',!!j.need_pair_confirm);
+show('paircard',!!j.need_pair_confirm && !j.paired); // v9.8: ghep xong roi thi an nut xac nhan Pair — khong can bam them gi nua
 show('continuecard',!!j.need_continue);
 show('applecard',!!j.need_appleid);
 show('facard',!!j.need_2fa);
@@ -1029,7 +1045,7 @@ def _self_test():
         assert "MÃ PIN GHÉP NỐI" in html and "Đăng nhập Apple ID" in html
         assert "Bước " in html
         publish_pin("364426")
-        STATE.set_step(2, "Ghép nối iPhone với chính nó")
+        STATE.set_step(2, "Ghép nối iPhone (Pair-Setup)")
         STATE.add_log("log test khong chua mat khau")
         with urllib.request.urlopen(url + "api/status", timeout=5) as r:
             st = json.loads(r.read().decode("utf-8"))

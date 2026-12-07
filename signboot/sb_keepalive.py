@@ -64,11 +64,11 @@ function drawPin(){
   cx.fillStyle = (_frame % 2 ? '#010203' : '#020103'); cx.fillRect(0,0,1,1);
   cx.fillStyle = '#BCE6FF'; cx.font = 'bold 20px sans-serif';
   cx.textAlign = 'center';
-  cx.fillText(PIN === '------' ? 'DANG CHO GHEP NOI' : 'MA PIN GHEP NOI', 160, 38);
+  cx.fillText(PIN === '------' ? 'DANG CHO GHEP NOI' : (PIN === 'XONG' ? 'DA GHEP NOI' : 'MA PIN GHEP NOI'), 160, 38);
   cx.fillStyle = '#fff'; cx.font = 'bold 64px sans-serif';
   cx.fillText(PIN, 160, 110);   // MA PIN la nhan vat chinh cua cua so PiP.
   cx.fillStyle = '#88CDF6'; cx.font = '16px sans-serif';
-  cx.fillText(PIN === '------' ? 'Mo Cai dat de Pair...' : 'SignBoot dang cho...', 160, 150);
+  cx.fillText(PIN === '------' ? 'Mo Cai dat de Pair...' : (PIN === 'XONG' ? 'Da ghep noi xong! Dang mo buoc tiep...' : 'SignBoot dang cho...'), 160, 150);
   cx.fillStyle = '#2D82B5';
   cx.fillRect(20, 162, 280 * ((Date.now()/1000 % 5)/5), 8); }
 // v8.8 (theo siboot): ve bang setInterval 250ms, khong dung

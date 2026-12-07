@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-# signboot 9.7.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 9.8.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# v9.8: TU CHAY TIEP sau Pair-Setup (xoa cho nut 'Toi da bam Pair
+# xong' 300 giay o sb_pairing.pair — loi 20:53:30 tren may that:
+# ghep xong roi khong thay gi nua) + M5 thu 3 material chu ky, sai
+# thi dung luong + bao loi ro thay vi luu file xau + chi so buoc moi
+# (2 Pair-Setup, 3 Pair-Verify/TLS/CDTunnel, 4 lay UDID, 5 Apple ID,
+# 6 chung chi, 7 ky+cai) + mock RPPairing server test tron luong.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -254,7 +260,7 @@ def selftest():
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
     assert sb_webui._self_test() == 0
-    print("  ✓ Web UI v9.7: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau OK")
+    print("  ✓ Web UI v9.8: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau + set_paired (ghep xong xoa PIN khoi trang, an the PIN + nut Pair, /api/status tra pin='' + paired=true) + chi so buoc moi (2 Pair-Setup, 3 Pair-Verify/TLS, 4 UDID, 5 Apple ID, 6 chung chi, 7 ky+cai) OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
@@ -262,14 +268,14 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v9.7: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 thu CA 16 bien the SRP (u/K/M pad/toi thieu x H(g) dang g1/g384, ghi ten bien the khop) + M3 sai proof gui M4 loi + PIN moi + DOI TO HOP SRP o M1 ke ('Pair-Setup' x k=g1/g384 roi UUID host x k=g1/g384) + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
+    print("  ✓ Pair-Setup host v9.8: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 thu CA 16 bien the SRP (u/K/M pad/toi thieu x H(g) dang g1/g384, ghi ten bien the khop) + M3 sai proof gui M4 loi + PIN moi + DOI TO HOP SRP o M1 ke ('Pair-Setup' x k=g1/g384 roi UUID host x k=g1/g384) + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file + M5 thu 3 material chu ky (spec/host_pub/cu), sai thi DUNG LUONG + bao loi ro 'Chữ ký M5 không khớp' (KHONG luu file xau) + set_paired cap nhat web/PiP ngay khi ghep xong OK")
     assert sb_rppairing._self_test() == 0
-    print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
+    print("  ✓ RPPairing v9.8: X25519/HKDF/SRP-3072 (N safe prime)/OPack + rppairing_lockdown tu chay tiep sau Pair-Setup (cap nhat buoc 2->3 tren web, khong doi nut bam) OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     import sb_mockdevice
     assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v9.7: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang padded/min-u/H(g)-g384 (host thu 16 bien the) + M3 voi k=g384 va dinh danh UUID (host doi to hop SRP qua cac lan Pair) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + --diag OK")
+    print("  ✓ Mock iPhone nghiem ngat v9.8: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang padded/min-u/H(g)-g384 (host thu 16 bien the) + M3 voi k=g384 va dinh danh UUID (host doi to hop SRP qua cac lan Pair) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + TRON LUONG Pair-Setup -> Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType (MockRPPairingServer) + M5 dang host_pub van khop + M5 chu ky SAI thi dung luong + khong luu file xau + bao loi ro + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -333,7 +339,7 @@ def _run_flow(ipa_path, check_only, webui):
             return 0
 
         # [2/7] Ghep noi + lay thong tin may
-        _set_step(2, "Ghép nối iPhone với chính nó")
+        _set_step(2, "Ghép nối iPhone (Pair-Setup)")
         udid, _record = sb_pairing.pair()
         if not udid:
             if ui is not None:
@@ -350,12 +356,12 @@ def _run_flow(ipa_path, check_only, webui):
         ok("May: %s • iOS %s • UDID %s..." % (info.get("DeviceName"), info.get("ProductVersion"), str(info.get("UniqueDeviceID"))[:8]))
         sock.close()
 
-        # [3/7] Anisette
-        _set_step(3, "Lấy Anisette")
+        # [5/7] Anisette + Dang nhap Apple ID + 2FA
+        # v9.8: buoc [3/7] Pair-Verify/TLS/CDTunnel va [4/7] lay UDID
+        # da chay ben trong sb_pairing.pair() o buoc [2/7] roi — toi
+        # day chi so buoc da o 4, tiep tuc len 5 luon.
+        _set_step(5, "Đăng nhập Apple ID")
         anisette = sb_anisette.get_headers()
-
-        # [4/7] Dang nhap Apple ID + 2FA
-        _set_step(4, "Đăng nhập Apple ID")
         if ui is not None:
             log("Web UI: doi ban nhap Apple ID tren trang web...")
             email, password = ui.wait_appleid(timeout=900)
@@ -381,8 +387,8 @@ def _run_flow(ipa_path, check_only, webui):
         else:
             warn("Tai khoan mien phi — chung chi 7 ngay, toi da 3 app")
 
-        # [5/7] Chung chi + profile
-        _set_step(5, "Tạo chứng chỉ + profile")
+        # [6/7] Chung chi + profile
+        _set_step(6, "Tạo chứng chỉ + profile")
         device_id = sb_portal.register_device(session, anisette, udid)
         csr_pem = sb_crypto.make_key_and_csr(email)
         cert_id, cert_der, _exp = sb_portal.request_certificate(session, anisette, csr_pem)
@@ -398,8 +404,9 @@ def _run_flow(ipa_path, check_only, webui):
         sb_crypto.export_p12(p12_pw)
         p12_pw = None
 
-        # [6/7] Ky IPA SignDev
-        _set_step(6, "Ký IPA SignDev")
+        # [7/7] Ky IPA SignDev + cai len may (v9.8: gop buoc ky va
+        # buoc cai cu lai — buoc 3-4 da dung cho Pair-Verify / UDID)
+        _set_step(7, "Ký + cài SignDev")
         if not ipa_path:
             if ui is not None:
                 log("Web UI: doi ban nhap duong dan IPA tren trang web...")
@@ -411,8 +418,6 @@ def _run_flow(ipa_path, check_only, webui):
         sb_signer.sign_ipa(ipa_path, os.path.join(HOME, "signdev.mobileprovision"),
                            cert_pem, sb_crypto.KEY_PATH, out_ipa)
 
-        # [7/7] Cai len may
-        _set_step(7, "Cài SignDev lên máy")
         sock, session_id = sb_pairing.start_session()
         try:
             sb_installer.install_signed_ipa(sock, session_id, out_ipa, TARGET_BUNDLE_ID)
