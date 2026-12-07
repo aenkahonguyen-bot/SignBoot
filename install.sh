@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 7.1.0
+# install.sh — signboot 7.2.0
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
@@ -26,7 +26,7 @@ fi
 rm -f "$DEST/.write-test" 2>/dev/null || true
 BIN="$DEST/bin"
 
-echo "signboot 7.1.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 7.2.0 — cai dat (chi tai code Python cua SignDev)"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
@@ -47,6 +47,9 @@ else
   echo "   (khong co sha256sum trong a-Shell, bo qua kiem tra SHA-256)"
 fi
 
+# Wrapper `signboot`: chay lai sau nay TU terminal that, stdin luc do
+# da la terminal nen KHONG ep /dev/tty o day — ep cung se lam hong
+# cach goi khong tuong tac (vi du: echo y | signboot).
 cat > "$BIN/signboot" <<EOF
 #!/bin/sh
 exec python3 "$DEST/signboot.py" "$@"
@@ -72,4 +75,14 @@ echo "(Can LocalDevVPN da Connect + a-Shell duoc cap quyen Local Network truoc k
 echo ""
 
 # Chay ngay neu duoc goi qua pipe (curl | sh)
-python3 "$DEST/signboot.py" "$@"
+# v7.2 (sua loi v7.1, IMG_6078): khi chay qua pipe, stdin cua `sh` la
+# pipe chu khong phai terminal, nen input() trong Python gap EOF ngay
+# va crash o cau hoi "Tiep tuc du khong noi duoc iPhone?". Gan stdin
+# ve /dev/tty de cac cau hoi y/N hoat dong binh thuong. Neu khong co
+# /dev/tty thi chay binh thuong — ask_yes() cua v7.2 se tra gia tri
+# mac dinh thay vi crash, va main() se dung sach o buoc [1/7].
+if [ -r /dev/tty ]; then
+  python3 "$DEST/signboot.py" "$@" < /dev/tty
+else
+  python3 "$DEST/signboot.py" "$@"
+fi

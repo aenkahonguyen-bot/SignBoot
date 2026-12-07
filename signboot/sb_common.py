@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "7.1.0"
+SIGNBOOT_VERSION = "7.2.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -102,19 +102,48 @@ def fail(msg):
     raise SignBootError(msg)
 
 
+def stdin_is_tty():
+    """True neu stdin la terminal that (user go phim duoc).
+    Khi chay qua `curl ... | sh`, stdin la pipe, khong phai tty:
+    input() se gap EOF ngay lap tuc — do la loi v7.1 (IMG_6078)."""
+    try:
+        return sys.stdin.isatty()
+    except Exception:
+        return False
+
+
 def ask(prompt, default=None, secret=False):
     suffix = (" [%s]" % default) if default else ""
     text = "%s%s: " % (prompt, suffix)
-    if secret:
-        v = getpass.getpass(text).strip()
-    else:
-        v = input(text).strip()
+    try:
+        if secret:
+            v = getpass.getpass(text).strip()
+        else:
+            v = input(text).strip()
+    except (EOFError, KeyboardInterrupt):
+        # v7.2: stdin khong con du lieu (chay qua pipe) hoac user Ctrl-C.
+        # Khong crash: tra gia tri mac dinh (hoac "") de code phia tren
+        # tu quyet dinh tiep theo thay vi vo traceback.
+        warn("ask: khong doc duoc dong nhap (stdin EOF) — dung gia tri mac dinh")
+        return default or ""
     return v or (default or "")
 
 
 def ask_yes(prompt, default=True):
     d = "Y/n" if default else "y/N"
-    v = input("%s [%s]: " % (prompt, d)).strip().lower()
+    if not stdin_is_tty():
+        # v7.2: stdin khong phai terminal (vi du: chay qua `curl | sh`
+        # ma install.sh chua gan lai /dev/tty). Khong hoi — hoi cung
+        # chi nhan EOF. Tra gia tri mac dinh, khong bao gio crash.
+        warn("ask_yes: stdin khong phai terminal — dung gia tri mac dinh (%s)"
+             % ("Y" if default else "N"))
+        return default
+    try:
+        v = input("%s [%s]: " % (prompt, d)).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        warn("ask_yes: stdin EOF — dung gia tri mac dinh (%s)"
+             % ("Y" if default else "N"))
+        return default
     if not v:
         return default
     return v in ("y", "yes", "co", "có")
@@ -172,3 +201,46 @@ def plist_encode(obj):
 
 def plist_decode(data):
     return plistlib.loads(data)
+
+
+def _self_test():
+    """v7.2: ask_yes/ask KHONG DUOC crash khi stdin EOF / khong phai tty.
+    Gia lap stdin EOF bang io.StringIO('') (input() se raise EOFError)
+    va stdin khong phai tty (isatty() == False)."""
+    import io
+
+    class TtyStdin(io.StringIO):
+        def isatty(self):
+            return True
+
+    class FakeStdin(io.StringIO):
+        def isatty(self):
+            return False
+
+    real_stdin = sys.stdin
+    try:
+        # 1) stdin la tty NHUNG het du lieu: input() raise EOFError.
+        #    ask_yes phai tra default, khong raise (loi v7.1, IMG_6078).
+        sys.stdin = TtyStdin("")
+        assert ask_yes("Tiep tuc?", default=False) is False
+        sys.stdin = TtyStdin("")
+        assert ask_yes("Tiep tuc?", default=True) is True
+        # 2) stdin khong phai tty (chay qua pipe): tra default, khong goi input().
+        sys.stdin = FakeStdin("y\n")
+        assert ask_yes("Tiep tuc?", default=False) is False
+        # 3) stdin la tty + go "y" / Enter: duong binh thuong.
+        sys.stdin = TtyStdin("y\n")
+        assert ask_yes("Tiep tuc?", default=False) is True
+        sys.stdin = TtyStdin("\n")
+        assert ask_yes("Tiep tuc?", default=False) is False
+        # 4) ask() tren stdin EOF: tra default, khong raise.
+        sys.stdin = TtyStdin("")
+        assert ask("Email", default="mac-dinh@vd") == "mac-dinh@vd"
+        print("sb_common self-test: ask_yes/ask EOF-safe + tra default OK")
+        return 0
+    finally:
+        sys.stdin = real_stdin
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())

@@ -1,4 +1,14 @@
-# signboot 7.1 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+
+## Có gì mới trong v7.2 (2026-12-07) — sửa crash EOFError khi chạy bằng lệnh 1 dòng
+
+- **Nguyên nhân (test trên iPhone thật, IMG_6078):** chạy bằng lệnh 1 dòng (`curl ... | sh`) thì stdin của `sh` là **pipe, không phải terminal**, nên `input()` trong Python gặp EOF ngay ở câu hỏi "Tiếp tục dù không nối được iPhone?" và crash `EOFError: EOF when reading a line` (dòng `ask_yes` trong `sb_common.py`). Lỗi này không liên quan tới LocalDevVPN — VPN chưa nối được chỉ là lý do câu hỏi đó xuất hiện.
+- **Sửa ở `sb_common.py`:** `ask_yes()` và `ask()` giờ bọc `input()`/`getpass()` trong `try/except EOFError, KeyboardInterrupt` và **trả giá trị mặc định, không bao giờ crash**. Nếu stdin không phải terminal thì không hỏi nữa, ghi log rõ rồi trả mặc định luôn.
+- **Sửa ở `install.sh`:** lần chạy cuối sau khi tải xong giờ gắn stdin về `/dev/tty` (`python3 signboot.py < /dev/tty`) khi có `/dev/tty`, để các câu hỏi y/N hoạt động bình thường khi chạy qua pipe. Không có `/dev/tty` thì chạy bình thường (nhờ sửa ở trên nên không crash). Lệnh `signboot` cài sẵn thì KHÔNG ép `/dev/tty` — nó chạy lại từ terminal thật nên stdin đã là terminal rồi.
+- **Sửa ở `signboot.py` bước [1/7]:** thông báo "chưa nối được lockdownd" giờ liệt kê rõ 3 thứ cần kiểm tra (LocalDevVPN > Connect, Wi-Fi đang bật, quyền Mạng cục bộ cho a-Shell). Nếu stdin không phải terminal thì **không hỏi "tiếp tục?" nữa** mà dừng sạch (mã 2) kèm hướng dẫn chạy lại từ terminal sau khi bật VPN. Khi stdin là terminal thì vẫn hỏi y/N như cũ (giờ đã an toàn với EOF).
+- **Luồng mới:** bật LocalDevVPN > Connect trước, Wi-Fi đang bật, rồi dán lệnh 1 dòng vào a-Shell — câu hỏi y/N giờ hiện ra và gõ được bình thường, không crash nữa.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline (test mới chứng minh `ask_yes` trả mặc định khi stdin EOF, xem bên dưới).
 
 **signboot** là tool do SignDev tự viết (Python, chỉ dùng thư viện chuẩn +
 thư viện `cryptography` có sẵn trong a-Shell),

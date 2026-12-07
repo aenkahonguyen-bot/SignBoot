@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 7.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 7.2.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
@@ -21,7 +21,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "signboot"))
 
 from sb_common import (HOME, SIGNBOOT_VERSION, TARGET_APP_NAME, TARGET_BUNDLE_ID,
-                       SignBootError, ask, ask_yes, fail, log, ok, step, warn)
+                       SignBootError, ask, ask_yes, fail, log, ok, step, stdin_is_tty, warn)
 import sb_anisette
 import sb_crypto
 import sb_gsa
@@ -40,7 +40,11 @@ def check_localdev():
         sock = sb_pairing.connect_lockdown()
     except Exception as e:
         warn("Chua noi duoc lockdownd qua LocalDevVPN: %s" % e)
-        print("  Hay bat LocalDevVPN > Connect, dang dung Wi-Fi, roi chay lai.")
+        print("  Kiem tra lai 3 thu nay roi chay lai:")
+        print("  1) LocalDevVPN: mo app, bam Connect (phai hien da ket noi).")
+        print("  2) Wi-Fi: dang bat Wi-Fi (khong dung 4G/5G).")
+        print("  3) Quyen Mang cuc bo: Cai dat > Quyen rieng tu & Bao mat >")
+        print("     Mang cuc bo > bat a-Shell.")
         return False
     try:
         resp = sb_pairing._lockdown_send_recv(
@@ -83,7 +87,11 @@ def selftest():
     obj = {"MessageType": "Pair", "ProtocolVersion": "2"}
     assert plist_decode(plist_encode(obj)) == obj
     print("  ✓ plist encode/decode OK")
-    # 4b) v7: cryptography (Ed25519/X25519/ChaCha) + mDNS unicast + keepalive + Pair-Setup
+    # 4b) v7.2: ask_yes/ask EOF-safe (loi v7.1: chay qua `curl | sh`
+    # stdin la pipe nen input() gap EOF va crash).
+    from sb_common import _self_test as _common_self_test
+    assert _common_self_test() == 0
+    print("  ✓ sb_common: ask_yes/ask tra default khi stdin EOF / khong phai tty OK")
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) OK")
@@ -147,6 +155,14 @@ def main():
         if not check_localdev():
             if "--check" in args:
                 return 1
+            if not stdin_is_tty():
+                # v7.2: stdin khong phai terminal (vi du chay qua pipe ma
+                # khong gan lai /dev/tty) thi KHONG hoi "tiep tuc?".
+                # Hoi cung chi nhan EOF. Dung sach, huong dan chay lai.
+                print("\nChua noi duoc iPhone va khong hoi duoc ban (stdin khong")
+                print("phai terminal). Bat LocalDevVPN > Connect roi chay lai")
+                print("tu terminal a-Shell: python3 signboot.py")
+                return 2
             if not ask_yes("Tiep tuc du khong noi duoc iPhone?", default=False):
                 return 1
         if "--check" in args:
