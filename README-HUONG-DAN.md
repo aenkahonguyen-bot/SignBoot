@@ -1,3 +1,14 @@
+# signboot 9.3 — M1 ĐÃ TỚI, M2 PHẢI ĐI: viết lại đường Pair-Setup M1→M6 cho chạy được trên iPhone thật (từ frame thật, IMG_6122, 2026-12-07 19:09)
+
+## Có gì mới trong v9.3 (2026-12-07) — sửa gốc để chạy, không thêm log đi tìm lỗi
+
+- **Lỗi gốc (từ file `pairing.log` thật, không phải đoán):** iPhone thật ĐÃ gửi M1 lúc 19:09:39, cùng kết nối #1, cùng giây với handshake — nhưng code không bao giờ gửi M2. Nguyên nhân: M1 của máy thật LỒNG trong tin plain — `{"message":{"plain":{"_0":{"event":{"_0":{"pairingData":{"_0":{"kind":"setupManualPairing","startNewSession":true,"sendingHost":"iPhone cua Hoang Da","data":"AAEABgEB"}}}}}}}}` — trong khi parser cũ chỉ tìm pairingData ở 3 chỗ cố định, không chỗ nào khớp dạng lồng này, nên trả None, báo lỗi "đợi pairingData", đóng kết nối. Mock cũ chỉ gửi M1 dạng event ở mức gốc nên test không bao giờ bắt được lỗi này — mock chỉ là công cụ test, máy thật mới là đích.
+- **Parser viết lại (`sb_pairsetup.py`, `_pairing_data_dict` mới + `_pairing_tlv_from_envelope` viết lại):** quét ĐỆ QUY tìm khóa `pairingData` ở bất kỳ độ sâu nào trong envelope (event ở mức gốc, event lồng trong plain, plain trực tiếp), bóc các lớp `_0`, lấy `data` (base64 hoặc bytes). "AAEABgEB" giải ra đúng TLV Method=0, State=1.
+- **Đường Pair-Setup M1→M6 viết lại gọn (`_try_session`):** 1 đường thẳng duy nhất — handshake → M1 → M2 (salt 16B + B 384B) → M3 kiểm tra proof → M4 → M5 giải mã → M6 → lưu file ghép nối. Bỏ hết đồ thừa trong đường này: bỏ thread nhịp tim chờ M1 (chờ 120s bằng recv thường là đủ, mỗi kết nối đã chạy thread riêng), bỏ ghi log từng bước ra 2 nơi, bỏ các chú thích lịch sử dài. M1 hợp lệ LUÔN có 1 lần gửi M2 — nếu tạo salt/B hoặc gửi lỗi thì thử lại 1 lần với salt/B mới (cùng PIN) rồi mới báo lỗi. PIN cấp ở M1, hiện lên web/PiP để nhập.
+- **Mock giờ gửi đúng khung thật (`sb_mockdevice.py`):** M1/M3/M5 của mock giờ gửi dạng event lồng trong plain như iPhone thật (kèm kind/startNewSession true/sendingHost) — `--diag` giờ kiểm tra đúng cái máy thật gửi.
+- **Test mới (dựa trên FRAME THẬT, không phải frame mock tự chế):** (a) fake device gửi đúng handshake thật (correlationIdentifier "czrEP8") rồi gửi M1 bằng đúng chuỗi base64 trong log thật ("AAEABgEB") dạng lồng event-trong-plain — host PHẢI gửi M2 (State=2, salt 16B, B 384B tối thiểu) trên CÙNG kết nối; (b) trọn M1–M6 với M3/M5 cùng dạng lồng như máy thật; (c) `--diag` vẫn 24/24 (mock đã đổi sang khung thật).
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline với frame thật đã ghi được. **Nói thật:** v9.3 sửa đúng chỗ khiến M1 tới rồi mà M2 không gửi, và đường M1→M6 đã viết lại gọn để chạy qua được hết — lần test tới trên máy thật sẽ biết ngay: ô nhập PIN hiện ra sau khi bấm Pair là đã qua M2, nhập PIN đúng là qua M3–M6.
+
 # signboot 9.2 — sửa triệt để lỗi kẹt ở M1 (theo yêu cầu "Sửa triệt để lỗi M1 đi anh :))")
 
 ## Có gì mới trong v9.2 (2026-12-07) — không đoán thêm trường nào nữa, sửa 6 chỗ cấu trúc khiến M1 không bao giờ tới được

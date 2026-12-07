@@ -128,10 +128,21 @@ class StrictMockDevice:
         self.conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
 
     def _send_device_tlv(self, tlv_bytes):
-        self._send_device_frame({"event": {"_0": {"pairingData": {"_0": {
-            "data": base64.b64encode(tlv_bytes).decode(),
-            "startNewSession": False,
-            "kind": "setupManualPairing"}}}}})
+        # v9.3 — GUI DUNG KHUNG MAY THAT GUI (IMG_6122, chay v9.2,
+        # 19:09:39): M1/M3/M5 cua iPhone that KHONG phai event o muc goc
+        # {"event":...} nhu mock cu tu che, ma la event LONG trong tin
+        # plain: {"message":{"plain":{"_0":{"event":{"_0":
+        # {"pairingData":{"_0":{"kind":"setupManualPairing",
+        # "startNewSession":true,"sendingHost":"iPhone cua Hoang Da",
+        # "data":"<b64>"}}}}}}}}. Mock chi la cong cu test — phai gui
+        # dung khung that de --diag kiem tra dung cai may that gui, neu
+        # khong thi diag DAT ma may that van ket (dung bai hoc v9.2).
+        self._send_device_frame({"message": {"plain": {"_0": {"event": {
+            "_0": {"pairingData": {"_0": {
+                "data": base64.b64encode(tlv_bytes).decode(),
+                "startNewSession": True,
+                "kind": "setupManualPairing",
+                "sendingHost": "iPhone cua Hoang Da"}}}}}}}})
 
     # ---------- Handshake ----------
     def send_handshake(self):
