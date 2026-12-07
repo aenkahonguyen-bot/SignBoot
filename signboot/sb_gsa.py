@@ -1,0 +1,185 @@
+# sb_gsa.py — signboot: dang nhap Apple ID kieu AltStore/SideStore (AltKit).
+#  1) Anisette v3 lay header (sb_anisette).
+#  2) GrandSlam (GSA) SRP-6a: init -> server tra salt + B -> tinh M1 -> complete.
+#  3) Neu Apple doi 2FA: nhap ma 6 so roi xac minh qua idmsa.apple.com,
+#     sau do chay lai GSA de lay token.
+#  4) Lay danh sach team qua developerservices2.apple.com (listTeams.action).
+#
+# Mat khau CHI gui cho Apple, KHONG ghi log, KHONG luu file (chi luu trong
+# bien luc chay; neu user chon "luu" thi luu vao file rieng co quyen 0600).
+# Ten truong plist/JSON theo AltKit — CHUA test tren iPhone that.
+# Chi tinh la thanh cong khi Apple tra ve token + team THAT.
+
+import hashlib
+import json
+import os
+import secrets
+import urllib.error
+import urllib.request
+import uuid
+
+from sb_common import SignBootError, log, ok, plist_decode, plist_encode
+
+GSA_URL = "https://gsa.apple.com/grandslam/GsService2"
+IDMSA_BASE = "https://idmsa.apple.com/appleauth/auth"
+DEV_SERVICES = "https://developerservices2.apple.com"
+
+# Nhom SRP 2048-bit (RFC 5054) — giong het SignDev v2.
+_N_HEX = ("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF")
+N = int(_N_HEX, 16)
+G = 2
+
+
+class Needs2FA(SignBootError):
+    pass
+
+
+class WrongPassword(SignBootError):
+    pass
+
+
+def _sha256(data):
+    return hashlib.sha256(data).digest()
+
+
+def _int_to_bytes(v, length=256):
+    return v.to_bytes(length, "big")
+
+
+def _post_plist(url, body_obj, anisette):
+    data = plist_encode(body_obj)
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/x-plist")
+    for k, v in anisette.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        raise SignBootError("GSA HTTP %d" % e.code)
+
+
+def _srp_m1(user, password, salt, b_bytes):
+    """Tinh M1 theo SRP-6a. Tra (a_bytes, m1, m2_expected, s_key)."""
+    a = secrets.randbits(256)
+    A = pow(G, a, N)
+    a_bytes = _int_to_bytes(A)
+    B = int.from_bytes(b_bytes, "big")
+    k = int.from_bytes(_sha256(_int_to_bytes(N) + _int_to_bytes(G)), "big")
+    x = int.from_bytes(_sha256(salt + _sha256(("%s:%s" % (user, password)).encode())), "big")
+    u = int.from_bytes(_sha256(a_bytes + b_bytes), "big")
+    gx = pow(G, x, N)
+    base = (B - k * gx) % N
+    S = pow(base, a + u * x, N)
+    s_bytes = _int_to_bytes(S)
+    K = _sha256(s_bytes)
+    h_n = _sha256(_int_to_bytes(N))
+    h_g = _sha256(_int_to_bytes(G))
+    xor_ng = bytes(x ^ y for x, y in zip(h_n, h_g))
+    m1 = _sha256(xor_ng + _sha256(user.encode()) + salt + a_bytes + b_bytes + K)
+    m2_expected = _sha256(a_bytes + m1 + K)
+    return a_bytes, m1, m2_expected
+
+
+def sign_in(email, password, anisette):
+    """Tra session dict {email, dsid, gs_token_b64, cookies, team_id, team_name, is_paid}."""
+    user = email.strip().lower()
+    a_bytes, m1_holder = None, None
+    # Buoc 1: GSA init
+    a_secret = secrets.randbits(256)
+    A = pow(G, a_secret, N)
+    a_bytes = _int_to_bytes(A)
+    init_body = {"Header": {"Version": "1.0.1"},
+                 "Request": {"cpd": {"bootstrap": True, "icscre": True},
+                             "A": a_bytes, "u": user, "o": "init"}}
+    status, raw, _ = _post_plist(GSA_URL, init_body, anisette)
+    if status != 200:
+        raise SignBootError("GSA init HTTP %d" % status)
+    plist = plist_decode(raw)
+    resp = plist.get("Response", {})
+    salt = resp.get("sp") or resp.get("salt")
+    b_bytes = resp.get("B")
+    if salt is None or b_bytes is None:
+        st = resp.get("Status", {})
+        ec = st.get("ec") if isinstance(st, dict) else None
+        if ec in (-20101, -20209):
+            raise WrongPassword("Sai mat khau Apple ID (ec=%s)" % ec)
+        raise SignBootError("GSA init tra ve thieu salt/B (ec=%s)" % ec)
+    # Buoc 2: SRP tinh M1
+    _, m1, m2_expected = _srp_m1(user, password, salt, b_bytes)
+    # Buoc 3: GSA complete
+    comp_body = {"Header": {"Version": "1.0.1"},
+                 "Request": {"cpd": {"bootstrap": True, "icscre": True},
+                             "M": m1, "u": user, "o": "complete"}}
+    status, raw, headers = _post_plist(GSA_URL, comp_body, anisette)
+    if status != 200:
+        raise SignBootError("GSA complete HTTP %d" % status)
+    plist = plist_decode(raw)
+    resp = plist.get("Response", {})
+    if resp.get("au") is None and resp.get("h") is not None:
+        raise Needs2FA("Apple yeu cau ma 2FA (6 so)")
+    m2 = resp.get("M") or resp.get("m2")
+    if m2 is None or bytes(m2) != m2_expected:
+        raise WrongPassword("Sai mat khau Apple ID (M2 khong khop)")
+    token = resp.get("au") or resp.get("spd")
+    if token is None:
+        raise SignBootError("GSA complete khong tra token")
+    dsid = ""
+    for k, v in headers.items():
+        if k.lower() == "x-apple-i-info":
+            dsid = v
+    cookies = headers.get("Set-Cookie", "")
+    session = {"email": user, "dsid": dsid,
+               "gs_token_b64": __import__("base64").b64encode(bytes(token)).decode(),
+               "cookies": [cookies] if cookies else []}
+    team_id, team_name, is_paid = list_teams(session, anisette)
+    session.update({"team_id": team_id, "team_name": team_name, "is_paid": is_paid})
+    ok("Dang nhap Apple ID OK • team %s (%s)" % (team_name, "tra phi" if is_paid else "mien phi"))
+    return session
+
+
+def verify_2fa(code, email, password, anisette):
+    url = IDMSA_BASE + "/verify/trusteddevice/securitycode"
+    body = json.dumps({"securityCode": {"code": code}}).encode()
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("X-Apple-Widget-Key", "https://idmsa.apple.com")
+    for k, v in anisette.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            if r.status not in (200, 204):
+                raise SignBootError("Ma 2FA sai (HTTP %d)" % r.status)
+    except urllib.error.HTTPError:
+        raise SignBootError("Ma 2FA sai hoac het han — nhap lai ma moi")
+    return sign_in(email, password, anisette)
+
+
+def list_teams(session, anisette):
+    url = DEV_SERVICES + "/services/QH65B2/listTeams.action"
+    body_obj = {"clientId": "Xcode", "protocolVersion": "QH65B2",
+                "requestId": str(uuid.uuid4()), "userLocale": ["en_US"]}
+    data = plist_encode(body_obj)
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "text/x-xml-plist")
+    req.add_header("User-Agent", "Xcode")
+    req.add_header("X-Apple-GS-Token", session["gs_token_b64"])
+    if session.get("cookies"):
+        req.add_header("Cookie", "; ".join(session["cookies"]))
+    for k, v in anisette.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            if r.status != 200:
+                raise SignBootError("listTeams HTTP %d" % r.status)
+            plist = plist_decode(r.read())
+    except urllib.error.HTTPError as e:
+        raise SignBootError("listTeams HTTP %d" % e.code)
+    teams = plist.get("teams") or []
+    if not teams:
+        raise SignBootError("Apple ID nay khong co team nao")
+    first = teams[0]
+    team_id = first.get("teamId")
+    name = first.get("name") or team_id
+    typ = first.get("type") or "Personal Team"
+    return team_id, name, typ != "Personal Team"

@@ -1,0 +1,112 @@
+# signboot v2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+**signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
+làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
+iPhone đang chạy nó, ký bằng **Apple ID của chính bạn** (miễn phí: 7 ngày / 3 app).
+Không cài app khác, không cài SideStore / LiveContainer / AltStore, không chèn tweak.
+Tự chủ hoàn toàn: tự ký Mach-O (CodeDirectory + CMS bằng openssl) và tự cài
+qua AFC / InstallationProxy — không cần zsign, không cần ESign / SideStore.
+
+Nó **KHÔNG phải siboot, KHÔNG copy code/binary của siboot**. Nó chỉ dùng lại
+các giao thức công khai mà SignDev v2 đã dùng: usbmux/lockdownd (ghép nối),
+Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
+(xin chứng chỉ + tạo profile). Vì sao viết bằng Python? Vì a-Shell có sẵn
+`python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
+thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
+ngay trên máy.
+
+## Cần gì trước khi chạy
+
+- iPhone iOS 27 trở lên, đang dùng Wi-Fi
+- **LocalDevVPN** (App Store, miễn phí) — mở app, bấm **Connect**
+- **a-Shell mini** hoặc **a-Shell** (App Store, miễn phí) — cần có `python3`
+  và `openssl` trong a-Shell để ký (phần ký dùng `openssl cms -sign`)
+- **Apple ID PHỤ** (tạo ở appleid.apple.com) — KHÔNG dùng Apple ID chính,
+  vì mật khẩu sẽ nhập vào đây. Mật khẩu chỉ gửi cho Apple, không ghi log,
+  không gửi cho server nào khác.
+- File **IPA SignDev CHƯA KÝ** (build từ GitHub Actions của repo SignDevApp,
+  tải về trong mục Artifacts, để trong Files)
+
+## Cách chạy (chỉ trên điện thoại, không cần máy tính)
+
+1. Mở **LocalDevVPN** > bấm **Connect** (đợi hiện Connected).
+2. Mở **a-Shell mini**, dán lệnh cài signboot rồi bấm Return
+   (lệnh nằm trong file `install.sh` của repo này — copy từ GitHub).
+   Lệnh này tải code Python của signboot về `~/.signboot/` rồi chạy luôn.
+3. signboot hỏi từng bước:
+   - **[1/7]** Kiểm tra LocalDevVPN — phải nối được iPhone ở `10.7.0.1:49152`.
+   - **[2/7] Ghép nối (Pair):** signboot hiện hướng dẫn — mở
+     **Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển**,
+     kéo xuống cuối, bấm **Pair with signboot**, nhập mật khẩu máy + mã 6 số.
+     Xong quay lại a-Shell bấm Enter. Sau đó **bật Chế độ nhà phát triển**,
+     máy khởi động lại, bấm xác nhận. Lần sau không cần ghép lại
+     (file đã lưu ở `~/.signboot/pairing.plist`).
+   - **[3/7]** Lấy Anisette (tự động, thử lần lượt các server Mac-based).
+   - **[4/7]** Nhập **email + mật khẩu Apple ID phụ**, rồi **mã 2FA 6 số**
+     (gửi về thiết bị tin cậy / SMS).
+   - **[5/7]** Tự xin chứng chỉ Development, đăng ký UDID, tạo App ID
+     `com.hoang.signdev`, tạo provisioning profile, xuất file P12
+     (đặt mật khẩu P12 — nhớ mật khẩu này để SignDev dùng sau).
+   - **[6/7]** Nhập đường dẫn file **IPA SignDev chưa ký** trong Files,
+     signboot tự ký lại IPA đó (CodeDirectory SHA-256 + CMS, ký từng
+     Mach-O từ trong ra ngoài, rồi tự kiểm tra lại hash + CMS).
+   - **[7/7]** Upload IPA đã ký lên `/PublicStaging` qua AFC rồi cài
+     qua InstallationProxy, tới khi báo `Complete`.
+4. Cài xong: vào **Cài đặt > Cài đặt chung > VPN & Quản lý thiết bị**,
+   bấm Tin cậy Apple ID vừa dùng, rồi mở **SignDev** lên dùng.
+   Từ sau đó SignDev tự gia hạn trong tab Apple ID, không cần signboot nữa.
+
+Chạy lại sau này chỉ cần gõ trong a-Shell: `signboot`
+Kiểm tra nhanh: `python3 ~/.signboot/signboot.py --check`
+Tự test phần offline: `python3 ~/.signboot/signboot.py --selftest`
+
+## Giới hạn thật — đọc trước khi chạy
+
+- **CHƯA TEST end-to-end trên iPhone thật.** Các phần đã test được ở máy
+  build (`--selftest` đều đạt): cú pháp Python, RSA + CSR thuần Python,
+  toán SRP-6a, parse Anisette, encode/decode plist, **ký Mach-O thật trên
+  Mach-O tạo bằng tay (cả 2 dạng chen lệnh tại chỗ và dịch file, FAT 2 slice,
+  ký lại) + tự kiểm tra hash page và CMS bằng openssl**, **upload AFC và
+  Install qua mock server**. Các phần **chưa test trên máy thật**: ghép nối
+  qua LocalDevVPN, GSA/portal (Apple có thể đổi API), ký Mach-O thật của IPA
+  SignDev, cài qua AFC/InstallationProxy thật (số hiệu operation AFC,
+  SSL của InstallationProxy, định dạng StartService có thể khác trên máy thật).
+  Nếu 1 bước lỗi, signboot sẽ **báo lỗi thật kèm mã lỗi**, không giả vờ
+  thành công. Hãy chụp màn hình đoạn log + bước đang chạy gửi lại để sửa.
+- Apple ID miễn phí: **profile hết hạn sau 7 ngày, tối đa 3 app đã ký cùng lúc,
+  ~10 App ID mới / 7 ngày**. Tài khoản Developer trả phí ($99/năm): 1 năm,
+  không giới hạn 3 app.
+- **ĐỪNG dùng cùng Apple ID với SideStore** để tạo chứng chỉ mới — Apple chỉ
+  cho 1 Apple ID có 1 chứng chỉ phát triển tại 1 thời điểm, tạo mới sẽ thu hồi
+  chứng chỉ cũ của SideStore. Hãy dùng Apple ID phụ khác, hoặc dùng chung P12
+  đã có.
+- Mật khẩu Apple ID: chỉ nhập trong a-Shell/SignDev, không gửi cho ai khác.
+  signboot không lưu mật khẩu vào file (trừ khi bạn chọn lưu, file quyền 0600).
+
+## Cấu trúc repo
+
+```
+SignBoot/
+  signboot.py                 # entry point, 7 buoc, tieng Viet
+  signboot/
+    sb_common.py              # log, HTTP, plist, cau hinh
+    sb_anisette.py            # Anisette v3 (Mac-based servers)
+    sb_gsa.py                 # GSA SRP-6a + 2FA + listTeams
+    sb_portal.py              # portal v1: device/cert/App ID/profile
+    sb_crypto.py              # RSA-2048 + CSR + P12 (openssl truoc, Python sau)
+    sb_pairing.py             # usbmux/lockdownd Pair + StartSession
+    sb_signer.py              # ky lai IPA: CodeDirectory v0x20100 + CMS (openssl)
+                              # + superblob, tu kiem tra lai (v2: hoan thien)
+    sb_installer.py           # cai qua AFC (header 32 byte) + InstallationProxy
+                              # (v2: hoan thien, co mock server de test)
+  install.sh                  # tai code ve ~/.signboot/ roi chay
+  .github/workflows/build-signboot.yml   # kiem tra + dong goi release
+  README-HUONG-DAN.md         # file nay
+```
+
+## Build / release (trên GitHub)
+
+Tạo repo mới tên `SignBoot`, up toàn bộ file trong thư mục này lên,
+tạo file `.github/workflows/build-signboot.yml` bằng file workflow riêng,
+Commit + Push, vào Actions bấm Run workflow. Workflow sẽ kiểm tra cú pháp,
+tạo `SHA256SUMS` và `signboot-v2.zip` trong Artifacts.
