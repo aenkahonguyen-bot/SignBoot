@@ -290,6 +290,11 @@ class TLSRecordLayer:
         while len(buf) < n:
             try:
                 chunk = self.sock.recv(n - len(buf))
+            except TimeoutError:
+                # v8.1: het thoi gian phai DUOC NHAN DIEN la het thoi
+                # gian (de CDTunnel thu lai SYN) — khong boc no thanh
+                # SignBootError chung chung.
+                raise
             except OSError as exc:
                 raise SignBootError(
                     "record layer: socket recv failed: %s" % exc) from exc
@@ -358,7 +363,10 @@ class TLSRecordLayer:
     def _read_record(self):
         hdr = self._recv_exact(5)
         rtype, ver, length = hdr[0], hdr[1:3], struct.unpack(">H", hdr[3:5])[0]
-        if ver != TLS_VERSION:
+        # v8.1: chap nhan ca 0x0301/0x0302 o header record (mot so
+        # server gui version cu o record dau tien du van noi TLS 1.2);
+        # chi bao loi neu khong phai 0x0301-0x0303.
+        if ver not in (b"\x03\x01", b"\x03\x02", TLS_VERSION):
             raise SignBootError(
                 "record layer: unexpected record version %s" % ver.hex())
         if length > 18432:
@@ -485,10 +493,20 @@ def derive_psk_keys(psk, client_random, server_random):
     """RFC 4279 section 2 premaster + RFC 5246 key expansion (SHA-384).
 
     Returns dict with master_secret and the six key-block pieces.
+
+    v8.1 — SUA LOI NANG (premasters sai): RFC 4279 muc 2 quy dinh
+    premaster = len(other_secret) || other_secret || len(psk) || psk,
+    trong do other_secret (khi chi dung PSK, khong DH) LA CHUOI 0 DAI
+    BANG PSK (32 byte), khong phai chuoi rong. Code cu gui len=0 +
+    0 byte + len(psk) + psk (36 byte thay vi 68 byte) nen master
+    secret tinh sai — server RSD se bao Finished verify_data khong
+    khop va dong handshake. Go crypto/tls (ma phia server dung) tinh
+    dung theo RFC nen chi co phia nay sai.
     """
     if not psk:
         raise SignBootError("key schedule: PSK must not be empty")
-    premaster = struct.pack(">H", 0) + struct.pack(">H", len(psk)) + psk
+    premaster = (struct.pack(">H", len(psk)) + b"\x00" * len(psk)
+                 + struct.pack(">H", len(psk)) + psk)
     master = prf_sha384(premaster, b"master secret",
                         client_random + server_random, MASTER_SECRET_LEN)
     key_block = prf_sha384(master, b"key expansion",
@@ -637,6 +655,32 @@ def _self_test():
     assert len(keys["client_enc_key"]) == 32
     assert len(keys["client_iv"]) == 16
     ok.append("PSK key schedule lengths OK")
+
+    # v8.1 — premaster RFC 4279 muc 2: len(psk)||0*len(psk)||len(psk)||psk.
+    # Tinh master secret doc lap tu premaster dung chuan roi so voi
+    # derive_psk_keys (code cu dung other_secret rong -> sai master).
+    psk32 = b"test-psk-32-bytes-long-0123456789"
+    pre = (struct.pack(">H", len(psk32)) + b"\x00" * len(psk32)
+           + struct.pack(">H", len(psk32)) + psk32)
+    assert len(pre) == 2 * len(psk32) + 4, len(pre)
+    want_master = prf_sha384(pre, b"master secret",
+                             bytes(32) + bytes([1]) * 32, 48)
+    keys2 = derive_psk_keys(psk32, bytes(32), bytes([1]) * 32)
+    assert keys2["master_secret"] == want_master, \
+        "premasters sai — phai la len||0*len||len||psk (RFC 4279 muc 2)"
+    ok.append("PSK premaster RFC 4279 (other_secret = 0*len(psk)) OK")
+
+    # v8.1 — record version 0x0301 o header van duoc chap nhan.
+    a2, b2 = _socket.socketpair()
+    try:
+        la2 = TLSRecordLayer(a2)
+        b2.sendall(bytes([_RT_APP_DATA]) + b"\x03\x01"
+                  + struct.pack(">H", 5) + b"v301!")
+        assert la2.recv() == b"v301!"
+    finally:
+        a2.close()
+        b2.close()
+    ok.append("record version 0x0301 tolerated OK")
 
     # Record layer app-data round-trip over a local socketpair, keys set
     # manually (handshake itself is NOT exercised here -- no peer exists).

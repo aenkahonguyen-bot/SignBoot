@@ -1,9 +1,25 @@
-# sb_pairsetup.py — signboot v8: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8.1: Pair-Setup HOST MODE, 100% code cua SignDev.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
 # code/file cua bat ky du an nao khac. Ma hoa qua sb_cryptolib
 # (thu vien `cryptography` cua a-Shell), SRP van dung hashlib stdlib.
+#
+# v8.1 (2026-12-07) — sua loi that tren iPhone that (IMG_6093, chay v7.7):
+#   iPhone ket noi duoc ("iPhone da ket noi tu 192.168.1.4"), handshake
+#   xong (wireProtocolVersion 26), roi MAY DONG KET NOI giua chung khi
+#   bat dau Pair-Setup — khong bao gio toi buoc nhap ma PIN 6 so.
+#   Nguyen nhan kha nang cao nhat (chua kiem chung tren may that):
+#   (a) may gui M1 dang `message.plain` chu khong phai `event` — code
+#       v8 CHI chap nhan `event._0.pairingData` nen bao loi roi tu dong
+#       ket noi; phia may thay host dong nen cung dong theo; (b) host
+#       tra `forRequestIdentifier: 0` cung trong khi may gui request
+#       co identifier rieng, may co the bo qua phan hoi handshake.
+#   v8.1 sua ca 2: chap nhan pairingData o CA 2 dang (event + plain),
+#   echo lai requestIdentifier neu may gui, log moi byte/truong o tung
+#   buoc SRP, va KHONG chet ca luong khi 1 ket noi loi — dong ket noi
+#   do, ghi log, quang ba + cho ket noi tiep theo (user bam Pair lai)
+#   cho toi het 600 giay.
 #
 # Luong HOST MODE (may chu dong ket noi toi minh):
 #   1) signboot mo TCP listener o 0.0.0.0:<port> (mac dinh 49153),
@@ -62,10 +78,26 @@ from sb_rppairing import (PAIRING_FILE, SRP_G, SRP_N, _srp_k, hkdf_sha512,
                           TLV_SALT, TLV_SIGNATURE, TLV_STATE)
 
 LISTEN_PORT = 49153
+LISTEN_BACKLOG = 8
+# v8.1: het thoi gian cho TOAN BO qua trinh cho Pair (giay) — tang tu 300
+# len 600 vi iOS co the mat vai phut moi noi lai sau khi user nhap mat
+# khau may; het thoi gian cho 1 TIN NHAN (giay) — may noi roi nhung
+# khong gui gi trong 30 giay thi dong ket noi do va CHO TIEP, khong
+# chet ca luong.
+TOTAL_TIMEOUT = 600
+MSG_TIMEOUT = 30
 USERNAME = "Pair-Setup"
 MAGIC = b"RPPairing"
 HOST_WIRE_VERSION = 26
 HOST_MIN_WIRE_VERSION = 8
+
+
+class _PeerClosed(SignBootError):
+    """May dong ket noi giua chung (recv tra ve rong)."""
+
+
+class _MsgTimeout(SignBootError):
+    """May noi roi nhung khong gui du 1 tin nhan trong MSG_TIMEOUT giay."""
 
 
 def _pad_nonce(text):
@@ -121,35 +153,54 @@ def _accessory_x(session_key):
 
 
 # ---------- Khung RPPairing: magic + BE16 len + JSON envelope ----------
-def _exact(conn, n, timeout=120):
+# v8.1: moi lan doc/ghi deu ghi log (so byte, dang tin, State) de anh
+# chup lan toi cho biet may dung o buoc nao; het thoi gian 1 tin nhan
+# thi bao _MsgTimeout (de lop tren dong ket noi do va cho tiep), may
+# dong ket noi thi bao _PeerClosed — khong bao gio treo im lang.
+def _exact(conn, n, timeout=MSG_TIMEOUT, label="tin"):
     conn.settimeout(timeout)
     buf = b""
-    while len(buf) < n:
-        c = conn.recv(n - len(buf))
-        if not c:
-            raise SignBootError("May dong ket noi giua chung")
-        buf += c
+    try:
+        while len(buf) < n:
+            c = conn.recv(n - len(buf))
+            if not c:
+                raise _PeerClosed(
+                    "May dong ket noi giua chung khi dang doc %s "
+                    "(nhan duoc %d/%d byte)" % (label, len(buf), n))
+            buf += c
+    except socket.timeout:
+        raise _MsgTimeout(
+            "Het %d giay cho %s (nhan duoc %d/%d byte) — may co the "
+            "dang cho host tra loi truoc, hoac da bo ket noi nay"
+            % (timeout, label, len(buf), n))
     return buf
 
 
-def _recv_envelope(conn, timeout=120):
-    hdr = _exact(conn, 11, timeout)
+def _recv_envelope(conn, timeout=MSG_TIMEOUT):
+    hdr = _exact(conn, 11, timeout, "header RPPairing (11 byte)")
     if hdr[:9] != MAGIC:
         raise SignBootError(
             "Pair-Setup: may tra ve magic sai (%r) — may co the khong noi "
             "RPPairing that, du lieu dau: %s" % (hdr[:9], hdr[:300]))
     (n,) = struct.unpack(">H", hdr[9:11])
-    raw = _exact(conn, n, timeout)
+    raw = _exact(conn, n, timeout, "than JSON (%d byte)" % n)
+    log("Pair-Setup: nhan envelope %d byte (magic OK, BE16 len=%d)"
+        % (11 + n, n))
     try:
-        return json.loads(raw.decode())
+        obj = json.loads(raw.decode())
     except Exception:
         raise SignBootError("Pair-Setup: may tra ve JSON khong doc duoc: %s"
                             % raw[:300])
+    if isinstance(obj, dict):
+        log("Pair-Setup: envelope co khoa: %s" % ", ".join(obj.keys()))
+    return obj
 
 
 def _send_envelope(conn, obj):
     data = json.dumps(obj).encode()
     conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+    log("Pair-Setup: gui envelope %d byte (khoa: %s)"
+        % (11 + len(data), ", ".join(obj.keys()) if isinstance(obj, dict) else "?"))
 
 
 def _send_plain(conn, obj):
@@ -158,19 +209,51 @@ def _send_plain(conn, obj):
 
 def _send_pairing_tlv(conn, tlv_bytes):
     """Gui TLV trong pairingData event (base64) — dang dung o client v5."""
+    st = tlv_decode(tlv_bytes).get(TLV_STATE)
+    log("Pair-Setup: gui TLV %d byte (State=%s)"
+        % (len(tlv_bytes), st.hex() if st else "?"))
     _send_envelope(conn, {"event": {"_0": {"pairingData":
                                            base64.b64encode(tlv_bytes).decode()}}})
 
 
-def _recv_pairing_tlv(conn, timeout=120):
-    """Nhan pairingData event, chap nhan ca 2 dang: base64 thang, hoac
-    dict {data: base64/bytes, startNewSession, kind}. Tra TLV bytes."""
+def _recv_pairing_tlv(conn, timeout=MSG_TIMEOUT):
+    """Nhan pairingData, chap nhan CA 2 dang (v8.1 — sua loi IMG_6093):
+    (a) event: {"event": {"_0": {"pairingData": "<b64>"}}} — dang host
+        gui o M2/M4/M6 va client v5 nhan o M2/M4;
+    (b) plain: {"message": {"plain": {"_0": {"pairingData": "<b64>"}}}}
+        — dang client v5 GUI o M1/M3 (pair_verify dung recv_plain de
+        doc M2/M4, tuc la may cung co the gui dang nay). v8 CHI chap
+        nhan (a) nen neu may gui (b) thi bao loi roi tu dong ket noi.
+    Trong moi dang, pairingData co the la base64 thang hoac dict
+    {data, startNewSession, kind}. Tra TLV bytes."""
     msg = _recv_envelope(conn, timeout)
+    inner = None
+    form = None
     try:
         inner = msg["event"]["_0"]["pairingData"]
+        form = "event"
     except Exception:
+        pass
+    if inner is None:
+        try:
+            inner = msg["message"]["plain"]["_0"]["pairingData"]
+            form = "plain"
+        except Exception:
+            pass
+    if inner is None:
+        # Co the may gui thang TLV o _0 (khong boc pairingData)?
+        try:
+            cand = msg["message"]["plain"]["_0"]
+            if isinstance(cand, dict) and TLV_STATE in tlv_decode(
+                    base64.b64decode(cand.get("data", "")) if isinstance(
+                        cand.get("data", ""), str) else b""):
+                inner = cand
+                form = "plain-data"
+        except Exception:
+            pass
+    if inner is None:
         raise SignBootError(
-            "Pair-Setup: doi pairingData event, nhan duoc dang khac: %s"
+            "Pair-Setup: doi pairingData (event hoac plain), nhan duoc dang khac: %s"
             % str(msg)[:300])
     if isinstance(inner, dict):
         inner = inner.get("_0", inner)
@@ -179,20 +262,29 @@ def _recv_pairing_tlv(conn, timeout=120):
     else:
         data = inner
     if isinstance(data, str):
-        return base64.b64decode(data)
-    if isinstance(data, (bytes, bytearray)):
-        return bytes(data)
-    raise SignBootError("Pair-Setup: pairingData khong phai base64/dict: %s"
-                        % str(inner)[:300])
+        tlv = base64.b64decode(data)
+    elif isinstance(data, (bytes, bytearray)):
+        tlv = bytes(data)
+    else:
+        raise SignBootError("Pair-Setup: pairingData khong phai base64/dict: %s"
+                            % str(inner)[:300])
+    dec = tlv_decode(tlv)
+    log("Pair-Setup: nhan TLV %d byte dang %s (State=%s, co cac truong: %s)"
+        % (len(tlv), form, dec.get(TLV_STATE, b"?").hex(),
+           ", ".join("0x%02x(%dB)" % (k, len(v)) for k, v in dec.items())))
+    return tlv
 
 
-def _recv_plain(conn, timeout=120):
+def _recv_plain(conn, timeout=MSG_TIMEOUT):
     msg = _recv_envelope(conn, timeout)
     try:
-        return msg["message"]["plain"]["_0"]
+        payload = msg["message"]["plain"]["_0"]
     except Exception:
         raise SignBootError("Pair-Setup: doi tin plain, nhan duoc: %s"
                             % str(msg)[:300])
+    if isinstance(payload, dict):
+        log("Pair-Setup: nhan tin plain (khoa: %s)" % ", ".join(payload.keys()))
+    return payload
 
 
 def _expect_state(tlv, want, step):
@@ -204,23 +296,46 @@ def _expect_state(tlv, want, step):
                             % (step, want, got, str(tlv)[:300]))
 
 
-def _handshake(conn, host_info):
+def _request_identifier(req):
+    """Tim requestIdentifier trong request handshake cua may (neu co)
+    de echo lai o forRequestIdentifier. v8 gui cung 0 — may co the bo
+    qua phan hoi neu id khong khop. Tim o 3 cho co the: ngang hang
+    "request", trong "request", trong "request._0". Khong co thi tra 0."""
+    if not isinstance(req, dict):
+        return 0
+    for cand in (req.get("requestIdentifier"),
+                 req.get("request", {}).get("requestIdentifier")
+                 if isinstance(req.get("request"), dict) else None,
+                 req.get("request", {}).get("_0", {}).get("requestIdentifier")
+                 if isinstance(req.get("request"), dict) else None):
+        if isinstance(cand, int):
+            return cand
+    return 0
+
+
+def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
     """Handshake host mode: may gui request, host tra response.
-    host_info: (identifier, name, model, udid)."""
+    host_info: (identifier, name, model, udid). Tra requestIdentifier
+    da echo (de log)."""
     identifier, name, model, udid = host_info
-    req = _recv_plain(conn)
+    req = _recv_plain(conn, timeout)
     try:
         hs = req["request"]["_0"]["handshake"]["_0"]
     except Exception:
         raise SignBootError("Pair-Setup handshake: may khong gui handshake "
                             "request dung dang: %s" % str(req)[:300])
+    # v8.1: ghi ro may hoi gi (khong ghi PIN — handshake khong co PIN).
+    log("Pair-Setup handshake: may hoi wireProtocolVersion=%s, "
+        "hostOptions=%s" % (hs.get("wireProtocolVersion"),
+                            str(hs.get("hostOptions", {}))[:200]))
     if hs.get("hostOptions", {}).get("attemptPairVerify"):
         raise SignBootError("Pair-Setup handshake: may doi Pair-Verify — "
                             "may nay co the da ghep noi roi, hay xoa file "
                             "rppairing.json roi chay lai Pair-Setup")
+    req_id = _request_identifier(req)
     peer_info = {"udid": udid, "deviceKVSIncludesSensitiveInfo": False,
                  "identifier": identifier, "name": name, "model": model}
-    _send_plain(conn, {"response": {"forRequestIdentifier": 0, "_1": {
+    _send_plain(conn, {"response": {"forRequestIdentifier": req_id, "_1": {
         "handshake": {"_0": {
             "wireProtocolVersion": HOST_WIRE_VERSION,
             "minimumSupportedWireProtocolVersion": HOST_MIN_WIRE_VERSION,
@@ -230,8 +345,9 @@ def _handshake(conn, host_info):
                               "allowsUpgradeOfLockdownPairings": False,
                               "allowsSharingSensitiveInfo": False},
             "peerDeviceInfo": peer_info}}}}})
-    ok("Handshake xong (wireProtocolVersion %d) — may bat dau Pair-Setup"
-       % HOST_WIRE_VERSION)
+    ok("Handshake xong (wireProtocolVersion %d, forRequestIdentifier=%s) — "
+       "may bat dau Pair-Setup" % (HOST_WIRE_VERSION, req_id))
+    return req_id
 
 
 def _host_info_opack(alt_irk, identifier, name, model, udid=""):
@@ -260,18 +376,227 @@ def _parse_device_info_opack(info_bytes):
         return {}
 
 
-def run_pair_setup_host(timeout=300):
-    """Chay Pair-Setup host mode. Tra pairing dict da luu vao rppairing.json.
-    Hoi user nhap PIN 6 so HIEN TREN MAN HINH a-Shell (PIN do minh tao).
-    Identity MOI moi lan chay: identifier + alt_irk + khoa Ed25519 moi."""
+def _make_session_ctx(pin):
+    """Tao toan bo du lieu phien Pair-Setup cho 1 ma PIN (identity moi,
+    SRP salt/verifier/B). Tra dict dung chung cho moi ket noi thu lai
+    trong cung 1 lan chay — PIN + identity KHONG doi khi may noi lai."""
     import uuid
-    pin = "%06d" % secrets.randbelow(1000000)
     identifier = str(uuid.uuid4()).upper()
     alt_irk = secrets.token_bytes(16)
     host_seed = secrets.token_bytes(32)
     _seed, host_pub = ed25519_keypair_from_seed(host_seed)
     salt, v, b, B, _x = _srp_server_start(pin, USERNAME)
-    log("Pair-Setup host mode v8.0 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    return {"pin": pin, "identifier": identifier, "alt_irk": alt_irk,
+            "host_seed": host_seed, "host_pub": host_pub,
+            "salt": salt, "v": v, "b": b, "B": B}
+
+
+def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
+                 save=True):
+    """Thu 1 phien Pair-Setup tren 1 ket noi da accept. Tra pairing dict
+    neu M1-M6 xong, None neu loi o bat ky buoc nao (da ghi log ly do).
+    KHONG bao gio nem loi ra ngoai — lop cho ket noi phai song de don
+    ket noi tiep theo. stats (dict, neu co) duoc cap nhat buoc moi nhat
+    de dong trang thai 30 giay hien cho user."""
+    pin = ctx["pin"]
+    identifier = ctx["identifier"]
+    alt_irk = ctx["alt_irk"]
+    host_seed = ctx["host_seed"]
+    host_pub = ctx["host_pub"]
+    salt, v, b, B = ctx["salt"], ctx["v"], ctx["b"], ctx["B"]
+
+    def _mark(step):
+        if stats is not None:
+            stats["last_step"] = step
+
+    try:
+        _mark("handshake")
+        log("Pair-Setup: bat dau phien voi %s:%d" % (addr[0], addr[1]))
+        # Handshake truoc M1 (may chu dong gui handshake request).
+        # v7.6 — udid = chinh identifier cua host, KHONG de "" nua: theo
+        # idevice (pairable_host_prepare) host khong co identity thi may
+        # giu no ra khoi danh sach may da ghep noi, nen de trong la sai.
+        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, identifier),
+                   timeout=msg_timeout)
+        # M1: may gui Method=0, State=1 (pairingData event HOAC plain).
+        _mark("M1 (doi may gui Method=0, State=1)")
+        m1 = tlv_decode(_recv_pairing_tlv(conn, msg_timeout))
+        _expect_state(m1, 0x01, "M1")
+        ok("Pair-Setup M1 nhan duoc (Method=%s, State=1)"
+           % m1.get(TLV_METHOD, b"?").hex())
+        # M2: State=2, Salt, PublicKey B.
+        _mark("M2 (gui Salt + PublicKey B)")
+        _send_pairing_tlv(conn, tlv_encode(
+            [(TLV_STATE, b"\x02"), (TLV_SALT, salt),
+             (TLV_PUBLIC_KEY, B.to_bytes(384, "big"))]))
+        ok("Pair-Setup M2 da gui (Salt %d byte, B %d byte) — may se hien "
+           "o nhap ma PIN 6 so" % (len(salt), 384))
+        # M3: State=3, PublicKey A, Proof M.
+        _mark("M3 (doi may gui PublicKey A + Proof — sau khi user nhap PIN)")
+        m3 = tlv_decode(_recv_pairing_tlv(conn, msg_timeout))
+        _expect_state(m3, 0x03, "M3")
+        A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
+        proof_client = m3[TLV_PROOF]
+        log("Pair-Setup M3 nhan duoc (PublicKey A %d byte, Proof %d byte)"
+            % (len(m3[TLV_PUBLIC_KEY]), len(proof_client)))
+        session_key, _u = _srp_server_session(b, A, B, salt, pin, v)
+        m_client, m_server = _srp_server_proof(A, B, session_key, salt)
+        if proof_client != m_client:
+            raise SignBootError("Pair-Setup M3: proof cua may khong dung — PIN nhap sai hoac may khong phai may nay")
+        ok("SRP M3 dung — PIN dung")
+        # M4: State=4, Proof (server proof).
+        _mark("M4 (gui Proof cua host)")
+        _send_pairing_tlv(conn, tlv_encode(
+            [(TLV_STATE, b"\x04"), (TLV_PROOF, m_server)]))
+        # M5: State=5, EncryptedData (ChaCha, key=HKDF(session_key)).
+        _mark("M5 (doi may gui EncryptedData)")
+        m5 = tlv_decode(_recv_pairing_tlv(conn, msg_timeout))
+        _expect_state(m5, 0x05, "M5")
+        enc_key = _setup_cipher_key(session_key)
+        plain5 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PS-Msg05"),
+                                           m5[TLV_ENCRYPTED_DATA])
+        tlv5 = tlv_decode(plain5)
+        dev_ident = tlv5.get(TLV_IDENTIFIER, b"").decode(errors="replace")
+        dev_pub = tlv5.get(TLV_PUBLIC_KEY)
+        dev_sig = tlv5.get(TLV_SIGNATURE)
+        dev_info = _parse_device_info_opack(tlv5.get(TLV_INFO, b""))
+        dev_alt_irk = dev_info.get("altIRK")
+        log("Pair-Setup M5 nhan duoc (giai ma OK, %d byte) — may: %s"
+            % (len(plain5), dev_ident or "?"))
+        if not dev_pub or not dev_sig:
+            raise SignBootError("Pair-Setup M5: thieu khoa cong khai / chu ky cua may")
+        # Kiem tra chu ky M5 (material theo HAP: dev_pub || dev_ident || A).
+        # Day la gia dinh chua duoc kiem chung tren may that: neu sai thi
+        # chi CANH BAO va tiep tuc (idevice khong kiem tra chu ky M5 o day),
+        # khong dung ca qua trinh vi 1 gia dinh.
+        material = dev_pub + dev_ident.encode() + A.to_bytes(384, "big")
+        if ed25519_verify(dev_pub, material, dev_sig):
+            ok("Chu ky M5 cua may dung — may: %s" % dev_ident)
+        else:
+            warn("Chu ky M5 cua may KHONG khop material gia dinh (dev_pub || "
+                 "ident || A) — van tiep tuc, se biet o Pair-Verify sau neu sai")
+        if dev_alt_irk:
+            log("May gui altIRK (%d byte) — luu de nhan ra may sau nay"
+                % len(dev_alt_irk))
+        # M6: State=6, EncryptedData: Identifier + PublicKey host +
+        # Signature (ky tren accessory_x || identifier || host_ltpk) + Info.
+        _mark("M6 (gui Identifier + PublicKey host + Signature)")
+        acc_x = _accessory_x(session_key)
+        material_h = acc_x + identifier.encode() + host_pub
+        sig_h = ed25519_sign(host_seed, material_h)
+        m6_plain = tlv_encode([(TLV_IDENTIFIER, identifier),
+                               (TLV_PUBLIC_KEY, host_pub),
+                               (TLV_SIGNATURE, sig_h),
+                               (TLV_INFO, _host_info_opack(
+                                   alt_irk, identifier, HOST_NAME, HOST_MODEL))])
+        m6_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg06"), m6_plain)
+        _send_pairing_tlv(conn, tlv_encode(
+            [(TLV_STATE, b"\x06"), (TLV_ENCRYPTED_DATA, m6_enc)]))
+        # Luu pairing record — 100% do minh tao, khong dung file cua ai.
+        # File nam duoi Documents/.signboot/ (HOME), quyen 0600.
+        pairing = {"identifier": identifier,
+                   "device_identifier": dev_ident,
+                   "device_ed_public_b64": base64.b64encode(dev_pub).decode(),
+                   "device_alt_irk_b64": (base64.b64encode(dev_alt_irk).decode()
+                                          if isinstance(dev_alt_irk, (bytes, bytearray)) else None),
+                   "ed_private_seed_b64": base64.b64encode(host_seed).decode(),
+                   "ed_public_b64": base64.b64encode(host_pub).decode(),
+                   "ed_private_pem_b64": None,
+                   "alt_irk_b64": base64.b64encode(alt_irk).decode(),
+                   "psk_b64": None, "shared_secret_b64": None,
+                   "source": "signboot-pair-setup-host-v8.1"}
+        if save:
+            save_rppairing_file(pairing)
+            ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
+        else:
+            ok("Pair-Setup xong (test: khong ghi file)")
+        _mark("xong")
+        return pairing
+    except (_PeerClosed, _MsgTimeout, SignBootError) as e:
+        # v8.1: 1 ket noi loi KHONG giet ca luong — ghi ro buoc + ly do,
+        # dong ket noi do, tra None de lop cho don ket noi tiep theo.
+        warn("Pair-Setup voi %s:%d LOI o buoc [%s]: %s — dong ket noi nay, "
+             "van cho may noi lai (bam 'Pair with signboot' lan nua neu can)"
+             % (addr[0], addr[1],
+                stats.get("last_step") if stats else "?", e))
+        if stats is not None:
+            stats["last_error"] = str(e)[:200]
+        return None
+    except Exception as e:
+        warn("Pair-Setup voi %s:%d LOI khong ngo toi o buoc [%s]: %r — "
+             "dong ket noi nay, van cho may noi lai"
+             % (addr[0], addr[1],
+                stats.get("last_step") if stats else "?", e))
+        if stats is not None:
+            stats["last_error"] = repr(e)[:200]
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
+                      msg_timeout=MSG_TIMEOUT, stats=None, save=True):
+    """Vong cho ket noi (v8.1): accept lien tuc cho toi het deadline.
+    Moi ket noi duoc log (IP:port + gio) ke ca khi no dong ngay khong
+    gui gi; moi ket noi loi chi bi dong roi cho tiep — chi dung khi
+    _try_session tra ve pairing dict, hoac het thoi gian cho."""
+    if stats is None:
+        stats = {"connections": 0, "last_step": "cho ket noi",
+                 "last_error": ""}
+    wait_started = time.time()
+    next_status = wait_started + 30.0
+    srv.settimeout(5)
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except socket.timeout:
+            if time.time() >= deadline:
+                raise SignBootError(
+                    "Het %d giay cho iPhone ket noi toi listener port %d "
+                    "(da thay %d ket noi, buoc xa nhat: %s, loi gan nhat: %s)"
+                    % (TOTAL_TIMEOUT, LISTEN_PORT, stats["connections"],
+                       stats.get("last_step"), stats.get("last_error") or "khong co"))
+            if time.time() >= next_status:
+                log("Dang cho... da cho %.0f giay / toi da %d giay — "
+                    "ket noi da thay: %d, buoc xa nhat: %s, query mDNS: %d, "
+                    "tra loi da gui: %d"
+                    % (time.time() - wait_started, TOTAL_TIMEOUT,
+                       stats["connections"], stats.get("last_step"),
+                       adv.queries_received if adv else -1,
+                       adv.responses_sent if adv else -1))
+                next_status = time.time() + 30.0
+            continue
+        stats["connections"] += 1
+        log("TCP: ket noi #%d tu %s:%d luc %s"
+            % (stats["connections"], addr[0], addr[1],
+               time.strftime("%H:%M:%S")))
+        ok("iPhone da ket noi tu %s" % (addr[0],))
+        pairing = _try_session(conn, addr, ctx, stats=stats,
+                               msg_timeout=msg_timeout, save=save)
+        if pairing is not None:
+            return pairing
+        # Ket noi loi — KHONG dung quang ba, KHONG dung keepalive, cho tiep.
+        log("Van dang cho ket noi tiep theo (con %.0f giay) — neu may van "
+            "xoay o Cai dat, hay tat trang Che do nha phat trien roi mo "
+            "lai, bam 'Pair with signboot' lan nua."
+            % max(0.0, deadline - time.time()))
+
+
+def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
+    """Chay Pair-Setup host mode. Tra pairing dict da luu vao rppairing.json.
+    Hoi user nhap PIN 6 so HIEN TREN MAN HINH a-Shell (PIN do minh tao).
+    Identity MOI moi lan chay: identifier + alt_irk + khoa Ed25519 moi.
+    v8.1: cho toi 600 giay, chap nhan nhieu ket noi lien tiep — 1 ket
+    noi loi (may dong giua chung, gui sai dang, het thoi gian 1 tin)
+    chi bi dong roi cho tiep, khong chet ca luong."""
+    pin = "%06d" % secrets.randbelow(1000000)
+    ctx = _make_session_ctx(pin)
+    identifier = ctx["identifier"]
+    alt_irk = ctx["alt_irk"]
+    log("Pair-Setup host mode v8.1 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
     # v8: day PIN len trang web (trang web ve PIN to len canvas PiP),
     # khong can quay ve a-Shell doc ma nua.
@@ -285,11 +610,19 @@ def run_pair_setup_host(timeout=300):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", LISTEN_PORT))
-    srv.listen(1)
-    srv.settimeout(timeout)
+    srv.listen(LISTEN_BACKLOG)
     wifi_ip = detect_wifi_ip()
-    log("Listener dang nghe 0.0.0.0:%d — iPhone se noi toi IP Wi-Fi %s:%d "
-        "(mDNS unicast v7, moi 1 giay)" % (LISTEN_PORT, wifi_ip or "khong biet", LISTEN_PORT))
+    # v8.1: kiem tra + ghi ro 3 gia tri phai khop nhau: cong listener,
+    # cong SRV trong goi mDNS, IP ban ghi A. May se noi toi A:SRV.
+    log("Listener dang nghe 0.0.0.0:%d (backlog %d) — SRV port %d, "
+        "ban ghi A = IP Wi-Fi %s — iPhone se noi toi %s:%d (mDNS unicast "
+        "v7, moi 1 giay)"
+        % (LISTEN_PORT, LISTEN_BACKLOG, LISTEN_PORT,
+           wifi_ip or "KHONG BIET", wifi_ip or "?", LISTEN_PORT))
+    if not wifi_ip:
+        warn("KHONG xac dinh duoc IP Wi-Fi — ban ghi A se roi ve "
+             "10.7.0.1 (loopback VPN), iPhone co the khong noi duoc toi "
+             "listener! Kiem tra Wi-Fi truoc khi bam Pair.")
     instance, host_name, txt, _ak = make_pairing_advertisement(
         LISTEN_PORT, identifier, alt_irk)
     adv = MDNSAdvertiser(instance, host_name, LISTEN_PORT, txt, host_ip=wifi_ip)
@@ -330,128 +663,23 @@ def run_pair_setup_host(timeout=300):
         keepalive.start()
     except Exception as e:
         warn("keepalive: watchdog khong chay duoc (%s) — van quang ba binh thuong" % e)
-    conn = None
     try:
-        # v7.7 (giu nguyen o v8) — khong accept() chan 300 giay trong im lang nua: cho theo
-        # tung khoang 5 giay, cu 30 giay log 1 dong trang thai (da cho bao
-        # lau, da nhan/tra loi bao nhieu query) de anh chup thay tien trinh.
-        log("Dang cho iPhone ket noi toi listener port %d (toi da %d giay)..."
-            % (LISTEN_PORT, timeout))
+        # v8.1 — quang ba + keepalive VAN CHAY trong luc cho ket noi
+        # (v8 dung quang ba ngay sau ket noi dau tien, nen may khong
+        # the noi lai lan 2 neu ket noi dau loi).
+        log("Dang cho iPhone ket noi toi listener port %d (toi da %d giay, "
+            "chap nhan nhieu lan thu)..." % (LISTEN_PORT, timeout))
         log("Luu y: mo Cai dat > Che do nha phat trien NGAY BAY GIO de iPhone "
             "hoi tim host — query chi toi khi trang do dang mo.")
-        wait_started = time.time()
-        next_status = wait_started + 30.0
-        srv.settimeout(5)
-        while True:
-            try:
-                conn, addr = srv.accept()
-                break
-            except socket.timeout:
-                if time.time() - wait_started >= timeout:
-                    raise socket.timeout(
-                        "het %d giay cho iPhone ket noi toi listener port %d"
-                        % (timeout, LISTEN_PORT))
-                if time.time() >= next_status:
-                    log("Dang cho... da cho %.0f giay / toi da %d giay — "
-                        "query da nhan: %d, tra loi da gui: %d"
-                        % (time.time() - wait_started, timeout,
-                           adv.queries_received, adv.responses_sent))
-                    next_status = time.time() + 30.0
-                continue
-        ok("iPhone da ket noi tu %s" % (addr[0],))
-        adv.stop()
-        if keepalive is not None:
-            keepalive.stop()
-        # Handshake truoc M1 (may chu dong gui handshake request).
-        # v7.6 — udid = chinh identifier cua host, KHONG de "" nua: theo
-        # idevice (pairable_host_prepare) host khong co identity thi may
-        # giu no ra khoi danh sach may da ghep noi, nen de trong la sai.
-        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, identifier))
-        # M1: may gui Method=0, State=1 (pairingData event).
-        m1 = tlv_decode(_recv_pairing_tlv(conn))
-        _expect_state(m1, 0x01, "M1")
-        # M2: State=2, Salt, PublicKey B.
-        _send_pairing_tlv(conn, tlv_encode(
-            [(TLV_STATE, b"\x02"), (TLV_SALT, salt),
-             (TLV_PUBLIC_KEY, B.to_bytes(384, "big"))]))
-        # M3: State=3, PublicKey A, Proof M.
-        m3 = tlv_decode(_recv_pairing_tlv(conn))
-        _expect_state(m3, 0x03, "M3")
-        A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
-        proof_client = m3[TLV_PROOF]
-        session_key, _u = _srp_server_session(b, A, B, salt, pin, v)
-        m_client, m_server = _srp_server_proof(A, B, session_key, salt)
-        if proof_client != m_client:
-            raise SignBootError("Pair-Setup M3: proof cua may khong dung — PIN nhap sai hoac may khong phai may nay")
-        ok("SRP M3 dung — PIN dung")
-        # M4: State=4, Proof (server proof).
-        _send_pairing_tlv(conn, tlv_encode(
-            [(TLV_STATE, b"\x04"), (TLV_PROOF, m_server)]))
-        # M5: State=5, EncryptedData (ChaCha, key=HKDF(session_key)).
-        m5 = tlv_decode(_recv_pairing_tlv(conn))
-        _expect_state(m5, 0x05, "M5")
-        enc_key = _setup_cipher_key(session_key)
-        plain5 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PS-Msg05"),
-                                           m5[TLV_ENCRYPTED_DATA])
-        tlv5 = tlv_decode(plain5)
-        dev_ident = tlv5.get(TLV_IDENTIFIER, b"").decode(errors="replace")
-        dev_pub = tlv5.get(TLV_PUBLIC_KEY)
-        dev_sig = tlv5.get(TLV_SIGNATURE)
-        dev_info = _parse_device_info_opack(tlv5.get(TLV_INFO, b""))
-        dev_alt_irk = dev_info.get("altIRK")
-        if not dev_pub or not dev_sig:
-            raise SignBootError("Pair-Setup M5: thieu khoa cong khai / chu ky cua may")
-        # Kiem tra chu ky M5 (material theo HAP: dev_pub || dev_ident || A).
-        # Day la gia dinh chua duoc kiem chung tren may that: neu sai thi
-        # chi CANH BAO va tiep tuc (idevice khong kiem tra chu ky M5 o day),
-        # khong dung ca qua trinh vi 1 gia dinh.
-        material = dev_pub + dev_ident.encode() + A.to_bytes(384, "big")
-        if ed25519_verify(dev_pub, material, dev_sig):
-            ok("Chu ky M5 cua may dung — may: %s" % dev_ident)
-        else:
-            warn("Chu ky M5 cua may KHONG khop material gia dinh (dev_pub || "
-                 "ident || A) — van tiep tuc, se biet o Pair-Verify sau neu sai")
-        if dev_alt_irk:
-            log("May gui altIRK (%d byte) — luu de nhan ra may sau nay"
-                % len(dev_alt_irk))
-        # M6: State=6, EncryptedData: Identifier + PublicKey host +
-        # Signature (ky tren accessory_x || identifier || host_ltpk) + Info.
-        acc_x = _accessory_x(session_key)
-        material_h = acc_x + identifier.encode() + host_pub
-        sig_h = ed25519_sign(host_seed, material_h)
-        m6_plain = tlv_encode([(TLV_IDENTIFIER, identifier),
-                               (TLV_PUBLIC_KEY, host_pub),
-                               (TLV_SIGNATURE, sig_h),
-                               (TLV_INFO, _host_info_opack(
-                                   alt_irk, identifier, HOST_NAME, HOST_MODEL))])
-        m6_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg06"), m6_plain)
-        _send_pairing_tlv(conn, tlv_encode(
-            [(TLV_STATE, b"\x06"), (TLV_ENCRYPTED_DATA, m6_enc)]))
-        # Luu pairing record — 100% do minh tao, khong dung file cua ai.
-        # File nam duoi Documents/.signboot/ (HOME), quyen 0600.
-        pairing = {"identifier": identifier,
-                   "device_identifier": dev_ident,
-                   "device_ed_public_b64": base64.b64encode(dev_pub).decode(),
-                   "device_alt_irk_b64": (base64.b64encode(dev_alt_irk).decode()
-                                          if isinstance(dev_alt_irk, (bytes, bytearray)) else None),
-                   "ed_private_seed_b64": base64.b64encode(host_seed).decode(),
-                   "ed_public_b64": base64.b64encode(host_pub).decode(),
-                   "ed_private_pem_b64": None,
-                   "alt_irk_b64": base64.b64encode(alt_irk).decode(),
-                   "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v8"}
-        save_rppairing_file(pairing)
-        ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
-        return pairing
+        deadline = time.time() + timeout
+        stats = {"connections": 0, "last_step": "cho ket noi",
+                 "last_error": ""}
+        return _wait_for_session(srv, ctx, deadline, adv=adv,
+                                 keepalive=keepalive, stats=stats)
     finally:
         adv.stop()
         if keepalive is not None:
             keepalive.stop()
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
         try:
             srv.close()
         except Exception:
@@ -507,7 +735,117 @@ def _self_test():
     assert not errs, errs
     s1.close()
     s2.close()
-    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao OK")
+    # v8.1 — fake client lam TRON M1-M6 qua TCP that (127.0.0.1), M1 gui
+    # dang PLAIN (khong phai event) nhu may that co the gui; truoc do
+    # 1 ket noi rac (noi roi dong ngay khong gui gi) phai bi bo qua ma
+    # khong giet vong cho — dung la loi IMG_6093.
+    pin_test = "123456"
+    ctx = _make_session_ctx(pin_test)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(LISTEN_BACKLOG)
+    port = srv.getsockname()[1]
+    stats = {"connections": 0, "last_step": "cho ket noi", "last_error": ""}
+    result = {}
+
+    def _fake_device():
+        import time as _time
+        # (a) ket noi rac: noi roi dong ngay, khong gui gi.
+        try:
+            junk = socket.create_connection(("127.0.0.1", port), timeout=5)
+            junk.close()
+        except Exception:
+            pass
+        _time.sleep(0.1)
+        # (b) may that: handshake + M1(plain) -> M2 -> M3(event) -> M4
+        # -> M5 -> M6, dung SRP client that voi PIN 123456.
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            hs_req = {"request": {"_0": {"handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": False},
+                "wireProtocolVersion": 26}}}},
+                "requestIdentifier": 7}
+            _send_envelope(c, {"message": {"plain": {"_0": hs_req}}})
+            resp = _recv_plain(c)
+            assert resp["response"]["forRequestIdentifier"] == 7, \
+                "host phai echo requestIdentifier (nhan %r)" % resp["response"].get("forRequestIdentifier")
+            assert resp["response"]["_1"]["handshake"]["_0"]["wireProtocolVersion"] == 26
+            assert resp["response"]["_1"]["handshake"]["_0"]["deviceOptions"]["allowsPairSetup"] is True
+            # M1 dang PLAIN (v8.1 phai chap nhan).
+            m1 = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
+            _send_envelope(c, {"message": {"plain": {"_0": {
+                "pairingData": base64.b64encode(m1).decode()}}}})
+            m2 = tlv_decode(_recv_pairing_tlv(c))
+            assert m2[TLV_STATE] == b"\x02" and m2[TLV_SALT] == ctx["salt"]
+            B = int.from_bytes(m2[TLV_PUBLIC_KEY], "big")
+            A, a = srp_client_start()
+            sess = srp_client_session(a, A, B, ctx["salt"], pin_test)
+            proof = srp_client_proof(A, B, sess, ctx["salt"])
+            # M3 dang EVENT (doi dang).
+            m3 = tlv_encode([(TLV_STATE, b"\x03"),
+                             (TLV_PUBLIC_KEY, A.to_bytes(384, "big")),
+                             (TLV_PROOF, proof)])
+            _send_pairing_tlv(c, m3)
+            m4 = tlv_decode(_recv_pairing_tlv(c))
+            assert m4[TLV_STATE] == b"\x04"
+            _mc, m_server = _srp_server_proof(A, B, sess, ctx["salt"])
+            assert m4[TLV_PROOF] == m_server, "M4 proof cua host sai"
+            # M5: ky material dev_pub || dev_ident || A.
+            dev_seed = secrets.token_bytes(32)
+            _ds, dev_pub = ed25519_keypair_from_seed(dev_seed)
+            dev_ident = "TEST-DEVICE-1"
+            sig5 = ed25519_sign(dev_seed, dev_pub + dev_ident.encode()
+                                 + A.to_bytes(384, "big"))
+            from sb_opack import opack_encode
+            info5 = opack_encode({"altIRK": bytes(range(16)),
+                                  "model": "iPhone18,2"})
+            plain5 = tlv_encode([(TLV_IDENTIFIER, dev_ident),
+                                 (TLV_PUBLIC_KEY, dev_pub),
+                                 (TLV_SIGNATURE, sig5),
+                                 (TLV_INFO, info5)])
+            enc_key = _setup_cipher_key(sess)
+            enc5 = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg05"), plain5)
+            _send_pairing_tlv(c, tlv_encode(
+                [(TLV_STATE, b"\x05"), (TLV_ENCRYPTED_DATA, enc5)]))
+            m6 = tlv_decode(_recv_pairing_tlv(c))
+            assert m6[TLV_STATE] == b"\x06"
+            plain6 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PS-Msg06"),
+                                               m6[TLV_ENCRYPTED_DATA])
+            tlv6 = tlv_decode(plain6)
+            assert tlv6[TLV_IDENTIFIER].decode() == ctx["identifier"]
+            assert tlv6[TLV_PUBLIC_KEY] == ctx["host_pub"]
+            acc_x = _accessory_x(sess)
+            assert ed25519_verify(ctx["host_pub"],
+                                  acc_x + ctx["identifier"].encode() + ctx["host_pub"],
+                                  tlv6[TLV_SIGNATURE]), "chu ky M6 sai"
+            result["ok"] = True
+        except Exception as e:
+            result["err"] = e
+        finally:
+            c.close()
+
+    t2 = threading.Thread(target=_fake_device, daemon=True)
+    t2.start()
+    pairing = _wait_for_session(srv, ctx, time.time() + 30,
+                                stats=stats, msg_timeout=5, save=False)
+    t2.join(timeout=10)
+    srv.close()
+    assert result.get("ok"), result.get("err")
+    assert pairing["device_identifier"] == "TEST-DEVICE-1", pairing
+    assert pairing["identifier"] == ctx["identifier"]
+    assert stats["connections"] == 2, stats  # 1 rac + 1 that
+    # v8.1 — ket noi im lang (noi roi khong gui gi) phai het thoi gian
+    # theo tung tin nhan ma KHONG giet listener: _try_session tra None
+    # sau ~2 giay, socket van dung duoc sau do.
+    s3, s4 = socket.socketpair()
+    t0 = time.time()
+    assert _try_session(s3, ("127.0.0.1", 9999), ctx, stats=stats,
+                        msg_timeout=2, save=False) is None
+    assert time.time() - t0 < 10, "het thoi gian 1 tin phai nhanh, khong treo"
+    assert "2 giay" in (stats.get("last_error") or ""), stats
+    s4.close()
+    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.1 (M1 plain + M1-M6 tron qua TCP that + ket noi rac bi bo qua + ket noi im lang het thoi gian theo tin nhan) OK")
     return 0
 
 

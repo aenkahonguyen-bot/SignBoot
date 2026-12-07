@@ -4,8 +4,11 @@
 #   1) Tren phien lockdownd da mo (sb_pairing.start_session): gui
 #      {"Request": "StartService", "Service": "com.apple.afc"} ->
 #      nhan Port (+ EnableServiceSSL). Mo ket noi moi toi dich vu do
-#      qua usbmux Connect (DeviceID 1, PortNumber = htons(port)),
-#      neu khong duoc thi thu noi thang TCP toi 10.7.0.1:<port>.
+#      QUA DUONG HAM CDTunnel (v8.1: stream TCP ao moi tren mux cua
+#      phien, toi ::1:port — giong pymobiledevice3/go-ios); chi khi
+#      phien khong co tunnel moi roi ve usbmux Connect (DeviceID 1,
+#      PortNumber = htons(port)) roi noi thang TCP toi 10.7.0.1:<port>
+#      (duong cu, chua kiem chung tren iOS 27).
 #   2) AFC: goi tin 32 byte "CFA6LPAA" + entire_len + this_len +
 #      packet_num (u64 little-endian), roi body = operation (u64) +
 #      du lieu. FileOpen("w") -> Write tung chunk 64KB -> FileClose.
@@ -90,9 +93,22 @@ def _start_service(session_sock, session_id, service):
     return int(port), bool(resp.get("EnableServiceSSL"))
 
 
-def _connect_service(port):
+def _connect_service(port, session_sock=None):
     """Mo ket noi toi 1 dich vu lockdownd o cong port.
-    Thu usbmux Connect truoc, khong duoc thi noi thang TCP."""
+    v8.1 — DUONG CHINH LA DUONG HAM: mo stream TCP ao moi tren mux
+    CDTunnel cua phien hien tai (toi ::1:port). Tren iOS 17+, cong
+    dich vu ma StartService tra ve chi noi duoc ben trong duong ham;
+    noi thang TCP toi 10.7.0.1:port la duong cu (truoc iOS 17) va
+    usbmuxd Connect can usbmuxd tren may — tren iPhone thuong khong
+    co. Chi khi phien khong co tunnel (socket cu / chay test) moi roi
+    ve 2 duong cu, va ghi warn RO de log cho biet dang dung duong
+    chua kiem chung."""
+    if session_sock is not None and getattr(session_sock, "tunnel", None) is not None:
+        return sb_pairing.open_service_stream(session_sock, port)
+    warn("Dich vu o cong %d: phien khong co CDTunnel — roi ve duong cu "
+         "(usbmuxd Connect roi noi thang TCP), CHUA KIEM CHUNG tren "
+         "iOS 27; neu loi, hay chay lai tu buoc Pair-Setup de co tunnel"
+         % port)
     # Cach 1: usbmux Connect (DeviceID 1 — may dau tien thay qua VPN)
     try:
         sock = sb_pairing.connect()
@@ -171,7 +187,7 @@ def _open_service(session_sock, session_id, service):
     """StartService + ket noi + (SSL neu can). Tra socket dich vu."""
     port, enable_ssl = _start_service(session_sock, session_id, service)
     log("Dich vu %s o cong %d (SSL=%s)" % (service, port, enable_ssl))
-    sock = _connect_service(port)
+    sock = _connect_service(port, session_sock)
     if enable_ssl:
         sock = _maybe_wrap_ssl(sock, service)
     return sock
@@ -453,4 +469,34 @@ def selftest_installer(tmpdir):
     finally:
         sock2.close()
     t2.join(timeout=10)
+    # 3) v8.1 — _connect_service QUA DUONG HAM: session co tunnel thi
+    #    phai mo stream ao tren mux (khong dung usbmux/TCP thang).
+    from sb_cdtunnel import CDTunnel, _FakePeerStream
+    from sb_rppairing import _TunnelSocket
+
+    class _FakeSession:
+        def __init__(self, tunnel):
+            self.tunnel = tunnel
+
+    fake = _FakePeerStream()
+    tun = CDTunnel(fake, "fd00::1", "fd00::2")
+    svc = _connect_service(62078, _FakeSession(tun))
+    assert isinstance(svc, _TunnelSocket), type(svc)
+    svc.sendall(b"ping-svc")
+    assert svc.recv(8) == b"ping-svc", "dich vu qua tunnel phai echo duoc"
+    svc.close()
+    # 4) v8.1 — khong co tunnel thi roi ve duong cu va bao loi ro
+    #    (khong gia vo thanh cong): usbmux bi gia lap loi ngay.
+    orig_connect = sb_pairing.connect
+    try:
+        def _no_usbmux():
+            raise SignBootError("gia lap: khong co usbmuxd")
+        sb_pairing.connect = _no_usbmux
+        try:
+            _connect_service(59999, _FakeSession(None))
+            raise AssertionError("phai bao loi khi ca 2 duong cu deu hong")
+        except SignBootError as e:
+            assert "59999" in str(e), str(e)
+    finally:
+        sb_pairing.connect = orig_connect
     return True

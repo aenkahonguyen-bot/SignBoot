@@ -11,7 +11,6 @@
 import base64
 import hashlib
 import os
-import random
 import secrets
 import shutil
 import subprocess
@@ -102,7 +101,9 @@ def _is_probable_prime(n, rounds=20):
         d //= 2
         r += 1
     for _ in range(rounds):
-        a = random.randrange(2, n - 1)
+        # v8.1: co so thu dung secrets (khong dung random — random
+        # khong phai nguon entropy ma hoa).
+        a = secrets.randbelow(n - 3) + 2
         x = pow(a, d, n)
         if x in (1, n - 1):
             continue

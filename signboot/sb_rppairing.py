@@ -407,6 +407,7 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
     ident = pairing["identifier"]
     x_priv, x_pub = x25519_keypair()
     # M1: Method=0, State=0x01, PublicKey = X25519 tam.
+    log("Pair-Verify M1: gui Method=0, State=1, PublicKey X25519 tam")
     tlv = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01"),
                       (TLV_PUBLIC_KEY, x_pub)])
     sock.send_event({"pairingData": _b64(tlv)})
@@ -417,6 +418,8 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
         raise SignBootError("Pair-Verify M2 bao loi: %s" % tlv2[TLV_ERROR])
     if tlv2.get(TLV_STATE) != b"\x02":
         raise SignBootError("Pair-Verify M2: doi State=0x02, nhan duoc %s" % tlv2.get(TLV_STATE))
+    log("Pair-Verify M2 nhan duoc (State=2, PublicKey may %d byte)"
+        % len(tlv2[TLV_PUBLIC_KEY]))
     dev_x_pub = tlv2[TLV_PUBLIC_KEY]
     enc_data = tlv2[TLV_ENCRYPTED_DATA]
     shared_secret = x25519_scalarmult(x_priv, dev_x_pub)
@@ -426,6 +429,7 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
     tlv2d = tlv_decode(plain2)
     dev_ident = tlv2d.get(TLV_IDENTIFIER, b"").decode(errors="replace")
     dev_sig = tlv2d.get(TLV_SIGNATURE)
+    log("Pair-Verify M2 giai ma OK — may: %s" % (dev_ident or "?"))
     # Kiem tra chu ky M2 neu co khoa cong khai lau dai cua may.
     dev_ed_pub = _ub64(pairing.get("device_ed_public_b64") or "")
     if dev_sig and dev_ed_pub:
@@ -436,6 +440,7 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
     elif dev_sig:
         warn("Khong co khoa cong khai lau dai cua may de kiem tra chu ky M2 — bo qua buoc kiem tra (se biet o M4/createListener neu sai)")
     # M3: material = our_x_pub || identifier || device_x_pub, ky Ed25519.
+    log("Pair-Verify M3: gui Signature + Identifier")
     material = x_pub + ident.encode() + dev_x_pub
     sig = ed25519_sign(ed_priv_pem, material)
     m3_plain = tlv_encode([(TLV_SIGNATURE, sig), (TLV_IDENTIFIER, ident)])
@@ -449,6 +454,7 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
         raise SignBootError("Pair-Verify M4 bao loi: %s" % tlv4[TLV_ERROR])
     if tlv4.get(TLV_STATE) not in (b"\x04", b""):
         warn("Pair-Verify M4: State khong phai 0x04 (%s), van thu tiep" % tlv4.get(TLV_STATE))
+    ok("Pair-Verify M4 nhan duoc (State=4) — xong")
     # PSK = shared_secret — luu NGAY, lan sau dung lai khong can verify lai.
     pairing["psk_b64"] = _b64(shared_secret)
     pairing["shared_secret_b64"] = _b64(shared_secret)
@@ -508,25 +514,21 @@ def rppairing_lockdown():
             log("Handshake tra ve: %s" % str(hs)[:200])
         except SignBootError as e:
             warn("Handshake khong doc duoc phan hoi (%s) — van thu Pair-Verify" % e)
-        # 2) Pair-Verify (hoac dung PSK cu neu file da co psk va may chap nhan).
-        #    Luon chay Pair-Verify de lay shared_secret moi; PSK cu chi
-        #    dung lam du phong neu Pair-Verify bao may khong nhan dien.
-        try:
-            shared_secret = pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw)
-            psk_source = "pair-verify-moi"
-        except SignBootError as e:
-            saved_psk = _ub64(pairing.get("psk_b64") or "")
-            if saved_psk:
-                warn("Pair-Verify that bai (%s) — thu dung PSK da luu tu lan truoc" % e)
-                shared_secret = saved_psk
-                psk_source = "psk-da-luu"
-            else:
-                raise
+        # 2) Pair-Verify — LUON chay lai tren moi ket noi moi de lay
+        #    shared_secret moi; PSK cu KHONG the thay the (v8.1 sua loi:
+        #    code cu roi ve PSK da luu khi Pair-Verify loi, nhung may
+        #    chua hoan tat Pair-Verify tren ket noi nay thi khong co
+        #    cipher phien de doc createListener ma hoa — roi ve PSK cu
+        #    chi lam loi tiep theo kho hieu hon. Pair-Verify loi thi
+        #    bao loi that o dung buoc do.)
+        shared_secret = pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw)
+        psk_source = "pair-verify-moi"
         # 3) Cipher chinh cho request ma hoa (jkcoxson muc 10).
         client_key, server_key = _derive_main_ciphers(shared_secret)
         sock.client_cipher_key = client_key
         sock.server_cipher_key = server_key
         # 4) createListener (request da ma hoa).
+        log("createListener: gui request ma hoa (transportProtocolType=tcp)...")
         sock.send_encrypted({"request": {"_0": {"createListener": {"transportProtocolType": "tcp"}}}})
         resp = sock.recv_encrypted()
         log("createListener tra ve: %s" % str(resp)[:300])
@@ -536,13 +538,20 @@ def rppairing_lockdown():
         ok("createListener xong — listener o port %d" % port)
         # 5) Socket TCP MOI toi listener, TLS-PSK voi PSK = shared_secret.
         log("PSK dung cho TLS: tu %s (shared secret X25519, 32 byte)" % psk_source)
+        log("TLS-PSK: mo socket TCP MOI toi %s:%d (KHONG dung lai socket RPPairing)..."
+            % (RPPAIRING_HOST, port))
         tun_sock = socket.create_connection((RPPAIRING_HOST, port), timeout=15)
         try:
             from sb_tlspsk import tls_psk_connect
-            from sb_cdtunnel import cdtunnel_connect
+            from sb_cdtunnel import CDTunnel, cdtunnel_connect
+            log("TLS-PSK: handshake (TLS 1.2, suite 0x00AF, identity = identifier cua host)...")
             tls = tls_psk_connect(tun_sock, shared_secret, pairing["identifier"])
-            log("TLS-PSK xong — mo CDTunnel toi RSD...")
-            stream = cdtunnel_connect(_TLSStreamAdapter(tls), "::1", "::1", 62078)
+            log("TLS-PSK xong — mo CDTunnel toi RSD (moi stream la 1 ket noi TCP ao qua mux)...")
+            # v8.1: 1 ket noi TLS + mux cho TAT CA dich vu sau nay
+            # (lockdownd + AFC + InstallationProxy) — khong mo TLS moi
+            # cho moi dich vu (xem sb_cdtunnel.CDTunnel).
+            tunnel = CDTunnel(_TLSStreamAdapter(tls))
+            stream = tunnel.connect(62078)
         except Exception:
             try:
                 tun_sock.close()
@@ -551,7 +560,7 @@ def rppairing_lockdown():
             raise
         ok("CDTunnel toi RSD xong — lockdownd san sang")
         handed_off = True
-        return _TunnelSocket(stream)
+        return _TunnelSocket(stream, tunnel=tunnel)
     finally:
         if not handed_off:
             try:
@@ -591,14 +600,31 @@ class _TLSStreamAdapter:
         return out
 
     def settimeout(self, t):
-        return None
+        # v8.1: chuyen that timeout xuong socket TCP duoi lop TLS —
+        # truoc day tra None am tham nen CDTunnel khong bao gio het
+        # thoi gian dung 2 giay o connect() ma cho toi 15 giay (hoac
+        # vo han neu socket bi dat None).
+        try:
+            self.layer.sock.settimeout(t)
+        except Exception:
+            pass
+
+    def gettimeout(self):
+        try:
+            return self.layer.sock.gettimeout()
+        except Exception:
+            return None
 
 
 class _TunnelSocket:
     """Adapter de socket lockdownd (sendall/recv/close) chay tren
     CDTunnelStream (send/recv/close)."""
-    def __init__(self, stream):
+    def __init__(self, stream, tunnel=None):
         self.stream = stream
+        # v8.1: giu lai mux CDTunnel de mo them dich vu (AFC,
+        # InstallationProxy) tren CUNG duong ham TLS — xem
+        # sb_pairing.open_service_stream().
+        self.tunnel = tunnel
 
     def sendall(self, data):
         self.stream.send(data)
@@ -646,6 +672,21 @@ def _self_test():
     blob = {"altIRK": bytes(range(16)), "model": "iPhone18,2"}
     assert opack_decode(opack_encode(blob)) == blob
     ok_lines.append("OPack device-info blob round-trip OK")
+    # v8.1 — _TLSStreamAdapter chuyen that timeout xuong socket TCP
+    # (truoc day settimeout tra None am tham).
+    import socket as _socket_mod
+    _a, _b = _socket_mod.socketpair()
+    try:
+        from sb_tlspsk import TLSRecordLayer
+        _ad = _TLSStreamAdapter(TLSRecordLayer(_a))
+        _ad.settimeout(7.5)
+        assert _a.gettimeout() == 7.5 and _ad.gettimeout() == 7.5
+        _ad.settimeout(None)
+        assert _a.gettimeout() is None
+        ok_lines.append("_TLSStreamAdapter settimeout/gettimeout chuyen xuong socket OK")
+    finally:
+        _a.close()
+        _b.close()
     for line in ok_lines:
         print("PASS:", line)
     print("sb_rppairing self-test: %d/%d passed" % (len(ok_lines), len(ok_lines)))

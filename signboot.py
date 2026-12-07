@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 8.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 8.1.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -203,7 +203,7 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host: SRP + handshake + M1/M2 (socket ao) OK")
+    print("  ✓ Pair-Setup host v8.1: SRP + handshake + M1-M6 tron qua TCP that (M1 plain) + ket noi rac/timeout OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP/OPack OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
@@ -300,13 +300,17 @@ def _run_flow(ipa_path, check_only, webui):
             password = _ask("Mat khau Apple ID", secret=True)
         try:
             session = sb_gsa.sign_in(email, password, anisette)
-        except sb_gsa.Needs2FA:
+        except sb_gsa.Needs2FA as _need2fa:
             if ui is not None:
                 log("Web UI: Apple doi ma 2FA — doi ban nhap tren trang web...")
                 code = ui.wait_2fa(timeout=900)
             else:
                 code = _ask("Ma 2FA 6 so (gui ve thiet bi tin cay / SMS)")
-            session = sb_gsa.verify_2fa(code, email, password, anisette)
+            # v8.1: kem session headers tu GSA (X-Apple-ID-Session-Id,
+            # scnt) — idmsa bat buoc co khi xac minh ma 2FA.
+            session = sb_gsa.verify_2fa(code, email, password, anisette,
+                                        session_id=_need2fa.session_id,
+                                        scnt=_need2fa.scnt)
         password = None  # xoa khoi bo nho ngay sau khi dung xong
         if session["is_paid"]:
             ok("Tai khoan tra phi — chung chi 1 nam, khong gioi han 3 app")

@@ -178,10 +178,11 @@ def connect_lockdown():
     DA XOA 2 duong cu (usbmuxd Connect, noi thang TCP 10.7.0.1:62078):
     tren iOS 27 lockdownd khong chap nhan QueryType tren socket tran nua
     (bi reset ngay, loi v2) — gui lockdownd tren socket tran la sai.
-    Luu y: sb_installer._connect_service van dung usbmuxd Connect / noi
-    thang TCP de mo cong DICH VU (AFC, InstallationProxy) sau StartService
-    — do la duong cu, chua duoc kiem chung tren iOS 27, neu loi se bao ro
-    o buoc cai dat chu khong phai o day."""
+    Luu y: sb_installer._connect_service o v8.1 mo cong DICH VU (AFC,
+    InstallationProxy) QUA DUONG HAM CDTunnel truoc (sb_pairing.
+    open_service_stream), chi roi ve usbmuxd Connect / noi thang TCP
+    khi phien khong co tunnel — duong cu chua duoc kiem chung tren
+    iOS 27 va se ghi warn ro rang khi phai dung toi."""
     try:
         from sb_rppairing import rppairing_lockdown
         return rppairing_lockdown()
@@ -194,6 +195,37 @@ def connect_lockdown():
             "  3) a-Shell duoc cap quyen Local Network\n"
             "     (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell)\n"
             "  4) Che do nha phat trien (Developer Mode) da bat va da Pair" % e)
+
+
+def open_service_stream(session_sock, port):
+    """v8.1 — Mo 1 ket noi toi dich vu lockdownd o cong `port` QUA
+    DUONG HAM CDTunnel (mux), tra _TunnelSocket dung duoc nhu socket
+    thuong (sendall/recv/close). Day la duong DUNG tren iOS 17+:
+    cong dich vu ma StartService tra ve chi noi duoc ben trong duong
+    ham (toi ::1:port), khong phai qua TCP thang 10.7.0.1:port.
+    session_sock phai la socket do connect_lockdown() tra ve (co
+    .tunnel). Khong co tunnel thi bao loi ro thay vi roi am ve duong cu."""
+    tunnel = getattr(session_sock, "tunnel", None)
+    if tunnel is None:
+        raise SignBootError(
+            "Khong mo duoc dich vu o cong %d qua duong ham: phien "
+            "lockdownd nay khong co CDTunnel (socket khong phai do "
+            "connect_lockdown() v8.1 tra ve). Hay chay lai tu buoc "
+            "Pair-Setup." % port)
+    try:
+        from sb_cdtunnel import CDTunnelError
+    except Exception:
+        CDTunnelError = Exception
+    try:
+        stream = tunnel.connect(port)
+    except Exception as e:
+        raise SignBootError(
+            "Khong mo duoc dich vu o cong %d qua duong ham CDTunnel: %s"
+            % (port, e))
+    from sb_rppairing import _TunnelSocket
+    log("Dich vu o cong %d: da mo qua duong ham CDTunnel (mux, ::1:%d)"
+        % (port, port))
+    return _TunnelSocket(stream, tunnel=tunnel)
 
 
 def load_pair_record():
@@ -237,12 +269,15 @@ def pair(udid_hint=None):
                 warn("File cu het hieu luc, se ghep lai")
             except Exception as e:
                 warn("Kiem tra file cu loi (%s), se ghep lai" % e)
-        # Buoc 2: gui Pair — iOS se doi user xac nhan trong Cai Dat.
-        log("Dang gui yeu cau ghep noi. iOS se hien ma 6 so...")
-        print("\n  >>> MO CAI DAT NGAY BAY GIO:")
-        print("  Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển")
-        print("  Keo xuong cuoi > bam 'Pair with signboot'")
-        print("  Nhap mat khau may, roi nhap ma 6 so hien tren man hinh.\n")
+        # Buoc 2: gui Pair — lockdownd Pair (khac voi Pair-Setup o
+        # buoc tren: Pair-Setup RPPairing da xong trong connect_lockdown
+        # o buoc 0, user da bam 'Pair with signboot' + nhap ma PIN roi).
+        # Buoc nay chi la lockdownd Pair bang chung chi host: neu iOS
+        # hoi "Tin cay may tinh nay?" thi bam Tin cay. v8.1 sua thong
+        # bao cu (bao user bam Pair + nhap ma 6 so lan nua — sai buoc).
+        log("Dang gui yeu cau Pair toi lockdownd (chung chi host)...")
+        print("\n  >>> NEU iOS HOI 'Tin cay may tinh nay?': bam Tin cay.")
+        print("  (Buoc Pair-Setup + ma PIN 6 so da xong o tren roi.)\n")
         # v8: o che do web UI thi khong doi Enter o terminal (user dang o
         # trinh duyet) — doi nut "Toi da bam Pair xong" tren trang web.
         _webui_on = False
@@ -255,8 +290,9 @@ def pair(udid_hint=None):
             log("Web UI: doi ban bam 'Toi da bam Pair xong' tren trang web...")
             if not _ws.wait_pair_confirm(timeout=300):
                 raise SignBootError(
-                    "Het 5 phut cho ban bam 'Pair with signboot' trong Cai Dat "
-                    "— chay lai signboot roi bam Pair trong luc tool dang cho")
+                    "Het 5 phut cho ban bam 'Toi da bam Pair xong' tren trang "
+                    "web — neu iOS hoi 'Tin cay may tinh nay?' thi bam Tin "
+                    "cay roi bam nut do")
         else:
             input("  Bam Enter o a-Shell SAU KHI da bam 'Pair' trong Cai Dat... ")
         host_cert, host_key = _host_cert()

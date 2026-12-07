@@ -31,7 +31,15 @@ G = 2
 
 
 class Needs2FA(SignBootError):
-    pass
+    """Apple doi ma 2FA. Mang theo session headers tu GSA init
+    (X-Apple-ID-Session-Id, scnt) — idmsa.apple.com bat buoc co 2
+    header nay khi xac minh ma 2FA (AltKit gui kem); v8.1 sua loi
+    verify_2fa cu: gui ma ma khong kem session headers nen Apple
+    co the tra 401."""
+    def __init__(self, msg, session_id=None, scnt=None):
+        super().__init__(msg)
+        self.session_id = session_id
+        self.scnt = scnt
 
 
 class WrongPassword(SignBootError):
@@ -56,7 +64,10 @@ def _post_plist(url, body_obj, anisette):
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, r.read(), dict(r.headers)
     except urllib.error.HTTPError as e:
-        raise SignBootError("GSA HTTP %d" % e.code)
+        # v8.1: kem than body (chua ma loi ec cua Apple) thay vi chi
+        # ma HTTP — sai mat khau / khoa tai khoan nam o day.
+        body = e.read().decode("utf-8", "replace")[:300]
+        raise SignBootError("GSA HTTP %d: %s" % (e.code, body))
 
 
 def _srp_m1(user, password, salt, b_bytes):
@@ -92,7 +103,7 @@ def sign_in(email, password, anisette):
     init_body = {"Header": {"Version": "1.0.1"},
                  "Request": {"cpd": {"bootstrap": True, "icscre": True},
                              "A": a_bytes, "u": user, "o": "init"}}
-    status, raw, _ = _post_plist(GSA_URL, init_body, anisette)
+    status, raw, init_headers = _post_plist(GSA_URL, init_body, anisette)
     if status != 200:
         raise SignBootError("GSA init HTTP %d" % status)
     plist = plist_decode(raw)
@@ -117,7 +128,18 @@ def sign_in(email, password, anisette):
     plist = plist_decode(raw)
     resp = plist.get("Response", {})
     if resp.get("au") is None and resp.get("h") is not None:
-        raise Needs2FA("Apple yeu cau ma 2FA (6 so)")
+        # v8.1: lay session headers tu phan hoi GSA complete (va init
+        # neu complete khong co) de verify_2fa gui kem.
+        sess_id = scnt = None
+        for hdrs in (headers, init_headers):
+            for k, v in hdrs.items():
+                lk = k.lower()
+                if lk == "x-apple-id-session-id" and not sess_id:
+                    sess_id = v
+                elif lk == "scnt" and not scnt:
+                    scnt = v
+        raise Needs2FA("Apple yeu cau ma 2FA (6 so)",
+                       session_id=sess_id, scnt=scnt)
     m2 = resp.get("M") or resp.get("m2")
     if m2 is None or bytes(m2) != m2_expected:
         raise WrongPassword("Sai mat khau Apple ID (M2 khong khop)")
@@ -138,12 +160,24 @@ def sign_in(email, password, anisette):
     return session
 
 
-def verify_2fa(code, email, password, anisette):
+def verify_2fa(code, email, password, anisette, session_id=None, scnt=None):
+    """Xac minh ma 2FA. session_id/scnt: lay tu Needs2FA (GSA init/
+    complete) — idmsa bat buoc co 2 header nay; khong co thi van thu
+    (Apple co the chap nhan nho cookie anisette) nhung ghi warn ro."""
     url = IDMSA_BASE + "/verify/trusteddevice/securitycode"
     body = json.dumps({"securityCode": {"code": code}}).encode()
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("X-Apple-Widget-Key", "https://idmsa.apple.com")
+    if session_id:
+        req.add_header("X-Apple-ID-Session-Id", session_id)
+    if scnt:
+        req.add_header("scnt", scnt)
+    if not session_id or not scnt:
+        from sb_common import warn as _warn
+        _warn("verify_2fa: thieu session headers (session_id=%s, scnt=%s) — "
+              "Apple co the tra 401; neu loi, chay lai dang nhap tu dau"
+              % (bool(session_id), bool(scnt)))
     for k, v in anisette.items():
         req.add_header(k, v)
     try:

@@ -36,7 +36,7 @@ __all__ = [
     "FLAG_FIN", "FLAG_SYN", "FLAG_RST", "FLAG_PSH", "FLAG_ACK",
     "ipv6_addr", "ipv6_build", "ipv6_parse", "tcp_checksum",
     "tcp_build", "tcp_parse", "CDTunnelStream", "cdtunnel_connect",
-    "CDTunnelError", "HandshakeError",
+    "CDTunnel", "CDTunnelError", "HandshakeError",
 ]
 
 FLAG_FIN = 0x01
@@ -160,14 +160,21 @@ class CDTunnelStream:
     .recv(n) -> bytes, and ideally .settimeout(seconds) so handshake
     retransmits and recv() can time out. After connect(), the peer
     is in ESTABLISHED state from this side's point of view.
+
+    v8.1: co the chay QUA 1 CDTunnel (mux) thay vi truc tiep tren TLS
+    stream — truyen mux=CDTunnel(...). Khi do moi goi tin IPv6 di/ve
+    deu qua mux, mux dem goi tin ve dung stream theo cong dich
+    (local_port). Nhieu stream (lockdownd + AFC + InstallationProxy)
+    chia se 1 ket noi TLS duy nhat, dung nhu pymobiledevice3/go-ios.
     """
 
     def __init__(self, tls_stream, local_ipv6, remote_ipv6,
-                 local_port, remote_port, mss=DEFAULT_MSS):
+                 local_port, remote_port, mss=DEFAULT_MSS, mux=None):
         for m in ("send", "recv"):
             if not hasattr(tls_stream, m):
                 raise CDTunnelError("tls_stream has no .%s() method" % m)
         self.tls = tls_stream
+        self._mux = mux
         self.local_ip = ipv6_addr(local_ipv6)
         self.remote_ip = ipv6_addr(remote_ipv6)
         self.local_port = int(local_port)
@@ -184,7 +191,15 @@ class CDTunnelStream:
     # -- low-level I/O -------------------------------------------------
     def _recv_exact(self, n, timeout=None):
         buf = bytearray()
+        # v8.1: chi doi timeout trong luc doc goi nay, xong TRA LAI
+        # timeout cu (thuong la 15 giay cua socket) — khong dat None
+        # (None = cho vo han, recv() sau do se treo neu peer im lang).
+        prev = None
         if timeout is not None and hasattr(self.tls, "settimeout"):
+            try:
+                prev = self.tls.gettimeout() if hasattr(self.tls, "gettimeout") else None
+            except Exception:
+                prev = None
             try:
                 self.tls.settimeout(timeout)
             except Exception:
@@ -198,16 +213,26 @@ class CDTunnelStream:
         finally:
             if timeout is not None and hasattr(self.tls, "settimeout"):
                 try:
-                    self.tls.settimeout(None)
+                    self.tls.settimeout(prev)
                 except Exception:
                     pass
         return bytes(buf)
 
     def _read_packet(self, timeout=None):
+        # v8.1: qua mux thi nhan 1 goi IPv6 NGUYEN VEN danh cho stream
+        # nay (mux da dem goi cua stream khac vao hang doi rieng).
+        if self._mux is not None:
+            raw = self._mux.next_packet(self.local_port, timeout=timeout)
+            return ipv6_parse(raw)
         hdr = self._recv_exact(IPV6_HDR_LEN, timeout=timeout)
         plen = struct.unpack(">H", hdr[4:6])[0]
         body = self._recv_exact(plen, timeout=timeout) if plen else b""
         return ipv6_parse(hdr + body)
+
+    def _send_raw(self, data):
+        if self._mux is not None:
+            return self._mux.send(data)
+        return self.tls.send(data)
 
     def _send_segment(self, flags, payload=b"", seq=None, ack=None, options=b""):
         if seq is None:
@@ -216,7 +241,7 @@ class CDTunnelStream:
             ack = self.ack
         seg = tcp_build(self.local_port, self.remote_port, seq, ack, flags,
                         65535, payload, options, self.local_ip, self.remote_ip)
-        self.tls.send(ipv6_build(self.local_ip, self.remote_ip, seg))
+        self._send_raw(ipv6_build(self.local_ip, self.remote_ip, seg))
         return seg
 
     def _send_ack(self):
@@ -246,11 +271,17 @@ class CDTunnelStream:
                         self._send_segment(FLAG_ACK)
                         return self
                     # Not our SYN-ACK: keep waiting within this timeout.
-            except (TimeoutError, socket.timeout):
+            except (TimeoutError, socket.timeout, CDTunnelError, ValueError) as e:
+                # v8.1: het thoi gian / goi tin loi / TLS dong deu la
+                # "lan thu nay hong", thu lai SYN thay vi chet ngay —
+                # tru RST (peer tu choi ro rang) thi bao ngay.
+                if isinstance(e, HandshakeError):
+                    raise
                 if attempt == retries:
                     raise HandshakeError(
                         "no SYN-ACK after %d SYN attempts (%.0fs timeout each); "
-                        "peer/RSD did not answer inside the tunnel" % (retries + 1, timeout))
+                        "peer/RSD did not answer inside the tunnel "
+                        "(lan cuoi: %s)" % (retries + 1, timeout, e))
                 continue
         raise HandshakeError("handshake failed (unreachable)")
 
@@ -361,6 +392,137 @@ def cdtunnel_connect(tls_stream, local_ipv6, remote_ipv6, remote_port,
     return stream.connect(retries=retries, timeout=timeout)
 
 
+class CDTunnel:
+    """v8.1 — Bo dem ghep kenh (multiplexer) cho duong ham TLS-PSK.
+
+    Mot ket noi TLS-PSK duy nhat (toi cong listener cua createListener)
+    co the cho NHIEU ket noi TCP ao: lockdownd (62078) + AFC +
+    InstallationProxy + ... — dung nhu pymobiledevice3/go-ios (ho dem
+    goi tin IPv6 theo cong dich). Moi CDTunnelStream dang ky 1 cong
+    cuc bo; goi tin ve khong dung cong se duoc dem vao hang doi cua
+    stream do thay vi bi vut (code cu: moi stream doc thang TLS stream
+    nen 2 stream se an goi cua nhau).
+    """
+
+    def __init__(self, tls_stream, local_ipv6="::1", remote_ipv6="::1"):
+        for m in ("send", "recv"):
+            if not hasattr(tls_stream, m):
+                raise CDTunnelError("tls_stream has no .%s() method" % m)
+        self.tls = tls_stream
+        self.local_ip = ipv6_addr(local_ipv6)
+        self.remote_ip = ipv6_addr(remote_ipv6)
+        self._queues = {}       # local_port -> [raw IPv6 packet, ...]
+        self._streams = {}      # local_port -> CDTunnelStream
+        self._used_ports = set()
+
+    def send(self, data):
+        return self.tls.send(data)
+
+    def settimeout(self, t):
+        if hasattr(self.tls, "settimeout"):
+            return self.tls.settimeout(t)
+
+    def gettimeout(self):
+        if hasattr(self.tls, "gettimeout"):
+            return self.tls.gettimeout()
+        return None
+
+    def _read_one_raw(self, timeout):
+        """Doc 1 goi IPv6 NGUYEN VEN tu TLS stream (co timeout)."""
+        prev = None
+        if timeout is not None and hasattr(self.tls, "settimeout"):
+            try:
+                prev = self.tls.gettimeout() if hasattr(self.tls, "gettimeout") else None
+            except Exception:
+                prev = None
+            try:
+                self.tls.settimeout(timeout)
+            except Exception:
+                pass
+        try:
+            buf = bytearray()
+            while len(buf) < IPV6_HDR_LEN:
+                chunk = self.tls.recv(IPV6_HDR_LEN - len(buf))
+                if not chunk:
+                    raise CDTunnelError("TLS stream closed (EOF) while reading packet")
+                buf += chunk
+            plen = struct.unpack(">H", buf[4:6])[0]
+            while len(buf) < IPV6_HDR_LEN + plen:
+                chunk = self.tls.recv(IPV6_HDR_LEN + plen - len(buf))
+                if not chunk:
+                    raise CDTunnelError("TLS stream closed (EOF) while reading packet")
+                buf += chunk
+            return bytes(buf)
+        finally:
+            if timeout is not None and hasattr(self.tls, "settimeout"):
+                try:
+                    self.tls.settimeout(prev)
+                except Exception:
+                    pass
+
+    def next_packet(self, local_port, timeout=None):
+        """Tra goi IPv6 tiep theo danh cho local_port. Goix cua cong
+        khac duoc dem vao hang doi cua cong do. Het thoi gian thi nem
+        TimeoutError/socket.timeout (de CDTunnelStream.connect thu lai)."""
+        q = self._queues.setdefault(local_port, [])
+        if q:
+            return q.pop(0)
+        deadline = None if timeout is None else time.time() + timeout
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.time())
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("CDTunnel: het %.1fs cho goi toi cong %d"
+                                   % (timeout, local_port))
+            raw = self._read_one_raw(remaining)
+            try:
+                pkt = ipv6_parse(raw)
+            except ValueError:
+                continue  # goi hong: bo qua, doc goi tiep
+            if pkt["next_header"] != IPPROTO_TCP or len(pkt["payload"]) < TCP_HDR_LEN:
+                continue  # khong phai TCP: bo qua (khong phai cua ai)
+            dst_port = struct.unpack(">H", pkt["payload"][2:4])[0]
+            if dst_port == local_port:
+                return raw
+            self._queues.setdefault(dst_port, []).append(raw)
+            if deadline is not None and time.time() >= deadline:
+                raise TimeoutError("CDTunnel: het %.1fs cho goi toi cong %d"
+                                   % (timeout, local_port))
+
+    def connect(self, remote_port, local_port=0, retries=3, timeout=2.0):
+        """Mo 1 ket noi TCP ao moi tren duong ham nay. Tra
+        CDTunnelStream da ESTABLISHED."""
+        if local_port == 0:
+            for _ in range(100):
+                cand = random.randint(49152, 65535)
+                if cand not in self._used_ports:
+                    local_port = cand
+                    break
+            else:
+                raise CDTunnelError("CDTunnel: het cong cuc bo de mo stream moi")
+        if local_port in self._used_ports:
+            raise CDTunnelError("CDTunnel: cong cuc bo %d dang duoc dung" % local_port)
+        self._used_ports.add(local_port)
+        stream = CDTunnelStream(self.tls, self.local_ip, self.remote_ip,
+                                local_port, remote_port, mux=self)
+        self._streams[local_port] = stream
+        try:
+            return stream.connect(retries=retries, timeout=timeout)
+        except Exception:
+            self._used_ports.discard(local_port)
+            self._streams.pop(local_port, None)
+            raise
+
+    def close_stream(self, local_port):
+        st = self._streams.pop(local_port, None)
+        self._used_ports.discard(local_port)
+        self._queues.pop(local_port, None)
+        if st is not None:
+            try:
+                st.close()
+            except Exception:
+                pass
+
+
 # ----------------------------------------------------------------------
 # Offline self-test only: no network, no device. Run:
 #   python3 sb_cdtunnel.py
@@ -375,36 +537,44 @@ class _FakePeerStream:
 
     def __init__(self):
         self._in = bytearray()
-        self._peer_seq = 5000
+        # v8.1: so seq rieng cho tung ket noi (khoa = (sport, dport)
+        # cua segment toi) — truoc day dung chung 1 bien nen 2 stream
+        # tren 1 mux bi lech seq va goi echo bi coi la out-of-order.
+        self._seqs = {}
         self._established = False
         self._timeout = None
 
     def settimeout(self, t):
         self._timeout = t
 
+    def _peer_seq(self, key):
+        return self._seqs.get(key, 5000)
+
     def send(self, data):
         pkt = ipv6_parse(data)
         seg = tcp_parse(pkt["payload"], pkt["src"], pkt["dst"])
         src, dst = pkt["dst"], pkt["src"]  # peer's view: swap
+        key = (seg["src_port"], seg["dst_port"])
+        peer_seq = self._peer_seq(key)
         if seg["flags"] & FLAG_SYN and not (seg["flags"] & FLAG_ACK):
-            reply = tcp_build(seg["dst_port"], seg["src_port"], self._peer_seq,
+            reply = tcp_build(seg["dst_port"], seg["src_port"], peer_seq,
                               (seg["seq"] + 1) & 0xFFFFFFFF,
                               FLAG_SYN | FLAG_ACK, 65535, b"", b"",
                               src, dst)
             self._in += ipv6_build(src, dst, reply)
-            self._peer_seq = (self._peer_seq + 1) & 0xFFFFFFFF  # SYN consumes 1 seq
+            self._seqs[key] = (peer_seq + 1) & 0xFFFFFFFF  # SYN consumes 1 seq
         elif seg["flags"] & FLAG_ACK and not self._established and not seg["payload"]:
             self._established = True
         elif seg["payload"]:
             # ACK the data, then echo it back as PSH+ACK.
-            ack = tcp_build(seg["dst_port"], seg["src_port"], self._peer_seq,
+            ack = tcp_build(seg["dst_port"], seg["src_port"], peer_seq,
                             (seg["seq"] + len(seg["payload"])) & 0xFFFFFFFF,
                             FLAG_ACK, 65535, b"", b"", src, dst)
-            echo = tcp_build(seg["dst_port"], seg["src_port"], self._peer_seq,
+            echo = tcp_build(seg["dst_port"], seg["src_port"], peer_seq,
                              (seg["seq"] + len(seg["payload"])) & 0xFFFFFFFF,
                              FLAG_PSH | FLAG_ACK, 65535, seg["payload"], b"",
                              src, dst)
-            self._peer_seq = (self._peer_seq + len(seg["payload"])) & 0xFFFFFFFF
+            self._seqs[key] = (peer_seq + len(seg["payload"])) & 0xFFFFFFFF
             self._in += ipv6_build(src, dst, ack) + ipv6_build(src, dst, echo)
         return len(data)
 
@@ -469,6 +639,25 @@ def _self_test():
     check("duplicate dropped", bytes(stream2._inbuf) == b"abcdef")
     stream.close()
     check("close sends FIN without raising", True)
+
+    # v8.1 — CDTunnel mux: 2 stream tren 1 TLS stream, goi cua stream
+    # khac phai duoc dem chu khong bi an mat.
+    fake2 = _FakePeerStream()
+    tun = CDTunnel(fake2, a, b)
+    st1 = tun.connect(62078, local_port=40010)
+    st2 = tun.connect(62078, local_port=40011)
+    check("mux: 2 stream deu ESTABLISHED", st1._have_ack and st2._have_ack)
+    st2.send(b"hello-2")
+    try:
+        st1.recv(8, timeout=1.0)
+        raise AssertionError("st1 phai het thoi gian (khong co goi cua no)")
+    except (TimeoutError, socket.timeout):
+        pass
+    check("mux dem goi cua stream khac, khong mat",
+          st2.recv(7, timeout=1.0) == b"hello-2")
+    st1.send(b"hi-1")
+    check("mux: stream 1 van dung duoc sau khi dem goi",
+          st1.recv(4, timeout=1.0) == b"hi-1")
 
     print("sb_cdtunnel self-test OK (%d checks): %s" % (len(ok), ", ".join(ok)))
     return True

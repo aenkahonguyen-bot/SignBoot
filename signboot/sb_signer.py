@@ -311,7 +311,14 @@ def _build_code_directory(data, code_limit, identifier, team_id,
 
 
 def _cms_sign(codedir, cert_pem, key_pem, tmpdir):
-    """Ky CodeDirectory bang openssl cms -> DER. Tra bytes CMS."""
+    """Ky CodeDirectory bang openssl cms -> DER. Tra bytes CMS.
+    Chu ky phai TACH RIENG (detached): CodeDirectory nam o superblob,
+    CMS chi chua chu ky. `openssl cms -sign` MAC DINH da tao chu ky
+    tach rieng (eContent ABSENT) — KHONG them -nodetach: flag do co
+    nghia nguoc lai (opaque = NHUNG content vao trong CMS), amfid
+    tren iPhone khong chap nhan dang do. Da kiem chung bang
+    `openssl cms -cmsout -print` (eContent <ABSENT>) + test detach
+    o selftest_signer."""
     cd_path = os.path.join(tmpdir, "codedir.bin")
     cms_path = os.path.join(tmpdir, "cms.der")
     with open(cd_path, "wb") as f:
@@ -428,19 +435,28 @@ def sign_macho_bytes(data, identifier, team_id, entitlements_data,
 
 
 def _parse_fat(data):
-    """Tra list arch {cputype, subtype, offset, size, align} neu la FAT."""
+    """Tra list arch {cputype, subtype, offset, size, align} neu la FAT.
+    FAT_MAGIC (0xCAFEBABE): cac truong big-endian. FAT_CIGAM
+    (0xBEBAFECA): FAT little-endian, cac truong little-endian (v8.1:
+    truoc day doc ca 2 dang bang big-endian nen file CIGAM bi doc sai
+    offset/size)."""
     if len(data) < 8:
         return None
     (magic,) = struct.unpack_from(">I", data, 0)
-    if magic not in (FAT_MAGIC, FAT_CIGAM):
+    if magic == FAT_MAGIC:
+        endian = ">"
+    elif magic == FAT_CIGAM:
+        endian = "<"
+    else:
         return None
-    (narch,) = struct.unpack_from(">I", data, 4)
+    (narch,) = struct.unpack_from(endian + "I", data, 4)
     archs = []
     for i in range(narch):
         o = 8 + i * 20
-        ct, st, off, size, al = struct.unpack_from(">IIIII", data, o)
+        ct, st, off, size, al = struct.unpack_from(endian + "IIIII", data, o)
         archs.append({"cputype": ct, "subtype": st, "offset": off,
-                      "size": size, "align": al, "entry_off": o})
+                      "size": size, "align": al, "entry_off": o,
+                      "endian": endian})
     return archs
 
 
@@ -690,7 +706,14 @@ def sign_ipa(unsigned_ipa, provision_path, cert_pem, key_pem, out_ipa, signer="a
     team_id = _provision_team_id(prov_data)
     with open(os.path.join(app_dir, "embedded.mobileprovision"), "wb") as f:
         f.write(prov_data)
-    ent_plist = plistlib.dumps({"Entitlements": ent}, fmt=plistlib.FMT_XML)
+    ent_plist = plistlib.dumps(ent, fmt=plistlib.FMT_XML)
+    # v8.1 — SUA LOI NANG: .xcent phai chua TRUC TIEP dict entitlements
+    # ({"application-identifier": ..., ...}), KHONG boc them 1 lop
+    # {"Entitlements": {...}} nhu code cu. iOS doc file nay de ap
+    # quyen cho app: boc them lop thi app khong co quyen nao (kể cả
+    # application-identifier) nen khong chay duoc / cai that bai.
+    # Slot 5 trong CodeDirectory + blob Entitlements trong superblob
+    # van hash dung ent_plist nay nen tu kiem tra khong doi.
     with open(os.path.join(app_dir, "archived-expanded-entitlements.xcent"), "wb") as f:
         f.write(ent_plist)
     _exe, main_bundle_id = _bundle_info(app_dir)
@@ -786,8 +809,10 @@ def selftest_signer(tmpdir):
         raise SignBootError("Tu test ky: khong tao duoc cert test: %s"
                             % (r.stderr or r.stdout)[:200])
     ent = plistlib.dumps(
-        {"Entitlements": {"application-identifier": "TEAMID1234.com.hoang.signdev"}},
+        {"application-identifier": "TEAMID1234.com.hoang.signdev"},
         fmt=plistlib.FMT_XML)
+    # v8.1: entitlements_data la BARE dict (dung dang .xcent that),
+    # khong boc {"Entitlements": ...} nhu truoc.
     info = plistlib.dumps(
         {"CFBundleIdentifier": "com.hoang.signdev",
          "CFBundleExecutable": "SignDev"}, fmt=plistlib.FMT_XML)
@@ -822,4 +847,42 @@ def selftest_signer(tmpdir):
     sign_macho_file(p, "com.hoang.signdev", "TEAMID1234", ent, info,
                     cert, key, tmpdir)
     verify_macho_file(p, ent, info, cert, tmpdir)
+    # v8.1 — CMS phai DETACHED (mac dinh cua `openssl cms -sign`):
+    # verify KHONG kem -content phai LOI (khong co content de doi
+    # chieu); co -content thi dat (da kiem tra o verify_macho_file
+    # o tren). Chu y: -nodetach co nghia NGUOC LAI (nhung content
+    # vao CMS) nen KHONG duoc them — da kiem chung bang cmsout.
+    p = os.path.join(tmpdir, "test-detached")
+    with open(p, "wb") as f:
+        f.write(_make_test_macho64(slack=40))
+    sign_macho_file(p, "com.hoang.signdev", "TEAMID1234", ent, info,
+                    cert, key, tmpdir)
+    with open(p, "rb") as f:
+        data = f.read()
+    cmds = _walk_commands(data)
+    sig = _find_cmd(cmds, LC_CODE_SIGNATURE)
+    blobs = _parse_superblob(data, sig["offset"])
+    cms_path = os.path.join(tmpdir, "detach-cms.der")
+    with open(cms_path, "wb") as f:
+        f.write(blobs[0x10000])
+    r = subprocess.run(["openssl", "cms", "-verify", "-noverify", "-binary",
+                        "-inform", "DER", "-in", cms_path, "-out", os.devnull],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0, \
+        "CMS van chua content (khong detached) — thieu -nodetach"
+    # v8.1 — entitlements_data la BARE dict (dung dang .xcent that),
+    # khong boc them lop {"Entitlements": ...}.
+    ent_dict = plistlib.loads(ent)
+    assert ent_dict.get("application-identifier") == "TEAMID1234.com.hoang.signdev"
+    assert "Entitlements" not in ent_dict, \
+        ".xcent khong duoc boc them lop Entitlements"
+    # v8.1 — FAT_CIGAM (little-endian) doc dung offset/size: magic
+    # ghi dang BE (BE BA FE CA) de doc BE ra 0xBEBAFECA, cac truong
+    # sau do ghi dang LE.
+    le = bytearray(struct.pack(">I", FAT_CIGAM) + struct.pack("<I", 1)
+                   + b"\x00" * 20)
+    struct.pack_into("<IIIII", le, 8, 0x0100000C, 0, 48, 100, 12)
+    _archs = _parse_fat(bytes(le))
+    assert _archs and _archs[0]["offset"] == 48 and _archs[0]["size"] == 100, _archs
+    assert _parse_fat(struct.pack(">II", FAT_MAGIC, 1) + b"\x00" * 20) is not None
     return True
