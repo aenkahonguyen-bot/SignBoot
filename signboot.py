@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 7.2.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 7.3.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
@@ -16,7 +16,9 @@
 # RO thay vi gia vo thanh cong. Xem README-HUONG-DAN.md.
 
 import os
+import socket
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "signboot"))
 
@@ -31,35 +33,115 @@ import sb_signer
 import sb_installer
 
 
-def check_localdev():
-    """Kiem tra co noi duoc lockdownd qua LocalDevVPN khong.
-    Mo that 1 ket noi lockdownd (usbmuxd Connect, neu khong duoc thi noi
-    thang 10.7.0.1:62078) roi gui QueryType, xong dong ngay — chi kiem
-    tra, chua Pair. Loi thi in ro duong nao da thu."""
+def _tcp_probe(host, port, timeout=3.0):
+    """Chi mo ket noi TCP toi (host, port) roi dong ngay — KHONG gui
+    bat ky du lieu nao. Tra True neu noi duoc, False neu bi tu choi /
+    het thoi gian. Dung de kiem tra LocalDevVPN co len khong."""
     try:
-        sock = sb_pairing.connect_lockdown()
-    except Exception as e:
-        warn("Chua noi duoc lockdownd qua LocalDevVPN: %s" % e)
-        print("  Kiem tra lai 3 thu nay roi chay lai:")
-        print("  1) LocalDevVPN: mo app, bam Connect (phai hien da ket noi).")
-        print("  2) Wi-Fi: dang bat Wi-Fi (khong dung 4G/5G).")
-        print("  3) Quyen Mang cuc bo: Cai dat > Quyen rieng tu & Bao mat >")
-        print("     Mang cuc bo > bat a-Shell.")
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except Exception:
         return False
     try:
-        resp = sb_pairing._lockdown_send_recv(
-            sock, {"MessageType": "QueryType", "Label": "signboot"})
-        ok("Noi duoc lockdownd qua LocalDevVPN (QueryType: %s)"
-           % (resp.get("Type") or "khong ro"))
+        sock.close()
+    except Exception:
+        pass
+    return True
+
+
+def check_localdev(host="10.7.0.1", rppairing_port=49152, lockdown_port=62078):
+    """Kiem tra LocalDevVPN co len khong — CHI BANG TCP CONNECT, KHONG
+    gui QueryType, KHONG goi sb_pairing.connect_lockdown().
+
+    LY DO (v7.3, sua loi v7.2): v7.2 kiem tra bang cach mo lockdownd roi
+    gui QueryType tran. Tren iOS 27, lockdownd CHUA DUOC XAC THUC se
+    reset ket noi ngay khi nhan QueryType ([Errno 54] Connection reset
+    by peer — da chung minh tren iPhone that o v2/v3) cho toi khi xong
+    RPPairing + TLS tunnel toi RSD. Nen kiem tra cu that bai NGAY CA KHI
+    LocalDevVPN DA BAT, va dong bao "Hay bat LocalDevVPN" la sai, lam
+    user tuong VPN chua bat.
+
+    Kiem tra moi, theo thu tu:
+      1) TCP toi 10.7.0.1:49152 (RPPairing — cong ma Pair-Setup dung
+         dau tien): noi duoc => VPN + remotepairingd len, OK.
+      2) Neu 49152 khong tra loi (may chua tung Pair co the khong co
+         listener o cong nay — binh thuong): TCP toi 10.7.0.1:62078
+         (lockdownd, chi connect, khong gui gi): noi duoc => VPN len, OK.
+      3) Ca 2 deu khong noi duoc moi in checklist 3 diem va tra False.
+    QueryType that chi duoc gui SAU Pair-Verify -> createListener ->
+    TLS-PSK -> CDTunnel -> RSD (xem sb_pairing.pair/start_session)."""
+    if _tcp_probe(host, rppairing_port):
+        ok("LocalDevVPN OK — noi duoc %s:%d (RPPairing)" % (host, rppairing_port))
         return True
-    except Exception as e:
-        warn("Noi duoc socket nhung lockdownd khong tra loi QueryType: %s" % e)
-        return False
-    finally:
+    log("Chua noi duoc %s:%d (RPPairing) — thu cong lockdownd %s:%d..."
+        % (host, rppairing_port, host, lockdown_port))
+    if _tcp_probe(host, lockdown_port):
+        ok("LocalDevVPN OK — noi duoc %s:%d (lockdownd, chi connect, "
+           "chua gui QueryType); RPPairing chua tra loi la binh thuong "
+           "tren may chua tung Pair, Pair-Setup host mode van quang ba."
+           % (host, lockdown_port))
+        return True
+    warn("Chua noi duoc iPhone qua LocalDevVPN (%s:%d va %s:%d deu khong "
+         "tra loi)" % (host, rppairing_port, host, lockdown_port))
+    print("  Kiem tra lai 3 thu nay roi chay lai:")
+    print("  1) LocalDevVPN: mo app, bam Connect (phai hien da ket noi).")
+    print("  2) Wi-Fi: dang bat Wi-Fi (khong dung 4G/5G).")
+    print("  3) Quyen Mang cuc bo: Cai dat > Quyen rieng tu & Bao mat >")
+    print("     Mang cuc bo > bat a-Shell.")
+    return False
+
+
+def _self_test_check_localdev():
+    """Test offline check_localdev() voi listener TCP gia tren 127.0.0.1:
+    (a) connect-only thanh cong ma KHONG gui QueryType (server ghi lai
+    byte nhan duoc, phai la rong); (b) ca 2 cong deu dong thi tra False
+    ma khong crash."""
+    import threading
+    received = []
+
+    def _dummy_server(port_holder):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port_holder.append(srv.getsockname()[1])
+        srv.settimeout(5)
         try:
-            sock.close()
+            conn, _addr = srv.accept()
+        except socket.timeout:
+            srv.close()
+            return
+        conn.settimeout(2)
+        try:
+            data = conn.recv(4096)
+            received.append(data)
         except Exception:
-            pass
+            received.append(b"")
+        conn.close()
+        srv.close()
+
+    ports = []
+    t = threading.Thread(target=_dummy_server, args=(ports,), daemon=True)
+    t.start()
+    deadline = time.time() + 5
+    while not ports and time.time() < deadline:
+        time.sleep(0.05)
+    assert ports, "khong mo duoc listener gia de test check_localdev"
+    open_port = ports[0]
+    # (a) cong mo: True, va server khong nhan duoc byte nao (khong QueryType).
+    assert check_localdev(host="127.0.0.1", rppairing_port=open_port,
+                          lockdown_port=59999) is True, \
+        "check_localdev phai True khi cong RPPairing mo"
+    t.join(timeout=6)
+    assert received and received[0] == b"", \
+        "check_localdev da gui du lieu (%r) — phai la connect-only, " \
+        "khong QueryType" % (received[0] if received else None,)
+    # (b) ca 2 cong dong: False, khong crash.
+    assert check_localdev(host="127.0.0.1", rppairing_port=59998,
+                          lockdown_port=59997) is False, \
+        "check_localdev phai False khi ca 2 cong deu dong"
+    print("  ✓ check_localdev v7.3: connect-only, khong gui QueryType, "
+          "cong mo True / ca 2 dong False, khong crash")
+    return 0
 
 
 def selftest():
@@ -92,6 +174,10 @@ def selftest():
     from sb_common import _self_test as _common_self_test
     assert _common_self_test() == 0
     print("  ✓ sb_common: ask_yes/ask tra default khi stdin EOF / khong phai tty OK")
+    # 4c) v7.3: check_localdev connect-only, khong gui QueryType (loi v7.2:
+    # kiem tra cu gui QueryType tran nen iOS 27 reset, bao sai la VPN chua bat
+    # du user da bat LocalDevVPN).
+    assert _self_test_check_localdev() == 0
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) OK")

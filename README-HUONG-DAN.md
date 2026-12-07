@@ -1,5 +1,12 @@
-# signboot 7.2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
+## Có gì mới trong v7.3 (2026-12-07) — sửa lỗi báo sai "LocalDevVPN chưa bật"
+
+- **Nguyên nhân (user báo, 2026-12-07 ~11:49):** LocalDevVPN **đã bật rồi** mà bước [1/7] vẫn báo "Hãy bật LocalDevVPN > Connect" rồi hỏi "Tiếp tục dù không nối được iPhone?". Lỗi ở cách kiểm tra của v7.2: nó mở lockdownd rồi gửi **QueryType trần** để chứng minh VPN lên. Trên iOS 27, lockdownd **chưa được xác thực sẽ reset kết nối ngay** khi nhận QueryType (`[Errno 54] Connection reset by peer` — đã chứng minh trên iPhone thật ở v2/v3) cho tới khi xong RPPairing + TLS tunnel tới RSD. Nên kiểm tra cũ thất bại **ngay cả khi VPN đã bật**, và câu báo "Hãy bật LocalDevVPN" là sai, làm user tưởng VPN chưa bật.
+- **Sửa ở `signboot.py` — `check_localdev()` viết lại, chỉ TCP connect, không gửi gì:** (1) TCP tới `10.7.0.1:49152` (RPPairing — cổng Pair-Setup dùng đầu tiên): nối được là VPN + remotepairingd lên, OK. (2) Nếu 49152 không trả lời (máy chưa từng Pair có thể không có listener ở cổng này — bình thường): TCP tới `10.7.0.1:62078` (lockdownd, chỉ connect, không gửi gì): nối được là VPN lên, OK. (3) Chỉ khi **cả 2 cổng đều không nối được** mới in checklist 3 điểm (LocalDevVPN Connect, Wi-Fi bật, quyền Mạng cục bộ cho a-Shell) và trả False. **Không bao giờ gửi QueryType trong bước kiểm tra này nữa** — QueryType thật chỉ được gửi SAU Pair-Verify → createListener → TLS-PSK → CDTunnel → RSD.
+- **Giữ nguyên hành vi v7.2 khi kiểm tra thất bại:** trên terminal thật thì vẫn hỏi "Tiếp tục dù không nối được iPhone?" (y/N, mặc định Không, an toàn với EOF); stdin không phải terminal thì dừng sạch (mã 2) kèm hướng dẫn.
+- **Đã rà soát:** `sb_pairing.connect_lockdown()` không còn được gọi ở đâu khác như một bước thăm dò trước Pair-Setup — chỗ gọi duy nhất trước đây là `check_localdev()` cũ, đã xóa. Các chỗ gọi còn lại (`sb_pairing.pair()`, `start_session()`, `sb_installer`) đều nằm trong luồng sau Pair-Setup / sau khi đã có session, giữ nguyên.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline (test mới: listener TCP giả trên 127.0.0.1 chứng minh connect-only thành công mà server không nhận được byte nào, và cả 2 cổng đóng thì trả False không crash).
 
 ## Có gì mới trong v7.2 (2026-12-07) — sửa crash EOFError khi chạy bằng lệnh 1 dòng
 
