@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "9.9.0"
+SIGNBOOT_VERSION = "10.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 

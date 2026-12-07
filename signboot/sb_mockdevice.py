@@ -518,9 +518,10 @@ class StrictMockDevice:
             _mat5 = dev_pub + MOCK_DEVICE_IDENT.encode() \
                 + self.A.to_bytes(384, "big")
         elif m5_material == "bad":
-            # v9.8 — test am: ky 1 material HOAN TOAN SAI (khong phai
-            # bat ky dang nao host thu) — host PHAI bao loi M5, dung
-            # luong, khong luu file ghep noi.
+            # v10.0 — test am: ky 1 material HOAN TOAN SAI (khong phai
+            # bat ky dang nao host thu). v9.8 doi host DUNG LUONG o day
+            # (hoi quy — may that dung dang thu 4 nen chet o M5 moi lan);
+            # v10.0 host CHI WARN + TIEP TUC gui M6 + luu file nhu v9.7.
             _mat5 = b"material sai hoan toan - khong phai M5"
         else:  # "spec" — mac dinh, dung HAP spec
             _mat5 = dev_pub + MOCK_DEVICE_IDENT.encode() + dev_pub
@@ -1738,9 +1739,10 @@ def _self_test():
         _sbps2.PAIRING_FILE = _old_pf
 
     # (16) v9.8 — M5: (a) chu ky dang Pair-Verify (dev_pub||ident||
-    # host_pub) van duoc chap nhan (du phong thu 2); (b) chu ky SAI
-    # hoan toan -> host DUNG LUONG, KHONG luu file ghep noi xau, bao
-    # loi ro "Chữ ký M5 không khớp".
+    # host_pub) van duoc chap nhan (du phong thu 2); (b) v10.0 HOI QUY
+    # v9.8: chu ky SAI hoan toan -> host CHI WARN + TIEP TUC gui M6 +
+    # luu file (nhu v9.7 — chinh nho vay ma lan ghep that 20:53:30 moi
+    # thanh cong du M5 khong khop), Pair-Verify sau moi la bai test that.
     import tempfile as _tf16
     import sb_pairsetup as _sbps16
     import sb_rppairing as _sbrp16
@@ -1826,19 +1828,21 @@ def _self_test():
         _orig16b = mock16b.send_m5
         mock16b.send_m5 = lambda: _orig16b("bad")
         mock16b.send_m5()
-        # Host phai dong hoac gui M6 loi — nhung QUAN TRONG: _wait_for_session
-        # phai nem SignBootError chu M5, khong tra dict, khong luu file.
+        # v10.0 (HOI QUY v9.8): chu ky M5 sai HOAN TOAN thi host CHI
+        # WARN + TIEP TUC gui M6 + luu file (nhu v9.7) — KHONG nem loi,
+        # KHONG dung luong. Pair-Verify sau moi la bai test that file
+        # co dung khong (M3 da khop nen khoa phien dung).
+        assert mock16b.recv_validate_m6(), "16b: M6 phai dat (host van gui M6 du M5 sai)"
         t16b.join(timeout=30)
         _srv16b.close()
-        assert "err" in host16b, "16b: host PHAI bao loi M5, khong duoc tra ket qua"
-        assert "M5" in str(host16b["err"]), host16b["err"]
+        assert "err" not in host16b, "16b: M5 sai KHONG duoc nem loi nua: %r" % (host16b.get("err"),)
+        assert isinstance(host16b.get("res"), dict), host16b
         _pf16b = os.path.join(_tmp16b, "rppairing.json")
-        assert not os.path.exists(_pf16b), \
-            "16b: M5 sai -> KHONG duoc luu file ghep noi xau"
-        assert _STATE16b.error and "M5" in _STATE16b.error, \
-            "16b: web phai hien loi ro 'Chữ ký M5 không khớp'"
-        print("PASS: M5 chu ky SAI — host dung luong, KHONG luu file "
-              "ghep noi, bao loi ro 'Chữ ký M5 không khớp' tren web")
+        assert os.path.exists(_pf16b), \
+            "16b: M5 sai -> VAN phai luu file ghep noi (Pair-Verify se kiem tra sau)"
+        assert not (_STATE16b.error and "M5" in _STATE16b.error), \
+            "16b: M5 sai khong phai loi chet — web KHONG duoc hien loi M5"
+        print("PASS: M5 chu ky SAI HOAN TOAN v10.0 — host CHI WARN + van gui M6 + luu file (hoi quy v9.7), khong dung luong nua")
     finally:
         _sbps16.PAIRING_FILE = _old16
         _sbrp16.PAIRING_FILE = _old16
@@ -2152,7 +2156,346 @@ def _self_test():
         _sbrp18.RPPAIRING_HOST = _old_host18
         _sbrp18.find_rppairing_port = _old_find18
 
-    print("sb_mockdevice self-test: 18/18 passed")
+    # (19) v10.0 — HOI QUY M5 (loi that IMG_6139 + xac nhan 21:58):
+    # file cu -> Pair-Verify bi dong ket noi (may da huy ghep noi) ->
+    # tool tu sao luu + xoa file cu -> Pair-Setup moi, may ky M5 bang
+    # material LA (khong phai 1 trong 3 dang host biet — dung nhu may
+    # that) -> host CHI WARN + van gui M6 + luu file -> Pair-Verify
+    # moi -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
+    # QueryType trong 1 lan chay. Neu M5 van la loi chet nhu v9.8 thi
+    # test nay that bai ngay o Pair-Setup moi (khong co file moi).
+    import tempfile as _tf19
+    import sb_pairing as _sbp19
+    import sb_pairsetup as _sbps19
+    import sb_rppairing as _sbrp19
+    _tmp19 = _tf19.mkdtemp(prefix="signboot-v100-m5bad-")
+    _old_pf19 = _sbrp19.PAIRING_FILE
+    _old_host19 = _sbrp19.RPPAIRING_HOST
+    _old_find19 = _sbrp19.find_rppairing_port
+    _old_ctx19 = _sbps19._make_session_ctx
+    _old_adv19 = _sbps19.MDNSAdvertiser
+    _ka19 = None
+    _old_ka19 = None
+    try:
+        import sb_keepalive as _ka19
+        _old_ka19 = _ka19.KeepAlive
+    except Exception:
+        _ka19 = None
+    try:
+        from sb_webui import STATE as _STATE19
+        _STATE19.pin = "------"
+        _sbrp19.PAIRING_FILE = os.path.join(_tmp19, "rppairing.json")
+        _sbps19.PAIRING_FILE = os.path.join(_tmp19, "rppairing.json")
+        _sbrp19.RPPAIRING_HOST = "127.0.0.1"
+        # File cu gia (nhu test 18) — chi can du truong de host thu
+        # Pair-Verify thang thay vi Pair-Setup.
+        _seed19, _pub19 = _sbrp19.gen_ed25519_keypair()
+        _pairing19 = {"identifier": "V100-M5BAD-STALE",
+                      "ed_private_seed_b64": base64.b64encode(_seed19).decode(),
+                      "ed_public_b64": base64.b64encode(_pub19).decode(),
+                      "device_ed_public_b64": base64.b64encode(_pub19).decode(),
+                      "psk_b64": None, "source": "signboot-new"}
+        _sbrp19.save_rppairing_file(_pairing19)
+        _pf19 = os.path.join(_tmp19, "rppairing.json")
+        # May cu: nhan handshake roi RST-dong ket noi ngay.
+        _stale_srv19 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _stale_srv19.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _stale_srv19.bind(("127.0.0.1", 0))
+        _stale_srv19.listen(1)
+        _stale_srv19.settimeout(30)
+        _stale_port19 = _stale_srv19.getsockname()[1]
+
+        def _stale19():
+            try:
+                _c19, _a19 = _stale_srv19.accept()
+                try:
+                    _c19.settimeout(10)
+                    _hdr19 = b""
+                    while len(_hdr19) < 11:
+                        _chunk19 = _c19.recv(11 - len(_hdr19))
+                        if not _chunk19:
+                            return
+                        _hdr19 += _chunk19
+                    _n19 = struct.unpack(">H", _hdr19[9:11])[0]
+                    _body19 = b""
+                    while len(_body19) < _n19:
+                        _chunk19 = _c19.recv(_n19 - len(_body19))
+                        if not _chunk19:
+                            return
+                        _body19 += _chunk19
+                    _rep19 = json.dumps({"message": {"plain": {"_0": {"response": {"_0": {"hostOptions": {"wireProtocolVersion": 19}}}}}}}).encode()
+                    _c19.sendall(MAGIC + struct.pack(">H", len(_rep19)) + _rep19)
+                finally:
+                    try:
+                        _c19.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                        struct.pack("ii", 1, 0))
+                    except Exception:
+                        pass
+                    _c19.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=_stale19, daemon=True).start()
+        # Mock iPhone cho lan Pair-Setup MOI — giong test 17, NHUNG
+        # ky M5 bang material LA ("bad"): host phai CHI WARN + tiep tuc.
+        _ps_port19 = [None]
+
+        class _DummyAdv19:
+            def __init__(self, instance, host_name, port, txt=None, host_ip=None):
+                _ps_port19[0] = port
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        class _DummyKeepAlive19:
+            def __init__(self, *a, **k):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        ctx19b = _old_ctx19(None)
+        _sbps19._make_session_ctx = lambda pin=None: ctx19b
+        _sbps19.MDNSAdvertiser = _DummyAdv19
+        if _ka19 is not None:
+            _ka19.KeepAlive = _DummyKeepAlive19
+        _pair_setup_mock19 = {}
+        _fresh19 = {"port": None}
+
+        def _mock_pair_setup19():
+            try:
+                for _ in range(300):
+                    if _ps_port19[0]:
+                        break
+                    time.sleep(0.1)
+                assert _ps_port19[0], "19: run_pair_setup_host phai mo listener"
+                _c = socket.create_connection(("127.0.0.1", _ps_port19[0]), timeout=10)
+                _m = StrictMockDevice(_c, ctx19b["identifier"], ctx19b["alt_irk"])
+                _m.send_handshake()
+                assert _m.recv_validate_handshake(), "19: handshake Pair-Setup moi phai dat"
+                _m.send_m1()
+                assert _m.recv_validate_m2() is not None, "19: M2 Pair-Setup moi phai dat"
+                _pin = None
+                for _ in range(100):
+                    _pin = default_pin_reader()
+                    if _pin and _pin not in ("------", "123456"):
+                        break
+                    _pin = None
+                    time.sleep(0.1)
+                assert _pin, "19: host phai cap PIN MOI o M1 cua lan Pair-Setup moi"
+                _pair_setup_mock19["pin"] = _pin
+                _m.send_m3(_pin)
+                assert _m.recv_validate_m4(), "19: M4 Pair-Setup moi phai dat"
+                _m.send_m5("bad")  # v10.0: M5 material LA — host CHI WARN, van tiep tuc
+                assert _m.recv_validate_m6(), "19: M6 Pair-Setup moi phai dat du M5 la"
+                assert _m.dev_seed is not None and _m.dev_pub is not None
+                _new_pairing19 = None
+                for _ in range(100):
+                    try:
+                        with open(_pf19) as _f19b:
+                            _cand19 = json.load(_f19b)
+                        if _cand19.get("identifier") != _pairing19["identifier"]:
+                            _new_pairing19 = _cand19
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                assert _new_pairing19 is not None, "19: file ghep noi moi phai duoc luu sau M6 DU M5 la"
+                _srv19 = MockRPPairingServer(_new_pairing19, _m.dev_seed, _m.dev_pub)
+                _t19s = threading.Thread(target=_srv19.serve, daemon=True)
+                _t19s.start()
+                for _ in range(50):
+                    if _srv19.port:
+                        break
+                    time.sleep(0.1)
+                assert _srv19.port, "19: mock RPPairing moi phai mo cong"
+                _fresh19["port"] = _srv19.port
+                _pair_setup_mock19["srv"] = _srv19
+            except Exception as e:
+                _pair_setup_mock19["err"] = e
+
+        threading.Thread(target=_mock_pair_setup19, daemon=True).start()
+        _find_calls19 = {"n": 0}
+
+        def _find19():
+            _find_calls19["n"] += 1
+            if _find_calls19["n"] == 1:
+                return _stale_port19
+            for _ in range(300):
+                if _fresh19["port"]:
+                    return _fresh19["port"]
+                time.sleep(0.1)
+            raise AssertionError("19: mock RPPairing moi khong mo cong kip")
+
+        _sbrp19.find_rppairing_port = _find19
+        host19 = {}
+
+        def _host19():
+            try:
+                host19["tun"] = _sbp19.connect_lockdown()
+            except Exception as e:
+                host19["err"] = e
+
+        t19 = threading.Thread(target=_host19, daemon=True)
+        t19.start()
+        t19.join(timeout=150)
+        assert not t19.is_alive(), "19: connect_lockdown phai xong trong 150 giay"
+        assert "err" not in host19, "19: host PHAI tu khoi phuc du M5 la, khong duoc nem loi: host_err=%r mock_err=%r" % (host19.get("err"), _pair_setup_mock19.get("err"))
+        assert "err" not in _pair_setup_mock19, "19: mock Pair-Setup moi loi: %r" % (_pair_setup_mock19.get("err"),)
+        _new_pin19 = _pair_setup_mock19.get("pin")
+        assert _new_pin19 and len(str(_new_pin19)) == 6, "19: lan Pair-Setup moi phai cap PIN MOI 6 so, nhan %r" % (_new_pin19,)
+        import glob as _glob19
+        _baks19 = _glob19.glob(_pf19 + ".bak.*")
+        assert len(_baks19) == 1, "19: phai co DUNG 1 file backup, nhan %s" % _baks19
+        _tun19 = host19["tun"]
+        try:
+            _resp19 = _sbp19._lockdown_send_recv(
+                _tun19, {"MessageType": "QueryType", "Label": "signboot"})
+        finally:
+            _tun19.close()
+        assert _resp19.get("Type") == "com.apple.mobile.lockdown", _resp19
+        assert _resp19.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp19
+        _stale_srv19.close()
+        print("PASS: M5 LA + STALE v10.0 — file cu -> Broken pipe -> sao luu + xoa -> Pair-Setup moi (M5 material la, host CHI WARN + van luu file) -> Pair-Verify moi -> tron luong toi lockdownd QueryType trong 1 lan chay")
+    finally:
+        _sbrp19.PAIRING_FILE = _old_pf19
+        _sbrp19.RPPAIRING_HOST = _old_host19
+        _sbrp19.find_rppairing_port = _old_find19
+        _sbps19.PAIRING_FILE = _old_pf19
+        _sbps19._make_session_ctx = _old_ctx19
+        _sbps19.MDNSAdvertiser = _old_adv19
+        if _ka19 is not None and _old_ka19 is not None:
+            _ka19.KeepAlive = _old_ka19
+
+    # (20) v10.0 — GHEP LAI SAU KHI HUY (loi that IMG_6139): chay
+    # run_pair_setup_host 2 lan lien tiep voi cung mock (mock "quen"
+    # lan ghep truoc — nhu user huy ghep noi trong Cai dat roi bam
+    # Pair lai): lan 2 phai dung identity + ten host mDNS + PIN MOI
+    # (khac lan 1) va tron M1-M6 thanh cong — khong duoc dung lai
+    # identity cu, khong duoc tat quang ba.
+    import tempfile as _tf20
+    import sb_pairsetup as _sbps20
+    import sb_rppairing as _sbrp20
+    _tmp20 = _tf20.mkdtemp(prefix="signboot-v100-repair-")
+    _old_pf20 = _sbrp20.PAIRING_FILE
+    _old_adv20 = _sbps20.MDNSAdvertiser
+    _old_ctx20 = _sbps20._make_session_ctx
+    _ka20 = None
+    _old_ka20 = None
+    try:
+        import sb_keepalive as _ka20
+        _old_ka20 = _ka20.KeepAlive
+    except Exception:
+        _ka20 = None
+    try:
+        from sb_webui import STATE as _STATE20
+        _sbrp20.PAIRING_FILE = os.path.join(_tmp20, "rppairing.json")
+        _sbps20.PAIRING_FILE = os.path.join(_tmp20, "rppairing.json")
+        _advs20 = []  # (port, host_name, txt) moi lan tao advertiser
+        _ctxs20 = []  # ctx that moi lan run_pair_setup_host tao
+
+        class _DummyAdv20:
+            def __init__(self, instance, host_name, port, txt=None, host_ip=None):
+                _advs20.append((port, host_name, txt))
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        class _DummyKeepAlive20:
+            def __init__(self, *a, **k):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        def _rec_ctx20(pin=None):
+            _c = _old_ctx20(pin)
+            _ctxs20.append(_c)
+            return _c
+
+        _sbps20._make_session_ctx = _rec_ctx20
+        _sbps20.MDNSAdvertiser = _DummyAdv20
+        if _ka20 is not None:
+            _ka20.KeepAlive = _DummyKeepAlive20
+
+        def _one_pair_run20(run_no, prev_pin):
+            _STATE20.pin = "------"
+            _STATE20.paired = False
+            _res20 = {}
+
+            def _host20():
+                try:
+                    _res20["pairing"] = _sbps20.run_pair_setup_host(timeout=60)
+                except Exception as e:
+                    _res20["err"] = e
+
+            _t20 = threading.Thread(target=_host20, daemon=True)
+            _t20.start()
+            _c20 = None
+            try:
+                for _ in range(300):
+                    if len(_advs20) >= run_no and len(_ctxs20) >= run_no:
+                        break
+                    time.sleep(0.1)
+                assert len(_advs20) >= run_no, "20 lan %d: advertiser phai duoc tao" % run_no
+                assert len(_ctxs20) >= run_no, "20 lan %d: ctx phai duoc tao" % run_no
+                _port20, _host20name, _txt20 = _advs20[run_no - 1]
+                _ctx20 = _ctxs20[run_no - 1]
+                _c20 = socket.create_connection(("127.0.0.1", _port20), timeout=10)
+                _m20 = StrictMockDevice(_c20, _ctx20["identifier"], _ctx20["alt_irk"])
+                _m20.send_handshake()
+                assert _m20.recv_validate_handshake(), "20 lan %d: handshake phai dat" % run_no
+                _m20.send_m1()
+                assert _m20.recv_validate_m2() is not None, "20 lan %d: M2 phai dat" % run_no
+                _pin20 = None
+                for _ in range(100):
+                    _pin20 = default_pin_reader()
+                    if _pin20 and _pin20 not in ("------", "XONG", prev_pin):
+                        break
+                    _pin20 = None
+                    time.sleep(0.1)
+                assert _pin20 and len(str(_pin20)) == 6, "20 lan %d: phai doc duoc PIN MOI 6 so, nhan %r" % (run_no, _pin20)
+                _m20.send_m3(_pin20)
+                assert _m20.recv_validate_m4(), "20 lan %d: M4 phai dat" % run_no
+                _m20.send_m5()
+                assert _m20.recv_validate_m6(), "20 lan %d: M6 phai dat" % run_no
+                _t20.join(timeout=90)
+                assert not _t20.is_alive(), "20 lan %d: run_pair_setup_host phai xong trong 90 giay" % run_no
+                assert "err" not in _res20, "20 lan %d: host loi: %r" % (run_no, _res20.get("err"))
+                assert isinstance(_res20.get("pairing"), dict), _res20
+                return _pin20, _ctx20["identifier"], _host20name, _res20["pairing"]
+            finally:
+                if _c20 is not None:
+                    try:
+                        _c20.close()
+                    except Exception:
+                        pass
+
+        _pin20a, _id20a, _host20a, _pair20a = _one_pair_run20(1, None)
+        # Mock "huy ghep noi": quen lan ghep truoc (khong giu file cu
+        # o phia mock — lan 2 la 1 lan Pair moi hoan toan tu phia may).
+        _pin20b, _id20b, _host20b, _pair20b = _one_pair_run20(2, _pin20a)
+        assert _id20b != _id20a, "20: lan 2 phai dung identifier MOI (lan 1 %s, lan 2 %s)" % (_id20a, _id20b)
+        assert _host20b != _host20a, "20: lan 2 phai dung ten host mDNS MOI (lan 1 %s, lan 2 %s)" % (_host20a, _host20b)
+        assert _pin20b != _pin20a, "20: lan 2 phai cap PIN MOI (lan 1 %s, lan 2 %s)" % (_pin20a, _pin20b)
+        with open(os.path.join(_tmp20, "rppairing.json")) as _f20:
+            _final20 = json.load(_f20)
+        assert _final20.get("identifier") == _id20b, "20: file cuoi phai la file cua lan 2"
+        assert _final20.get("identifier") != _id20a, "20: file cuoi khong duoc la file cua lan 1"
+        print("PASS: GHEP LAI SAU KHI HUY v10.0 — 2 lan run_pair_setup_host lien tiep deu tron M1-M6; lan 2 dung identifier + ten host mDNS + PIN MOI (khac lan 1), file ghep noi duoc ghi de bang file moi")
+    finally:
+        _sbrp20.PAIRING_FILE = _old_pf20
+        _sbps20.PAIRING_FILE = _old_pf20
+        _sbps20._make_session_ctx = _old_ctx20
+        _sbps20.MDNSAdvertiser = _old_adv20
+        if _ka20 is not None and _old_ka20 is not None:
+            _ka20.KeepAlive = _old_ka20
+
+    print("sb_mockdevice self-test: 20/20 passed")
     return 0
 
 

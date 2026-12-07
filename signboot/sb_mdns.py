@@ -86,15 +86,25 @@ MIN_WIRE_VERSION = 17
 def detect_wifi_ip():
     """Lay IP Wi-Fi that cua may (khong gui du lieu di).
     Mo UDP socket toi 8.8.8.8:80 roi doc getsockname — chi hoi he dieu
-    hanh tuyen nao se dung, khong gui goi tin nao. Loi thi tra None."""
+    hanh tuyen nao se dung, khong gui goi tin nao. Loi thi tra None.
+    v10.0 — BO QUA 10.7.0.0/24 (subnet cua LocalDevVPN): neu tuyen mac
+    dinh di qua VPN thi getsockname tra IP 10.7.x.x — dung IP do lam
+    ban ghi A thi iPhone se noi toi chinh VPN, khong bao gio toi duoc
+    listener (log that: IP Wi-Fi doi giua cac lan chay 192.168.1.4 ->
+    192.168.1.23). Chi nhan IP khong phai loopback, khong phai 10.7.0.0/24."""
     for target in (("8.8.8.8", 80), ("1.1.1.1", 80)):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(target)
             ip = s.getsockname()[0]
             s.close()
-            if ip and not ip.startswith("127."):
-                return ip
+            if not ip or ip.startswith("127."):
+                continue
+            if ip.startswith("10.7.0."):
+                warn("mDNS: tuyen mac dinh tra IP VPN %s (10.7.0.0/24 cua "
+                     "LocalDevVPN) — BO QUA, khong dung lam ban ghi A" % ip)
+                continue
+            return ip
         except Exception:
             continue
     return None
@@ -355,20 +365,25 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
     service_instance: vd '<UUID>._remotepairing-pairable-host._tcp.local'
     host_name: vd 'signboot.local'. host_ip: IP Wi-Fi that — ban ghi A
     phai la IP nay (may se noi toi IP nay:port). Khong co thi tu phat
-    hien, cuoi cung moi dung 10.7.0.1 (loopback qua VPN). Tra bytes.
+    hien; khong phat hien duoc thi tra None (caller bo qua lan gui do
+    + ghi log, se thu lai — KHONG roi ve 10.7.0.1 nua, xem duoi).
     question: dict tu parse_mdns_query() — neu co, echo phan question
     vao goi tra loi (qd=1, id = id cua query) nhu mDNSResponder doi hoi;
     questions: list cac question (v8.4) — echo het, qd = len(questions);
     neu ca 2 deu None thi day la announcement tu phat (id=0, qd=0).
     v7.6 — them ban ghi PTR cho _services._dns-sd._udp.local (liet ke
     dich vu): iOS browse dich vu bang cach hoi ten nay truoc; khong co
-    no, may co the khong bao gio hoi toi ten dich vu cua minh."""
-    ip = host_ip or detect_wifi_ip() or "10.7.0.1"
+    no, may co the khong bao gio hoi toi ten dich vu cua minh.
+    v10.0 — BO fallback 10.7.0.1: ban ghi A = 10.7.0.1 (IP VPN) thi
+    iPhone noi toi chinh VPN, khong bao gio toi duoc listener — quang
+    ba sai con te hon khong quang ba (may thay muc Pair roi xoay mai)."""
+    ip = host_ip or detect_wifi_ip()
+    if not ip:
+        return None
     try:
         a_bytes = socket.inet_aton(ip)
     except Exception:
-        ip = "10.7.0.1"
-        a_bytes = socket.inet_aton(ip)
+        return None
     flags = 0x8400  # response, authoritative
     if questions is None and question is not None:
         questions = [question]
@@ -481,6 +496,35 @@ class MDNSAdvertiser:
         self.responses_sent = 0    # v7.7: so tra loi query da gui duoc
         self.destinations = self._compute_destinations()
         self.active_interface = self.host_ip
+        self._warned_no_packet = False  # v10.0: chi warn 1 lan khi chua biet IP Wi-Fi
+
+    def _refresh_packet(self):
+        """v10.0 — dung lai goi quang ba voi IP Wi-Fi HIEN TAI truoc
+        moi lan gui (IP co the doi giua cac lan chay: log that
+        192.168.1.4 -> 192.168.1.23; goi dung 1 lan o __init__ se cu
+        mai). Neu IP doi thi tinh lai ca danh sach dich. Tra True neu
+        co goi hop le de gui, False neu chua biet IP Wi-Fi."""
+        ip = detect_wifi_ip()
+        if ip and ip != self.host_ip:
+            log("mDNS: IP Wi-Fi doi %s -> %s — dung lai goi quang ba + dich"
+                % (self.host_ip, ip))
+            self.host_ip = ip
+            self.destinations = self._compute_destinations()
+            self.active_interface = ip
+        pkt = build_mdns_packet(self._instance, self._host_name,
+                                self.port, self._txt, host_ip=self.host_ip)
+        if pkt is None:
+            return False
+        self.packet = pkt
+        return True
+
+    def _refresh_goodbye(self):
+        """v10.0 — dung lai goi goodbye (TTL=0) voi IP hien tai."""
+        pkt = build_mdns_packet(self._instance, self._host_name,
+                                self.port, self._txt, ttl=0,
+                                host_ip=self.host_ip)
+        if pkt is not None:
+            self.goodbye_packet = pkt
 
     def _compute_destinations(self):
         """List cac dich unicast: ('v4', ip) / ('v6', addr, scope).
@@ -522,6 +566,14 @@ class MDNSAdvertiser:
         trong lan chay nay (self._dead_dests, ghi log 1 lan) — khong
         spam loi moi giay nhu v7.7, khong lam dung cac duong khac.
         Socket tam gui broadcast phai bat SO_BROADCAST truoc."""
+        # v10.0 — chua co goi hop le (chua biet IP Wi-Fi): bo qua lan
+        # gui nay, khong crash; se thu lai o chu ky sau.
+        if packet is None:
+            if not self._warned_no_packet:
+                self._warned_no_packet = True
+                warn("mDNS: chua biet IP Wi-Fi nen chua co goi quang ba — "
+                     "bo qua lan gui nay, se thu lai khi co IP")
+            return 0
         ok_n = 0
         for d in list(self.destinations):
             if d in self._dead_dests:
@@ -576,6 +628,10 @@ class MDNSAdvertiser:
                  "ly do: %s) — tra loi bang goi mac dinh (lay id=0x%04x tu query)"
                  % (addr[0], addr[1], len(data), hdr, reason, qid))
             log("mDNS: goi la hex dau: %s" % data[:100].hex())
+            # v10.0: chua co goi quang ba (chua biet IP Wi-Fi) thi
+            # khong tra loi duoc — bo qua, khong crash.
+            if self.packet is None:
+                return False
             packet = bytearray(self.packet)
             packet[0:2] = struct.pack(">H", qid)
             packet = bytes(packet)
@@ -589,6 +645,10 @@ class MDNSAdvertiser:
             packet = build_mdns_packet(self._instance, self._host_name,
                                        self.port, self._txt, host_ip=self.host_ip,
                                        question=q, questions=q["questions"])
+            # v10.0: khong dung duoc goi tra loi (chua biet IP Wi-Fi)
+            # thi bo qua, khong crash.
+            if packet is None:
+                return False
         try:
             if self._sock is not None:
                 self._sock.sendto(packet, addr)
@@ -631,6 +691,7 @@ class MDNSAdvertiser:
 
     def burst(self, times=3):
         """Gui gap `times` lan lien nhau (dung khi vua quay ve a-Shell)."""
+        self._refresh_packet()  # v10.0: dung lai goi voi IP hien tai
         for _ in range(times):
             self._send_once(self.packet)
             self.send_count += 1
@@ -709,6 +770,7 @@ class MDNSAdvertiser:
             _started_at = time.time()
             _warned_no_query_20s = False
             while not self._stop.is_set():
+                self._refresh_packet()  # v10.0: ban ghi A luon la IP hien tai
                 self._send_once(self.packet)
                 self.send_count += 1
                 # Trong 1 chu ky: nghe query (neu co listener) roi tra
@@ -767,18 +829,23 @@ class MDNSAdvertiser:
             % (SERVICE_TYPE, self.host_ip or "khong biet", dests))
 
     def stop(self):
-        self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=3)
-        # Goodbye (TTL=0) toi tung dich de rut quang ba — v8.8 (theo
-        # siboot/BariStore muc 4): gui 2 lan.
+        # v10.0 — gui goodbye TRUOC khi dung thread: luc nay self._sock
+        # (bind 0.0.0.0:5353) van con song nen goodbye di TU port 5353,
+        # iOS moi nhan va xoa muc Pair cu. Truoc day stop() join thread
+        # truoc (thread tu dat self._sock=None khi thoat) roi moi gui
+        # goodbye bang socket tam tu port ngau nhien — iOS bo qua, muc
+        # Pair cu sot lai, user bam vao thi xoay mai.
         if self.destinations:
             try:
+                self._refresh_goodbye()
                 for _i in range(2):
                     self._send_once(self.goodbye_packet)
                 log("mDNS: da gui goodbye (TTL=0) 2 lan toi %d dich" % len(self.destinations))
             except Exception as e:
                 warn("mDNS: gui goodbye loi: %s" % e)
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=3)
 
 
 def make_pairing_advertisement(port, identifier, alt_irk,
@@ -1015,7 +1082,31 @@ def _self_test():
                                  % (adv3.queries_received, adv3.responses_sent))
     finally:
         adv3.stop()
-    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v8.2 (join multicast CHI DE NGHE) + v8.4 (parse nhieu question + con tro nen + phan biet response/query + reply echo het question + goi la co ly do) + v8.7 (ten host doi theo identity + bc-subnet co SO_BROADCAST + duong loi tat vinh vien 1 lan + query khop dung ten host) OK")
+    # v10.0 — (a) detect_wifi_ip KHONG BAO GIO tra IP VPN 10.7.0.x;
+    # (b) khong co IP Wi-Fi thi build_mdns_packet tra None (KHONG roi
+    # ve 10.7.0.1); (c) advertiser voi packet None thi _send_once tra
+    # 0, khong crash; (d) _refresh_packet dung lai goi khi IP doi
+    # (192.168.1.10 -> 192.168.1.23 nhu log that).
+    ip10 = detect_wifi_ip()
+    assert ip10 is None or not ip10.startswith("10.7.0."), ip10
+    _old_det10 = detect_wifi_ip
+    try:
+        globals()["detect_wifi_ip"] = lambda: None
+        assert build_mdns_packet(inst_q, "signboot.local", 49153,
+                                 [("name", "SignBoot")]) is None, \
+            "khong co IP thi phai tra None, khong duoc roi ve 10.7.0.1"
+        adv10 = MDNSAdvertiser(inst, host, 49153, txt, host_ip=None)
+        assert adv10.packet is None, "khong co IP thi packet ban dau phai None"
+        assert adv10._send_once(None) == 0, "_send_once(None) phai tra 0, khong crash"
+        assert adv10._refresh_packet() is False, "khong co IP thi _refresh_packet phai False"
+        globals()["detect_wifi_ip"] = lambda: "192.168.1.23"
+        assert adv10._refresh_packet() is True, "co IP lai thi _refresh_packet phai True"
+        assert adv10.host_ip == "192.168.1.23", adv10.host_ip
+        assert socket.inet_aton("192.168.1.23") in adv10.packet, "goi moi phai chua A = IP moi"
+        assert socket.inet_aton("192.168.1.10") not in adv10.packet, "goi moi khong duoc chua A = IP cu"
+    finally:
+        globals()["detect_wifi_ip"] = _old_det10
+    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v8.2 (join multicast CHI DE NGHE) + v8.4 (parse nhieu question + con tro nen + phan biet response/query + reply echo het question + goi la co ly do) + v8.7 (ten host doi theo identity + bc-subnet co SO_BROADCAST + duong loi tat vinh vien 1 lan + query khop dung ten host) + v10.0 (bo qua IP VPN 10.7.0.0/24 + khong co IP thi packet None thay vi roi ve 10.7.0.1 + dung lai goi khi IP Wi-Fi doi + goodbye gui tu port 5353 truoc khi dung thread) OK")
     return 0
 
 

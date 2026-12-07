@@ -151,6 +151,14 @@ class WebUIState:
         # Wi-Fi — de biet yeu cau mang cuc bo co toi that khong (neu
         # dem = 0 thi fetch chua bao gio toi, popup khong the hien).
         self.lan_ping_hits = 0
+        # v10.0 — thoi diem quang ba / M1 gan nhat + dem M3 that bai
+        # (de trang hien goi y khi 30 giay khong thay may noi toi, va
+        # canh bao may tam khong phan hoi sau nhieu lan thu).
+        self.advertising_since = 0.0
+        self.last_m1_at = 0.0
+        self.m3_failures = 0
+        self.m3_combo = ""
+        self.setup_attempts = 0
         self._appleid_event = threading.Event()
         self._twofa_event = threading.Event()
         self._p12_event = threading.Event()
@@ -217,6 +225,29 @@ class WebUIState:
         with self._lock:
             self.wifi_ip = str(ip or "")
 
+    def set_advertising_since(self):
+        """v10.0: ghi thoi diem bat dau quang ba Pair-Setup (de trang
+        biet da quang ba bao lau ma chua thay may noi toi)."""
+        with self._lock:
+            self.advertising_since = time.time()
+            self.last_m1_at = 0.0
+
+    def set_last_m1(self):
+        """v10.0: ghi thoi diem M1 gan nhat toi (may van dang noi toi)."""
+        with self._lock:
+            self.last_m1_at = time.time()
+
+    def set_m3_status(self, total, combo_label):
+        """v10.0: cap nhat tong so lan M3 that bai + to hop SRP dang dung."""
+        with self._lock:
+            self.m3_failures = int(total)
+            self.m3_combo = str(combo_label or "")
+
+    def set_setup_attempts(self, n):
+        """v10.0: cap nhat so lan Pair-Setup da thu trong lan chay nay."""
+        with self._lock:
+            self.setup_attempts = int(n)
+
     def lan_url(self):
         """v9.4: dia chi web UI qua IP Wi-Fi (trang fetch toi dia chi
         nay de iOS hien popup xin quyen Mang cuc bo). Tra '' neu chua
@@ -259,6 +290,11 @@ class WebUIState:
                 "need_permission": self.need_permission,
                 "paired": self.paired,  # v9.8: Pair-Setup da xong
                 "lan_pings": self.lan_ping_hits,  # v9.6: so lan fetch /api/ping toi duoc server qua IP Wi-Fi
+                "advertising_since": self.advertising_since,  # v10.0: thoi diem bat dau quang ba
+                "last_m1_at": self.last_m1_at,  # v10.0: thoi diem M1 gan nhat
+                "m3_failures": self.m3_failures,  # v10.0: tong so lan M3 that bai
+                "m3_combo": self.m3_combo,  # v10.0: to hop SRP dang dung
+                "setup_attempts": self.setup_attempts,  # v10.0: so lan Pair-Setup da thu
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
                 "diag": self.diag_result,
@@ -474,6 +510,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="lbl">MÃ PIN GHÉP NỐI</div>
 <div class="num" id="pin">------</div>
 <div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
+<div class="hint" id="pairhint" style="color:#B3261E;font-weight:bold"></div>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
 <video id="v" muted loop playsinline style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
 <audio id="sil" loop></audio>
@@ -665,6 +702,20 @@ for(var i=0;i<7;i++){spans[i].className=i+1<j.step?'done':(i+1===j.step?'on':'')
 document.getElementById('device').textContent=j.device_info||'';
 if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
 show('pincard',!!j.pin);
+// v10.0 — goi y khi quang ba mai ma khong thay may noi toi (thay vi
+// de PiP xoay "------" im lang): 30 giay khong co M1 thi hien 3 buoc
+// kiem tra; da that bai M3 >= 3 lan va 60 giay khong co M1 thi co the
+// iOS tam khoa sau nhieu lan thu — bao doi 1 phut roi bam Pair lai.
+var ph=document.getElementById('pairhint');
+if(ph){
+var now=Date.now()/1000, hint='';
+if(!j.paired && (!j.pin || j.pin==='------') && j.advertising_since>0){
+var sinceM1=j.last_m1_at>0?(now-j.last_m1_at):(now-j.advertising_since);
+var m3txt=j.m3_failures>0?(' (Đã thất bại '+j.m3_failures+' lần M3'+(j.m3_combo?(', '+j.m3_combo):'')+')'):'';
+if(j.m3_failures>=3 && sinceM1>60){hint='Máy tạm không phản hồi sau nhiều lần thử'+m3txt+' — đợi 1 phút rồi bấm Pair lại.';}
+else if(now-j.advertising_since>30){hint='Chưa thấy máy nối tới — kiểm tra: 1) LocalDevVPN đã bật chưa 2) Wi-Fi còn nối không 3) bấm lại Pair with SignBoot.'+m3txt+(j.setup_attempts>0?(' Đã thử ghép nối '+j.setup_attempts+' lần.'):'');}
+}
+ph.textContent=hint;ph.style.display=hint?'':'none';}
 show('permcard',!!j.need_permission);
 show('paircard',!!j.need_pair_confirm && !j.paired); // v9.8: ghep xong roi thi an nut xac nhan Pair — khong can bam them gi nua
 show('continuecard',!!j.need_continue);
