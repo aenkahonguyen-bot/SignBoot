@@ -1,15 +1,18 @@
 #!/bin/sh
-# install.sh — signboot 6.3.0
+# install.sh — signboot 7.0.0
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
 #   1) Tai signboot.py + thu muc signboot/ tu repo GitHub cua user.
 #   2) Kiem tra SHA-256 cua file tai ve (neu co file .sha256 trong repo).
 #   3) Dat vao ~/.signboot/, them lenh `signboot` de chay lai sau nay.
-#   4) Chay `python3 signboot.py` ngay.
+#   4) Kiem tra thu vien `cryptography` cua a-Shell (v7 bat buoc co).
+#   5) Chay `python3 signboot.py` ngay.
 # KHONG tai code/file cua bat ky du an nao khac, KHONG gui mat khau di dau.
 # Neu tai ve that bai (mang chan raw.githubusercontent.com), thu doi
 # REPO_RAW thanh https://cdn.jsdelivr.net/gh/aenkahonguyen-bot/SignBoot@main/
+# Can truoc khi chay: a-Shell duoc cap quyen Local Network
+# (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell).
 
 set -e
 REPO_RAW="${SIGNBOOT_RAW:-https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main}"
@@ -23,13 +26,13 @@ fi
 rm -f "$DEST/.write-test" 2>/dev/null || true
 BIN="$DEST/bin"
 
-echo "signboot 6.3.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 7.0.0 — cai dat (chi tai code Python cua SignDev)"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
 curl -fsSL "$REPO_RAW/signboot.py" -o "$DEST/signboot.py"
 mkdir -p "$DEST/signboot"
-for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_chacha.py sb_tlspsk.py sb_cdtunnel.py sb_ed25519.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_signer.py sb_installer.py; do
+for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_cryptolib.py sb_tlspsk.py sb_cdtunnel.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_keepalive.py sb_signer.py sb_installer.py; do
   echo "-> Dang tai signboot/$f ..."
   curl -fsSL "$REPO_RAW/signboot/$f" -o "$DEST/signboot/$f"
 done
@@ -53,11 +56,19 @@ chmod +x "$BIN/signboot"
 echo "-> Kiem tra cu phap Python ..."
 python3 -m py_compile "$DEST/signboot.py" "$DEST/signboot/"*.py && echo "   Python OK"
 
+echo "-> Kiem tra thu vien cryptography (v7 bat buoc) ..."
+python3 -c "import cryptography; print('   cryptography', cryptography.__version__)" || {
+  echo "   KHONG co thu vien cryptography trong a-Shell nay."
+  echo "   Cai bang: pip install cryptography"
+  echo "   Roi chay lai: python3 $DEST/signboot.py"
+  exit 1
+}
+
 echo ""
 echo "Da cai xong. Chay ngay:"
 echo "  python3 $DEST/signboot.py"
 echo "Sau nay chay lai chi can go: signboot"
-echo "(Can LocalDevVPN da Connect truoc khi chay.)"
+echo "(Can LocalDevVPN da Connect + a-Shell duoc cap quyen Local Network truoc khi chay.)"
 echo ""
 
 # Chay ngay neu duoc goi qua pipe (curl | sh)

@@ -1,11 +1,23 @@
-# signboot 6.3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.0 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
-**signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
+**signboot** là tool do SignDev tự viết (Python, chỉ dùng thư viện chuẩn +
+thư viện `cryptography` có sẵn trong a-Shell),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
 iPhone đang chạy nó, ký bằng **Apple ID của chính bạn** (miễn phí: 7 ngày / 3 app).
 Không cài app khác, không cài SideStore / LiveContainer / AltStore, không chèn tweak.
 Tự chủ hoàn toàn: tự ký Mach-O (CodeDirectory + CMS bằng openssl) và tự cài
 qua AFC / InstallationProxy — không cần zsign, không cần ESign / SideStore.
+
+## Có gì mới trong v7 (2026-12-07) — unicast trick + PiP keepalive + cryptography
+
+- **mDNS unicast (sửa lỗi gốc của v6.3):** đã xác nhận multicast IPv4 từ a-Shell Python bị iOS chặn (`[Errno 65]`). v7 XÓA HẾT multicast (không join 224.0.0.251, không gửi ff02::fb). Thay vào đó, 1 gói announcement đúng (PTR/SRV/TXT/A) được gửi dạng **unicast UDP tới port 5353** của: (a) IP Wi-Fi của chính máy, (b) broadcast của subnet Wi-Fi, (c) mỗi địa chỉ IPv6 của máy — **mỗi 1 giây** trong lúc chờ, ghi log riêng từng đích. Dừng thì gửi gói "goodbye" (TTL=0) để rút quảng bá.
+- **TXT record đúng chuẩn idevice PairableHost (7 khóa):** `name, identifier, authTag, model, flags=1, ver=26, minVer=17`; tên dịch vụ = chính identifier UUID của host; `authTag` = base64(6 byte đầu của SipHash-2-4(identifier, khóa là alt_irk của host), đảo ngược).
+- **PiP keepalive (`sb_keepalive.py`):** watchdog mỗi 3 giây kiểm tra thread quảng bá, chết thì khởi động lại; khi bạn quay về a-Shell thì quảng bá gấp 3 lần ngay. **Giới hạn thật:** Python không tự bật được Picture-in-Picture — tool tạo file `keepalive.html`, bạn mở trong trình duyệt nội bộ của a-Shell rồi bấm nút PiP bằng tay; nếu không bật được PiP thì quay về a-Shell thật nhanh rồi bấm Enter để quảng bá lại.
+- **Cryptography thay mã thuần Python (`sb_cryptolib.py`):** Ed25519 / X25519 / ChaCha20-Poly1305 giờ dùng thư viện `cryptography` 3.4.8 có sẵn trong a-Shell. Đã XÓA `sb_chacha.py` và `sb_ed25519.py` (không để 2 bản cài đặt song song). SRP vẫn dùng hashlib, TLS-PSK vẫn dùng `sb_tlspsk.py`, SipHash vẫn dùng `sb_siphash.py` (thư viện `cryptography` không có 3 thứ này). Nếu a-Shell không có `cryptography`, tool báo lỗi rõ và hướng dẫn `pip install cryptography`.
+- **Pair-Setup host mode sửa theo đúng giao thức:** handshake trước M1 (wireProtocolVersion 26), khung RPPairing thật (magic + BE16 + JSON envelope, TLV trong pairingData event), khóa M5/M6 = HKDF-SHA512 (không dùng thẳng session_key), chữ ký M6 ký trên `accessory_x || identifier || host_ltpk`, M6 kèm blob Info (OPACK: altIRK host, model, name...). Mỗi lần chạy tạo identity MỚI (identifier + alt_irk + khóa Ed25519 mới), lưu `rppairing.json` mode 0600 dưới `Documents/.signboot/`.
+- **Sau Pair-Setup, chuỗi duy nhất:** Pair-Verify trên 10.7.0.1 (thử 49152 trước, bị từ chối thì quét 49152–65535 trừ 62078) → createListener → TLS-PSK → CDTunnel → RSD → lockdownd QueryType. **Đã xóa** đường nối thẳng lockdownd 10.7.0.1:62078 và usbmuxd ở bước lockdownd — iOS 27 không chấp nhận QueryType trên socket trần nữa.
+- **Bắt buộc trước khi chạy:** cấp quyền **Local Network cho a-Shell** (Cài đặt > Quyền riêng tư & Bảo mật > Mạng cục bộ > bật a-Shell). Không có quyền này thì cả quảng bá unicast lẫn kết nối đều không đi được.
+- **CHƯA TEST trên iPhone thật** — toàn bộ v7 mới chỉ kiểm tra offline (py_compile, self-test vector RFC + socket ảo). Nếu máy không hiện "Pair with signboot" thì gửi lại log `mDNS unicast:` để xem đích nào gửi được.
 
 100% mã nguồn do SignDev tự viết, KHÔNG dùng code/file của bất kỳ dự án nào khác. Nó chỉ dùng lại
 các giao thức công khai mà SignDev v2 đã dùng: usbmux/lockdownd (ghép nối),

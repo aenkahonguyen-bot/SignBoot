@@ -1,38 +1,25 @@
-# sb_pairing.py — signboot v4: tu ghep noi iPhone voi chinh no qua LocalDevVPN.
+# sb_pairing.py — signboot v7: tu ghep noi iPhone voi chinh no qua LocalDevVPN.
+#
+# v7: lockdownd CHI mo qua RPPairing + TLS toi RSD (sb_rppairing).
+# Da xoa duong usbmuxd Connect va noi thang 10.7.0.1:62078 o connect_lockdown()
+# — tren iOS 27 lockdownd khong chap nhan QueryType tren socket tran nua.
+# Cac ham usbmuxd cu (connect_usbmuxd, _usbmux_connect_lockdown, connect)
+# van giu lai vi sb_installer._connect_service dung chung de mo cong DICH VU
+# sau StartService — duong do chua duoc kiem chung tren iOS 27.
+# Pair/ValidatePair/StartSession/GetValue tren phien lockdownd giu nguyen
+# (framing big-endian + plist XML), chi khac la socket nay chay tren duong
+# ham CDTunnel chu khong phai socket tran.
 #
 # Kien truc (theo libimobiledevice / SideStore minimuxer, mo ta cong khai):
 #   LocalDevVPN chi phan xa goi tin: noi toi 10.7.0.1:<cong> se toi chinh
 #   dich vu do cua iPhone. Co 2 dich vu khac nhau, dung nham la bi reset:
-#   - 10.7.0.1:49152 = RPPairing (remotepairingd, wire protocol 26, XPC),
+#   - 10.7.0.1:49152 = RPPairing (remotepairingd, wire protocol 19/26),
 #     KHONG hieu plist lockdownd.
-#   - 10.7.0.1:62078 = lockdownd (cong chuan).
-#
-# Luong v3 (sua loi v2 — v2 noi thang vao 49152 roi gui QueryType cua
-# lockdownd, nen iOS reset ket noi ngay: ConnectionResetError [Errno 54]):
-#   1) Mo usbmuxd: noi TCP toi usbmuxd (10.7.0.1:27015, du phong
-#      127.0.0.1:27015), gui {"MessageType": "Connect", "DeviceID": 0
-#      (thu 1 neu 0 khong duoc), "PortNumber": htons(62078),
-#      "ProtocolVersion": "2"}. usbmuxd tra Number == 0 la thanh cong,
-#      socket luc nay la 1 ong noi thang toi lockdownd.
-#      Go i tin usbmuxd: 4 byte do dai LITTLE-endian + plist XML.
-#   2) Neu khong co usbmuxd nao tra loi (tren iPhone thuong khong co
-#      usbmuxd chay san), noi thang TCP toi lockdownd 10.7.0.1:62078
-#      qua LocalDevVPN — duong nay duoc ghi trong tai lieu cong khai
-#      cua cac tool loopback (Madeira, TouchSynthesis).
-#   3) Tren socket lockdownd, moi goi tin = 4 byte do dai BIG-endian +
-#      plist XML (khac voi usbmuxd!). Gui QueryType truoc de kiem tra,
-#      roi ValidatePair (neu co file cu) / Pair / StartSession / GetValue.
-#   4) Pair: giong v2 (iOS hien ma 6 so trong Cai Dat > Che do nha phat
-#      trien > "Pair with signboot"). Luu PairRecord vao
-#      <HOME>/pairing.plist, quyen 0600. Lan sau dung lai file nay.
+#   - 10.7.0.1:62078 = lockdownd (cong chuan) — chi noi duoc qua duong ham.
 #
 # !!! CHUA TEST tren iPhone that — day la phan kho nhat va de vo nhat.
-# Neu QueryType tren 62078 van bi reset, nghia la lockdownd tren iOS 27
-# doi phien RPPairing pair-verify + duong ham TLS toi RSD truoc (luong
-# ma chuan dung), chu khong chap nhan QueryType tran nua.
-# Truong hop do v3 se BAO LOI THAT (in ro duong nao da thu + loi goc),
-# khong gia vo da ghep noi xong. Chi tinh la xong khi lockdownd tra
-# "Pair" thanh cong VA StartSession tra ve session co hieu luc.
+# Chi tinh la xong khi lockdownd tra "Pair" thanh cong VA StartSession
+# tra ve session co hieu luc. Loi se BAO LOI THAT, khong gia vo thanh cong.
 
 import os
 import plistlib
@@ -186,50 +173,27 @@ def _usbmux_connect_lockdown(usbmux_sock):
 
 def connect_lockdown():
     """Mo ket noi lockdownd, tra socket lockdownd (dung framing big-endian).
-    Thu 2 duong, theo thu tu:
-      1) usbmuxd Connect -> lockdownd 62078 (luong chuan libimobiledevice).
-      2) Noi thang TCP 10.7.0.1:62078 qua LocalDevVPN (duong loopback).
-    Duong nao duoc thi dung duong do, ghi log ro rang. Ca 2 deu loi thi
-    bao loi that kem loi goc cua tung duong, khong gia vo thanh cong."""
-    errors = []
-    # Duong 0 (v4): RPPairing + TLS toi RSD — duong dung tren iOS 27.
+    v7 — CHI DUONG RPPairing: Pair-Verify -> createListener -> TLS-PSK ->
+    CDTunnel -> RSD -> lockdownd (sb_rppairing.rppairing_lockdown).
+    DA XOA 2 duong cu (usbmuxd Connect, noi thang TCP 10.7.0.1:62078):
+    tren iOS 27 lockdownd khong chap nhan QueryType tren socket tran nua
+    (bi reset ngay, loi v2) — gui lockdownd tren socket tran la sai.
+    Luu y: sb_installer._connect_service van dung usbmuxd Connect / noi
+    thang TCP de mo cong DICH VU (AFC, InstallationProxy) sau StartService
+    — do la duong cu, chua duoc kiem chung tren iOS 27, neu loi se bao ro
+    o buoc cai dat chu khong phai o day."""
     try:
         from sb_rppairing import rppairing_lockdown
         return rppairing_lockdown()
     except Exception as e:
-        errors.append('RPPairing: %s' % e)
-        warn('RPPairing chua duoc: %s' % e)
-    # Duong 1: qua usbmuxd.
-    try:
-        mux = connect_usbmuxd()
-    except SignBootError as e:
-        errors.append("usbmuxd: %s" % e)
-        mux = None
-    if mux is not None:
-        try:
-            return _usbmux_connect_lockdown(mux)
-        except SignBootError as e:
-            errors.append("usbmuxd Connect: %s" % e)
-            try:
-                mux.close()
-            except Exception:
-                pass
-    # Duong 2: noi thang lockdownd qua LocalDevVPN.
-    log("Thu noi thang lockdownd %s:%d qua LocalDevVPN..." % (LOCKDOWN_HOST, LOCKDOWN_PORT))
-    try:
-        sock = socket.create_connection((LOCKDOWN_HOST, LOCKDOWN_PORT), timeout=15)
-        ok("Da noi thang lockdownd %s:%d" % (LOCKDOWN_HOST, LOCKDOWN_PORT))
-        return sock
-    except Exception as e:
-        errors.append("noi thang lockdownd: %s" % e)
         raise SignBootError(
-            "Khong mo duoc lockdownd — da thu ca 2 duong:\n"
-            "  - %s\n"
+            "Khong mo duoc lockdownd qua RPPairing (duong duy nhat o v7): %s\n"
             "Hay chac chan:\n"
             "  1) LocalDevVPN da bat Connect (doi hien Connected)\n"
             "  2) Dang dung Wi-Fi (khong dung 4G/5G)\n"
             "  3) a-Shell duoc cap quyen Local Network\n"
-            "  4) Che do nha phat trien (Developer Mode) da bat" % "\n  - ".join(errors))
+            "     (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell)\n"
+            "  4) Che do nha phat trien (Developer Mode) da bat va da Pair" % e)
 
 
 def load_pair_record():

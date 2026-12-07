@@ -58,6 +58,20 @@ def auth_tag(key, service_name, port):
     data = service_name.encode() + struct.pack(">H", port)
     return siphash24_bytes(key, data)
 
+
+def host_auth_tag(alt_irk, identifier):
+    """v7 — authTag DUNG cho host quang ba _remotepairing-pairable-host._tcp,
+    theo idevice peer_device.rs / rppair (tai lieu cong khai):
+    6 byte DAU cua SipHash-2-4(identifier, khoa la alt_irk 16 byte cua host),
+    DAO NGUOC thu tu, ma base64 de dua vao TXT record.
+    Tra chuoi base64 (vd 'AbCdEfGh'). alt_irk phai la alt_irk that se gui
+    cho may o M6 — neu dung khoa khac, may da ghep noi se khong nhan ra host."""
+    import base64
+    if len(alt_irk) != 16:
+        raise ValueError("alt_irk phai dai 16 byte")
+    raw = siphash24_bytes(alt_irk, identifier.encode())
+    return base64.b64encode(raw[:6][::-1]).decode()
+
 def _self_test():
     # Vector chuan SipHash-2-4, key 00..0f, msg rong -> 0x726fdb47dd0e0e31.
     key = bytes(range(16))
@@ -66,7 +80,15 @@ def _self_test():
     assert siphash24(key, b"\x00") == 0x74f839c593dc67fd  # vector chuan: fd 67 dc 93 c5 39 f8 74
     assert len(auth_tag(key, "SignBoot._remotepairing-pairable-host._tcp.local", 49153)) == 8
     assert auth_tag(key, "a", 1) != auth_tag(key, "a", 2)
-    print("sb_siphash self-test: vector chuan + authTag OK")
+    # v7: host_auth_tag — base64 cua 6 byte dau dao nguoc, xac dinh, doi
+    # alt_irk hoac identifier thi doi tag.
+    import base64
+    tag = host_auth_tag(key, "ABCDEFGH-1234-5678-90AB-CDEF12345678")
+    assert len(base64.b64decode(tag)) == 6
+    assert tag == host_auth_tag(key, "ABCDEFGH-1234-5678-90AB-CDEF12345678")
+    assert tag != host_auth_tag(bytes(range(15, -1, -1)), "ABCDEFGH-1234-5678-90AB-CDEF12345678")
+    assert tag != host_auth_tag(key, "ABCDEFGH-1234-5678-90AB-CDEF12345679")
+    print("sb_siphash self-test: vector chuan + authTag + host_auth_tag OK")
     return 0
 
 if __name__ == "__main__":

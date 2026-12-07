@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-# signboot 6.3.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 7.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
 #   python3 signboot.py --selftest     (tu test phan lam duoc offline)
 #   python3 signboot.py --help
+# Can: thu vien `cryptography` cua a-Shell (3.4.8) + quyen Local Network
+# cho a-Shell (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo).
 #
 # KHONG dung code/file cua bat ky du an nao khac. Chi dung lai cac giao thuc cong khai
 # (usbmux/lockdownd, Anisette v3, GSA SRP-6a, portal v1, zsign).
@@ -81,6 +83,18 @@ def selftest():
     obj = {"MessageType": "Pair", "ProtocolVersion": "2"}
     assert plist_decode(plist_encode(obj)) == obj
     print("  ✓ plist encode/decode OK")
+    # 4b) v7: cryptography (Ed25519/X25519/ChaCha) + mDNS unicast + keepalive + Pair-Setup
+    import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing
+    assert sb_cryptolib._self_test() == 0
+    print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) OK")
+    assert sb_mdns._self_test() == 0
+    print("  ✓ mDNS unicast v7: goi tin + 7 TXT + authTag base64 OK")
+    assert sb_keepalive._self_test() == 0
+    print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
+    assert sb_pairsetup._self_test() == 0
+    print("  ✓ Pair-Setup host: SRP + handshake + M1/M2 (socket ao) OK")
+    assert sb_rppairing._self_test() == 0
+    print("  ✓ RPPairing: X25519/HKDF/SRP/OPack OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -112,6 +126,7 @@ def main():
         print("signboot %s — cai %s (%s) lan dau, bang Apple ID cua chinh ban." % (SIGNBOOT_VERSION, TARGET_APP_NAME, TARGET_BUNDLE_ID))
         print("Dung: python3 signboot.py [--check | --selftest | --ipa <duong-dan-IPA>]")
         print("Can: iOS 27+, Wi-Fi, LocalDevVPN da Connect, a-Shell/a-Shell mini, Apple ID PHU.")
+        print("Va: a-Shell duoc cap quyen Local Network (Cai dat > Mang cuc bo).")
         return 0
     if "--selftest" in args:
         selftest()
@@ -119,6 +134,8 @@ def main():
 
     print("signboot %s — cai %s lan dau (chi 1 app nay, khong cai app khac)" % (SIGNBOOT_VERSION, TARGET_APP_NAME))
     print("CANH BAO: hay dung Apple ID PHU, khong dung Apple ID chinh.")
+    print("Can: a-Shell duoc cap quyen Local Network (Cai dat > Quyen rieng tu")
+    print("& Bao mat > Mang cuc bo > bat a-Shell) + LocalDevVPN da Connect.")
     print("Mat khau chi gui cho Apple, khong ghi log, khong gui cho server nao khac.")
     ipa_path = None
     if "--ipa" in args:
