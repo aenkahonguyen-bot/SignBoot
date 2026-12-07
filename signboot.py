@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 11.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 11.1.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v11.0: 4 CACH LAM CUA SIBOOT (chi hoc y tuong, code 100% cua minh):
 # (1) SRP DANG DUY NHAT — k=g384 ngay tu M2, dinh danh luon
 # "Pair-Setup", M3 chi thu 1 dang (siboot-single), du phong duy nhat
@@ -288,6 +288,21 @@ def selftest():
         print("  - Mock iPhone: BO QUA (sb_mockdevice.py chi co trong repo, khong ship trong goi cai)")
         sb_mockdevice = None
     if sb_mockdevice is not None:
+        # v11.1 — CHAN LECH PHIEN BAN mock/host (loi CI v11.0): ban
+        # v11.0 day len git THIEU sb_mockdevice.py nen repo chay mock
+        # v10.0 (k=g1) voi host v11.0 (k=g384) — M3 bi tu choi, mock
+        # bao nham "M4 proof khop dang KHONG dang nao". Kiem tra dang
+        # SRP mac dinh cua mock co khop host khong TRUOC khi chay test.
+        import inspect as _insp
+        _mock_k = _insp.signature(
+            sb_mockdevice._mock_srp_client).parameters["k_g_form"].default
+        _host_k = sb_pairsetup._make_session_ctx(None).get("k_form")
+        if _mock_k != _host_k:
+            raise AssertionError(
+                "Mock/Host LECH DANG SRP: mock mac dinh k=%r, host mac "
+                "dinh k=%r — up file sb_mockdevice.py CUNG PHIEN BAN "
+                "voi host len repo (khong duoc bo file nay khi day len "
+                "git)" % (_mock_k, _host_k))
         assert sb_mockdevice._self_test() == 0
         print("  ✓ Mock iPhone nghiem ngat v11.0 (CHI TRONG REPO, KHONG SHIP TRONG GOI CAI): full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang duy nhat khop ngay lan 1 (k=g384) + M3 dang padded/min-u/H(g)-g384 bi TU CHOI (test am) + dinh danh UUID khong bao gio duoc thu (chi doi k g384<->g1) + GHEP LAI 2 lan deu khop ngay lan dau + KHOI PHUC SAU KHI NGU (advertiser restart cung identity + listener tao lai cung cong + phien Pair giua chung van xong) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + TRON LUONG Pair-Setup -> Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType (MockRPPairingServer) + M5 dang host_pub van khop + M5 chu ky SAI thi CHI WARN + van luu file (hoi quy v9.7) + STALE PAIRING tu khoi phuc (file cu -> Broken pipe -> sao luu + xoa -> Pair-Setup moi -> tron luong toi QueryType) + M5 LA + STALE van tron luong toi QueryType + GHEP LAI SAU KHI HUY (2 lan Pair-Setup lien tiep, identity + ten host + PIN moi) + VPN TAT bao ro 'LocalDevVPN chua bat', KHONG xoa file + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test

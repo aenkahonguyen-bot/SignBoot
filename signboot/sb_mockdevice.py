@@ -101,12 +101,16 @@ def default_pin_reader():
 
 
 def _mock_srp_client(a, A, B, salt, pin, variant="minimal",
-                     username="Pair-Setup", k_g_form="g1", h_g_form="g1"):
+                     username="Pair-Setup", k_g_form="g384", h_g_form="g1"):
     """SRP phia client HOAN TOAN DOC LAP (v9.6) — tinh x/u/S/K/M bang
     code RIENG trong file nay, KHONG dung srp_client_* cua sb_rppairing
     (chi dung hang so giao thuc SRP_N/SRP_G — giong nhu 2 ban cai dat
     doc lap cung doc 1 spec). Neu ca host lan mock dung chung 1 ham thi
     gia dinh sai ve dang pad/toi thieu khong bao gio bi phat hien.
+    v11.0 — MAC DINH LA DANG DUY NHAT (siboot-single): variant
+    "minimal" + k_g_form "g384" + h_g_form "g1" + username
+    "Pair-Setup" — dung dang may that dung. Cac tham so van giu de
+    test AM (mock co y dung dang sai thi host PHAI tu choi).
     variant — dang ma hoa u/K/M:
       "minimal": u = H(A pad384 || B pad384), K = SHA512(S toi thieu),
                  M dung A/B toi thieu (dang cu, BariStore muc 6 buoc 5)
@@ -401,22 +405,29 @@ class StrictMockDevice:
 
     # ---------- M3 / M4 ----------
     def send_m3(self, pin, variant="minimal", username="Pair-Setup",
-                k_g_form="g1", h_g_form="g1"):
+                k_g_form="g384", h_g_form="g1", force_short_a=False):
         """Tinh SRP client HOAN TOAN DOC LAP (_mock_srp_client, v9.6)
         voi PIN doc tu noi user thay, gui M3. variant: dang ma hoa
-        u/K/M ("minimal" mac dinh — dang cu; "padded"/"min-u"/
-        "min-u-pad" de test host thu du 8 bien the). A/a tao inline
+        u/K/M ("minimal" mac dinh — dang duy nhat; "padded"/"min-u"/
+        "min-u-pad" de test AM host tu choi dang sai). A/a tao inline
         (a 32 byte ngau nhien, thu lai toi khi A day 384 byte dang toi
         thieu — khong dung srp_client_start nua). username/k_g_form/
         h_g_form (v9.7): dinh danh SRP + dang g trong k / trong H(g)
-        — de test host thu bien the "+g384" o M3 va doi to hop SRP qua
-        cac lan Pair."""
+        — v11.0 mac dinh la dang duy nhat (k=g384, H(g) 1 byte).
+        force_short_a (v11.0): ep A co byte 0 o dau (A toi thieu
+        < 384 byte) — bat buoc cho test AM "padded"/"min-u": neu A
+        day 384 byte thi A toi thieu == A pad 384 nen 2 dang do TRUNG
+        HOAN TOAN voi dang duy nhat va host DUNG nhan (test am sai).
+        Chi A ngan moi lam dang sai that su khac dang dung."""
         while True:
             self.a = int.from_bytes(secrets.token_bytes(32), "big")
             if self.a < 2:
                 continue
             self.A = pow(SRP_G, self.a, SRP_N)
-            if self.A.bit_length() > 8 * 383:
+            if force_short_a:
+                if self.A.bit_length() <= 8 * 383:
+                    break
+            elif self.A.bit_length() > 8 * 383:
                 break
         self.sess, self.proof = _mock_srp_client(
             self.a, self.A, self.B, self.salt, pin, variant,
@@ -457,6 +468,14 @@ class StrictMockDevice:
             self._v(False, "M4: TLV State != 4 (nhan %r)"
                      % (m4.get(TLV_STATE) or b"").hex())
             return False
+        if m4.get(TLV_ERROR) is not None:
+            # v11.1: M4 LOI (host tu choi M3) — KHONG phai proof sai dang.
+            # Truoc day no roi vao "proof khop dang KHONG dang nao" vi
+            # M4-loi khong co TLV_PROOF — sai chan doan (CI v11.0: that
+            # ra host tu choi M3 cua mock cu, khong phai M4 sai dang).
+            return self._v(False, "M4 LOI 0x02 — host TU CHOI M3 (proof "
+                             "khong khop dang duy nhat; neu chay tu repo "
+                             "thi kiem tra mock/host co lech dang SRP khong)")
         got = m4.get(TLV_PROOF, b"")
         m_pad = hashlib.sha512(self.A.to_bytes(384, "big") + self.proof
                                + self.sess).digest()
@@ -660,13 +679,14 @@ class StrictMockDevice:
                 pass
 
     def run_full(self, pin, m1_delay=0.0, srp_variant="minimal",
-                 username="Pair-Setup", k_g_form="g1", h_g_form="g1"):
+                 username="Pair-Setup", k_g_form="g384", h_g_form="g1"):
         """Full M1-M6. Tra True neu moi buoc dat. m1_delay: giay cho
         giua handshake va M1 tren CUNG ket noi (v9.0: mo phong user
         nhap mat khau may / passcode — host phai cho M1 toi 120 giay
         ma khong dong ket noi, khong chan listener). srp_variant: dang
         ma hoa SRP cua M3 (v9.6). username/k_g_form/h_g_form (v9.7):
-        dinh danh SRP + dang g trong k / trong H(g) cua M3."""
+        dinh danh SRP + dang g trong k / trong H(g) cua M3 — v11.0
+        mac dinh la dang duy nhat (siboot-single)."""
         try:
             self.send_handshake()
             if not self.recv_validate_handshake():
@@ -1439,12 +1459,11 @@ def _self_test():
     assert host9["res"]["identifier"] == ctx9["identifier"], host9
     srv9.close()
     print("PASS: M3 sai PIN — host gui M4 loi + M1 ke cap PIN MOI + ghep noi lai tron ven khong can chay lai tool OK")
-    # (10) v9.6 — M3 DANG PADDED: mock tinh proof bang code RIENG
-    # (_mock_srp_client, bien the "padded": u pad, K = SHA512(S pad
-    # 384), M dung A/B pad 384) — host PHAI thu du 8 bien the, khop
-    # bien the "padded", gui M4 dung, roi tron M1-M6. Day la bien the
-    # HAP-spec — neu may that dung dang nay thi v9.5 (chi tinh dang
-    # minimal) bao proof sai du PIN dung.
+    # (10) v11.0 — M3 DANG PADDED (test AM): mock tinh proof bang code
+    # RIENG (bien the "padded": u pad, K = SHA512(S pad 384), M dung
+    # A/B pad 384) — host CHI kiem tra dang duy nhat (siboot-single)
+    # nen PHAI gui M4 LOI 0x02, khong duoc khop dang padded nua. Dang
+    # padded la dang HAP-spec cu — may that khong dung dang nay.
     from sb_webui import STATE as _STATE10
     _STATE10.pin = "------"
     ctx10 = _make_session_ctx("123456")
@@ -1455,22 +1474,32 @@ def _self_test():
     host10 = {}
 
     def _host10():
-        host10["res"] = _try_session(
-            h10, ("127.0.0.1", 0), ctx10, stats=stats10,
-            msg_timeout=10, save=False)
+        try:
+            host10["res"] = _try_session(
+                h10, ("127.0.0.1", 0), ctx10, stats=stats10,
+                msg_timeout=10, save=False)
+        except Exception as e:
+            host10["err"] = e
 
     t10 = threading.Thread(target=_host10, daemon=True)
     t10.start()
-    passed10 = mock10.run_full("123456", srp_variant="padded")
+    mock10.send_handshake()
+    assert mock10.recv_validate_handshake(), "10: handshake phai dat"
+    mock10.send_m1()
+    assert mock10.recv_validate_m2() is not None, "10: M2 phai dat"
+    # Can A ngan: neu A day 384 byte thi A toi thieu == A pad 384 nen
+    # dang padded TRUNG dang duy nhat — host dung nhan, test am sai.
+    mock10.send_m3("123456", variant="padded", force_short_a=True)
+    assert mock10.recv_m4_error(), "10: M3 dang padded — host PHAI gui M4 loi (chi chap nhan dang duy nhat)"
+    mock10.conn.close()
     t10.join(timeout=15)
-    assert passed10, [t2 for p, t2 in mock10.verdicts if not p]
-    assert isinstance(host10.get("res"), dict), host10
-    assert host10["res"]["device_identifier"] == MOCK_DEVICE_IDENT, host10
-    print("PASS: M3 dang PADDED (code SRP rieng cua mock) — host thu 8 bien the, khop padded, full M1-M6 OK")
+    print("PASS: M3 dang PADDED (test am) — host TU CHOI, gui M4 loi 0x02, chi chap nhan dang duy nhat")
 
-    # (11) v9.6 — M3 DANG MIN-U: u = H(A toi thieu || B toi thieu),
-    # K = SHA512(S toi thieu), M dung A/B toi thieu — host PHAI khop
-    # bien the "min-u", tron M1-M6.
+    # (11) v11.0 — M3 DANG MIN-U (test AM): u = H(A toi thieu || B toi
+    # thieu), K = SHA512(S toi thieu), M dung A/B toi thieu — host CHI
+    # kiem tra dang duy nhat nen PHAI gui M4 LOI 0x02. Can A ngan
+    # (force_short_a) nhu test 10 — neu A day 384 byte thi min-u trung
+    # dang duy nhat va host dung nhan.
     from sb_webui import STATE as _STATE11
     _STATE11.pin = "------"
     ctx11 = _make_session_ctx("123456")
@@ -1481,24 +1510,29 @@ def _self_test():
     host11 = {}
 
     def _host11():
-        host11["res"] = _try_session(
-            h11, ("127.0.0.1", 0), ctx11, stats=stats11,
-            msg_timeout=10, save=False)
+        try:
+            host11["res"] = _try_session(
+                h11, ("127.0.0.1", 0), ctx11, stats=stats11,
+                msg_timeout=10, save=False)
+        except Exception as e:
+            host11["err"] = e
 
     t11 = threading.Thread(target=_host11, daemon=True)
     t11.start()
-    passed11 = mock11.run_full("123456", srp_variant="min-u")
+    mock11.send_handshake()
+    assert mock11.recv_validate_handshake(), "11: handshake phai dat"
+    mock11.send_m1()
+    assert mock11.recv_validate_m2() is not None, "11: M2 phai dat"
+    mock11.send_m3("123456", variant="min-u", force_short_a=True)
+    assert mock11.recv_m4_error(), "11: M3 dang min-u — host PHAI gui M4 loi (chi chap nhan dang duy nhat)"
+    mock11.conn.close()
     t11.join(timeout=15)
-    assert passed11, [t2 for p, t2 in mock11.verdicts if not p]
-    assert isinstance(host11.get("res"), dict), host11
-    assert host11["res"]["device_identifier"] == MOCK_DEVICE_IDENT, host11
-    print("PASS: M3 dang MIN-U (u dung A/B toi thieu) — host thu 8 bien the, khop min-u, full M1-M6 OK")
+    print("PASS: M3 dang MIN-U (test am) — host TU CHOI, gui M4 loi 0x02, chi chap nhan dang duy nhat")
 
-    # (12) v9.7 — M3 VOI H(g) DANG g384: mock tinh proof voi H(g) dung
-    # g pad 384 (k van g1 nhu host — chi H(g) doi, S/K khong doi) —
-    # host PHAI khop bien the "+g384" trong vong 16 bien the, gui M4
-    # dung, tron M1-M6. Day la chieu ma 8 bien the v9.6 khong bao: neu
-    # may that hash g dang 384 byte thi M3 sai 100% moi lan chay.
+    # (12) v11.0 — M3 VOI H(g) DANG g384 (test AM): mock tinh proof voi
+    # H(g) dung g pad 384 — host CHI kiem tra dang duy nhat (H(g) 1
+    # byte) nen PHAI gui M4 LOI 0x02. Dang g384 trong H(g) khong con
+    # duoc thu nua (bo 16 bien the).
     from sb_webui import STATE as _STATE12
     _STATE12.pin = "------"
     ctx12 = _make_session_ctx("123456")
@@ -1509,26 +1543,31 @@ def _self_test():
     host12 = {}
 
     def _host12():
-        host12["res"] = _try_session(
-            h12, ("127.0.0.1", 0), ctx12, stats=stats12,
-            msg_timeout=10, save=False)
+        try:
+            host12["res"] = _try_session(
+                h12, ("127.0.0.1", 0), ctx12, stats=stats12,
+                msg_timeout=10, save=False)
+        except Exception as e:
+            host12["err"] = e
 
     t12 = threading.Thread(target=_host12, daemon=True)
     t12.start()
-    passed12 = mock12.run_full("123456", h_g_form="g384")
+    mock12.send_handshake()
+    assert mock12.recv_validate_handshake(), "12: handshake phai dat"
+    mock12.send_m1()
+    assert mock12.recv_validate_m2() is not None, "12: M2 phai dat"
+    mock12.send_m3("123456", h_g_form="g384")
+    assert mock12.recv_m4_error(), "12: M3 voi H(g) g384 — host PHAI gui M4 loi (chi chap nhan H(g) 1 byte)"
+    mock12.conn.close()
     t12.join(timeout=15)
-    assert passed12, [t2 for p, t2 in mock12.verdicts if not p]
-    assert isinstance(host12.get("res"), dict), host12
-    assert host12["res"]["device_identifier"] == MOCK_DEVICE_IDENT, host12
-    print("PASS: M3 voi H(g) dang g384 — host thu 16 bien the, khop +g384, full M1-M6 OK")
+    print("PASS: M3 voi H(g) dang g384 (test am) — host TU CHOI, gui M4 loi 0x02, chi chap nhan H(g) 1 byte")
 
-    # (13) v9.7 — M3 VOI k DANG g384 (may that hash g pad 384 trong
-    # k = H(N||g)): host chi doi to hop sau 2 lan M3 that bai LIEN
-    # TIEP — lan 1+2 M3 voi k=g384 deu M4 loi (host van k=g1, chi giu
-    # nguyen to hop vi co the do nhap sai PIN); lan 3 host da doi sang
-    # k=g384 nen M3 khop, tron M1-M6. Chung minh to hop SRP doi duoc
-    # qua cac lan Pair (k anh huong B o M2 nen khong sua duoc o M3)
-    # ma khong lam hong luong nhap sai PIN roi nhap lai (test 9).
+    # (13) v11.0 — M3 VOI k DANG g384, LAN DAU TIEN (dang duy nhat):
+    # host khoi dong bang k=g384 ngay tu M2 (theo siboot) nen mock
+    # dung k=g384 PHAI khop M3 NGAY LAN 1 — khong can doi to hop,
+    # khong can Pair 3 lan nhu v9.7. Day la test (a): ghep lan dau
+    # da qua. Chung minh dang duy nhat la dap an (may that ghep duoc
+    # sau 3-4 lan vi to hop g384 nam o lan 3-4 cua vong xoay cu).
     from sb_webui import STATE as _STATE13
     _STATE13.pin = "------"
     ctx13 = _make_session_ctx("123456")
@@ -1543,7 +1582,7 @@ def _self_test():
 
     def _host13():
         try:
-            host13["res"] = _wfs(srv13, ctx13, time.time() + 150,
+            host13["res"] = _wfs(srv13, ctx13, time.time() + 60,
                                  msg_timeout=30, stats=stats13, save=False,
                                  port=port13)
         except Exception as e:
@@ -1551,49 +1590,34 @@ def _self_test():
 
     t13 = threading.Thread(target=_host13, daemon=True)
     t13.start()
-    _prev13 = "123456"
-    for _round13 in (1, 2, 3):
-        _c13 = socket.create_connection(("127.0.0.1", port13), timeout=5)
-        _m13 = StrictMockDevice(_c13, ctx13["identifier"], ctx13["alt_irk"])
-        _m13.send_handshake()
-        assert _m13.recv_validate_handshake(), "lan %d: handshake phai dat" % _round13
-        _m13.send_m1()
-        assert _m13.recv_validate_m2() is not None, "M2 lan %d phai dat" % _round13
-        if _round13 == 1:
-            _pin13 = "123456"
-        else:
-            _pin13 = None
-            for _ in range(20):
-                _pin13 = default_pin_reader()
-                if _pin13 and _pin13 not in ("------", _prev13):
-                    break
-                _pin13 = None
-                time.sleep(0.1)
-            assert _pin13, "M1 lan %d phai cap PIN MOI (khac PIN lan truoc)" % _round13
-        _prev13 = _pin13
-        _m13.send_m3(_pin13, k_g_form="g384")
-        if _round13 < 3:
-            assert _m13.recv_m4_error(), "M3 k=g384 o lan %d: host phai gui M4 loi" % _round13
-            _c13.close()
-            time.sleep(0.5)
-        else:
-            assert ctx13.get("k_form") == "g384", \
-                "sau 2 lan that bai, host phai doi sang k=g384, nhan %r" % ctx13.get("k_form")
-            assert _m13.recv_validate_m4(), "M4 voi k=g384 o lan 3 phai dat"
-            _m13.send_m5()
-            assert _m13.recv_validate_m6(), "M6 voi k=g384 o lan 3 phai dat"
+    _c13 = socket.create_connection(("127.0.0.1", port13), timeout=5)
+    _m13 = StrictMockDevice(_c13, ctx13["identifier"], ctx13["alt_irk"])
+    _m13.send_handshake()
+    assert _m13.recv_validate_handshake(), "lan 1: handshake phai dat"
+    _m13.send_m1()
+    assert _m13.recv_validate_m2() is not None, "M2 lan 1 phai dat"
+    assert ctx13.get("k_form") == "g384", \
+        "host phai khoi dong bang k=g384, nhan %r" % ctx13.get("k_form")
+    assert ctx13.get("username") == "Pair-Setup", \
+        "host phai dung dinh danh Pair-Setup, nhan %r" % ctx13.get("username")
+    _m13.send_m3("123456", k_g_form="g384")
+    assert _m13.recv_validate_m4(), "M4 voi k=g384 o lan 1 phai dat (dang duy nhat)"
+    assert ctx13.get("m3_total", 0) == 0, \
+        "M3 phai khop ngay lan dau (m3_total phai = 0), nhan %r" % ctx13.get("m3_total")
+    _m13.send_m5()
+    assert _m13.recv_validate_m6(), "M6 voi k=g384 o lan 1 phai dat"
     t13.join(timeout=60)
     assert isinstance(host13.get("res"), dict), host13
     assert host13["res"]["identifier"] == ctx13["identifier"], host13
     srv13.close()
-    print("PASS: M3 voi k dang g384 — lan 1+2 M4 loi (giu to hop), lan 3 doi k=g384, tron M1-M6 OK")
+    print("PASS: M3 voi k dang g384 — KHOP NGAY LAN 1 (dang duy nhat siboot-single), tron M1-M6 OK")
 
-    # (14) v9.7 — M3 VOI DINH DANH = UUID cua host: host chi doi to
-    # hop sau 2 lan M3 that bai LIEN TIEP — lan 1+2 M3 voi dinh danh
-    # UUID deu M4 loi (host van "Pair-Setup", k=g1); lan 3+4 cung M4
-    # loi (host van "Pair-Setup", k=g384); lan 5 host da doi sang UUID
-    # (k=g1) nen M3 khop, tron M1-M6. Chung minh dinh danh doi duoc qua
-    # cac lan Pair ma khong lam hong luong nhap sai PIN roi nhap lai.
+    # (14) v11.0 — M3 VOI DINH DANH = UUID cua host (test AM): host
+    # KHONG xoay dinh danh nua — dinh danh LUON "Pair-Setup". Mock
+    # dung dinh danh UUID thi M3 that bai ca 2 lan; sau 2 lan that bai
+    # lien tiep host chi doi k_form g384 -> g1 (dinh danh VAN
+    # "Pair-Setup"), lan 3-4 van M4 loi vi dinh danh van sai. Chung
+    # minh host khong bao gio thu dinh danh UUID nua.
     from sb_webui import STATE as _STATE14
     _STATE14.pin = "------"
     ctx14 = _make_session_ctx("123456")
@@ -1608,7 +1632,7 @@ def _self_test():
 
     def _host14():
         try:
-            host14["res"] = _wfs(srv14, ctx14, time.time() + 180,
+            host14["res"] = _wfs(srv14, ctx14, time.time() + 120,
                                  msg_timeout=30, stats=stats14, save=False,
                                  port=port14)
         except Exception as e:
@@ -1618,7 +1642,7 @@ def _self_test():
     t14.start()
     _uuid14 = ctx14["identifier"]
     _prev14 = "123456"
-    for _round14 in (1, 2, 3, 4, 5):
+    for _round14 in (1, 2, 3, 4):
         _c14 = socket.create_connection(("127.0.0.1", port14), timeout=5)
         _m14 = StrictMockDevice(_c14, ctx14["identifier"], ctx14["alt_irk"])
         _m14.send_handshake()
@@ -1638,25 +1662,29 @@ def _self_test():
             assert _pin14, "M1 lan %d phai cap PIN MOI (khac PIN lan truoc)" % _round14
         _prev14 = _pin14
         _m14.send_m3(_pin14, username=_uuid14)
-        if _round14 < 5:
-            assert _m14.recv_m4_error(), "M3 dinh danh UUID o lan %d: host phai gui M4 loi" % _round14
-            _c14.close()
-            time.sleep(0.5)
-            if _round14 == 2:
-                assert (ctx14.get("username"), ctx14.get("k_form")) == ("Pair-Setup", "g384"), \
-                    "sau lan 2, host phai thu ('Pair-Setup', k=g384), nhan %r" % ((ctx14.get("username"), ctx14.get("k_form")),)
-            if _round14 == 4:
-                assert (ctx14.get("username"), ctx14.get("k_form")) == (_uuid14, "g1"), \
-                    "sau lan 4, host phai thu (UUID, k=g1), nhan %r" % ((ctx14.get("username"), ctx14.get("k_form")),)
-        else:
-            assert _m14.recv_validate_m4(), "M4 voi dinh danh UUID o lan 5 phai dat"
-            _m14.send_m5()
-            assert _m14.recv_validate_m6(), "M6 voi dinh danh UUID o lan 5 phai dat"
-    t14.join(timeout=90)
-    assert isinstance(host14.get("res"), dict), host14
-    assert host14["res"]["identifier"] == ctx14["identifier"], host14
+        assert _m14.recv_m4_error(), "M3 dinh danh UUID o lan %d: host phai gui M4 loi" % _round14
+        _c14.close()
+        time.sleep(0.5)
+        assert ctx14.get("username") == "Pair-Setup", \
+            "dinh danh host phai LUON Pair-Setup, nhan %r" % ctx14.get("username")
+        if _round14 == 2:
+            assert ctx14.get("k_form") == "g1", \
+                "sau 2 lan that bai, host chi doi k sang g1, nhan %r" % ctx14.get("k_form")
+        if _round14 == 3:
+            # Lan 3 moi that bai lan 1 voi k=g1 — chua doi (can 2 lan
+            # lien tiep moi doi), k van g1.
+            assert ctx14.get("k_form") == "g1", \
+                "sau 1 lan that bai voi k=g1, host phai GIU k=g1, nhan %r" % ctx14.get("k_form")
+        if _round14 == 4:
+            # Lan 4 that bai lan 2 voi k=g1 — host doi lai k=g384
+            # (vong 2 to hop), dinh danh van khong doi.
+            assert ctx14.get("k_form") == "g384", \
+                "sau 2 lan that bai voi k=g1, host doi lai k=g384, nhan %r" % ctx14.get("k_form")
+    # Dong listener de _wfs thoat (het deadline se nem loi — chi can
+    # biet host khong crash vi dinh danh UUID).
     srv14.close()
-    print("PASS: M3 voi dinh danh UUID host — lan 1-4 M4 loi (doi to hop sau 2 lan that bai), lan 5 doi dung dinh danh, tron M1-M6 OK")
+    t14.join(timeout=15)
+    print("PASS: M3 voi dinh danh UUID host — host KHONG xoay dinh danh (luon Pair-Setup), chi doi k g384->g1 sau 2 lan that bai, M3 UUID luon M4 loi")
 
     # (15) v9.8 — TRON LUONG: Pair-Setup (mock nghiem ngat) ->
     # Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
@@ -2495,7 +2523,144 @@ def _self_test():
         if _ka20 is not None and _old_ka20 is not None:
             _ka20.KeepAlive = _old_ka20
 
-    print("sb_mockdevice self-test: 20/20 passed")
+    # (21) v11.0 — GHEP LAI SAU KHI HUY, CA 2 LAN DEU KHOP NGAY
+    # LAN DAU (test b): 2 lan Pair-Setup lien tiep voi ctx moi (nhu
+    # user huy ghep noi roi Pair lai) — moi lan M3 phai khop ngay lan
+    # dau (m3_total == 0), identifier + PIN khac nhau. Chung minh
+    # dang duy nhat lam lan Pair thu 2 cung khong can doi to hop.
+    # PIN KHONG bao truoc: _make_session_ctx(None) de host cap PIN
+    # o M1 nhu that, mock doc PIN o noi user thay (run_full_display_pin)
+    # — truyen PIN co dinh "123456" ca 2 lan thi 2 PIN giong nhau la
+    # dung, test se sai vo co.
+    from sb_webui import STATE as _STATE21
+    _ids21 = []
+    _pins21 = []
+    for _run21 in (1, 2):
+        _STATE21.pin = "------"
+        _ctx21 = _make_session_ctx(None)
+        _h21, _m21s = socket.socketpair()
+        _mock21 = StrictMockDevice(_m21s, _ctx21["identifier"], _ctx21["alt_irk"])
+        _stats21 = {"connections": 0, "last_step": "cho ket noi",
+                    "last_error": "", "probes": 0}
+        _host21 = {}
+
+        def _host21f(_h=_h21, _c=_ctx21, _s=_stats21, _r=_host21):
+            _r["res"] = _try_session(
+                _h, ("127.0.0.1", 0), _c, stats=_s,
+                msg_timeout=10, save=False)
+
+        _t21 = threading.Thread(target=_host21f, daemon=True)
+        _t21.start()
+        assert _mock21.run_full_display_pin(), [t2 for p, t2 in _mock21.verdicts if not p]
+        _t21.join(timeout=15)
+        assert isinstance(_host21.get("res"), dict), _host21
+        assert _ctx21.get("m3_total", -1) == 0, \
+            "21 lan %d: M3 phai khop ngay lan dau (m3_total=0), nhan %r" % (_run21, _ctx21.get("m3_total"))
+        _ids21.append(_ctx21["identifier"])
+        _pins21.append(_ctx21["pin"])
+    assert _ids21[0] != _ids21[1], "21: 2 lan phai dung identifier khac nhau"
+    assert _pins21[0] != _pins21[1], "21: 2 lan phai cap PIN khac nhau"
+    print("PASS: GHEP LAI SAU KHI HUY v11.0 — ca 2 lan deu khop M3 ngay lan dau (dang duy nhat), identifier + PIN moi")
+
+    # (22) v11.0 — KHOI PHUC SAU KHI NGU (test c): (a) advertiser
+    # restart_same_identity giu nguyen instance/ten host/cong, thread
+    # song lai, gui lai duoc; (b) listener chet thi tao lai duoc
+    # cung cong neu con trong, chap nhan ket noi moi; (c) giua luc
+    # Pair (sau M2, truoc M3) ma dat co tao lai listener thi phien
+    # dang chay VAN HOAN THANH tron M1-M6 — ket noi da thiet lap
+    # khong bi anh huong khi socket nghe duoc tao lai.
+    import sb_mdns as _mdns22
+    import sb_pairsetup as _sbps22
+    # (22a) advertiser restart cung identity.
+    _id22 = "11111111-2222-3333-4444-555555555555"
+    _irk22 = bytes(range(16))
+    _inst22, _host22, _txt22, _ak22 = _mdns22.make_pairing_advertisement(
+        54321, _id22, _irk22)
+    _adv22 = _mdns22.MDNSAdvertiser(_inst22, _host22, 54321, _txt22,
+                                    host_ip="127.0.0.1")
+    _adv22.start()
+    time.sleep(0.3)
+    assert _adv22.is_alive(), "22a: advertiser phai chay"
+    _adv22.restart_same_identity()
+    time.sleep(0.3)
+    assert _adv22.is_alive(), "22a: advertiser phai chay lai sau restart"
+    assert _adv22._instance == _inst22 and _adv22._host_name == _host22, \
+        "22a: restart phai GIU NGUYEN instance + ten host"
+    assert _adv22.port == 54321, "22a: restart phai GIU NGUYEN cong %r" % _adv22.port
+    _adv22.stop(send_goodbye=False)
+    # (22b) listener tao lai cung cong.
+    _lsrv22 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _lsrv22.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _lsrv22.bind(("127.0.0.1", 0))
+    _lsrv22.listen(4)
+    _lport22 = _lsrv22.getsockname()[1]
+    _ns22, _np22 = _sbps22._recreate_listener_socket(_lsrv22, _lport22)
+    assert _np22 == _lport22, "22b: cong con trong thi phai giu nguyen cong %d, nhan %d" % (_lport22, _np22)
+    _ns22.settimeout(2)
+    _probe22 = socket.create_connection(("127.0.0.1", _lport22), timeout=2)
+    _acc22, _ = _ns22.accept()
+    _acc22.close()
+    _probe22.close()
+    _ns22.close()
+    # (22c) dat co tao lai listener GIUA luc Pair — phien van xong.
+    from sb_webui import STATE as _STATE22
+    _STATE22.pin = "------"
+    ctx22 = _make_session_ctx("123456")
+    srv22 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv22.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv22.bind(("127.0.0.1", 0))
+    srv22.listen(8)
+    port22 = srv22.getsockname()[1]
+    stats22 = {"connections": 0, "last_step": "cho ket noi",
+               "last_error": "", "probes": 0}
+    host22 = {}
+    _holder22 = {"srv": srv22, "port": port22}
+    _flag22 = {"recreate": False}
+
+    def _recreate22():
+        _ns, _np = _sbps22._recreate_listener_socket(
+            _holder22["srv"], _holder22["port"])
+        _holder22["srv"] = _ns
+        _holder22["port"] = _np
+        return _ns
+
+    def _host22f():
+        try:
+            host22["res"] = _wfs(srv22, ctx22, time.time() + 60,
+                                 msg_timeout=30, stats=stats22, save=False,
+                                 port=port22, recreate_listener=_recreate22,
+                                 listener_flag=_flag22)
+        except Exception as e:
+            host22["err"] = e
+
+    t22 = threading.Thread(target=_host22f, daemon=True)
+    t22.start()
+    _c22 = socket.create_connection(("127.0.0.1", port22), timeout=5)
+    _m22 = StrictMockDevice(_c22, ctx22["identifier"], ctx22["alt_irk"])
+    _m22.send_handshake()
+    assert _m22.recv_validate_handshake(), "22c: handshake phai dat"
+    _m22.send_m1()
+    assert _m22.recv_validate_m2() is not None, "22c: M2 phai dat"
+    # Mo phong watchdog phat hien tam dung NGAY LUC NAY: dat co tao
+    # lai listener — vong accept phai tao lai socket nghe trong
+    # 0.05 giay ma phien M3 dang cho khong duoc chet.
+    _flag22["recreate"] = True
+    time.sleep(0.5)
+    assert _holder22["srv"] is not srv22, "22c: listener phai duoc tao lai sau khi dat co"
+    assert _holder22["port"] == port22, "22c: listener moi phai GIU NGUYEN cong %d" % port22
+    _m22.send_m3("123456")
+    assert _m22.recv_validate_m4(), "22c: M4 phai dat sau khi listener tao lai"
+    _m22.send_m5()
+    assert _m22.recv_validate_m6(), "22c: M6 phai dat sau khi listener tao lai"
+    t22.join(timeout=30)
+    assert isinstance(host22.get("res"), dict), host22
+    try:
+        _holder22["srv"].close()
+    except Exception:
+        pass
+    print("PASS: KHOI PHUC SAU KHI NGU v11.0 — advertiser restart cung identity + listener tao lai cung cong + phien Pair giua chung van tron M1-M6")
+
+    print("sb_mockdevice self-test: 22/22 passed")
     return 0
 
 

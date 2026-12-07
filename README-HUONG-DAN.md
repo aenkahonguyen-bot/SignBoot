@@ -1,3 +1,17 @@
+# v11.1 — Sửa lỗi CI: repo thiếu sb_mockdevice.py nên build fail (05:18, 2026-12-08)
+
+## Có gì mới trong v11.1 (2026-12-08) — Build GitHub Actions fail vì repo LỆCH PHIÊN BẢN mock/host
+
+- **NGUYÊN NHÂN GỐC (không phải lỗi toán SRP):** bản v11.0 đẩy lên git (commit 1ed97383) gồm 22 file — **THIẾU `signboot/sb_mockdevice.py`** (vì install.sh không tải mock nên tưởng không cần đẩy). Nhưng workflow trên GitHub (bản cũ v2, chạy `python3 signboot.py --selftest`) vẫn chạy test mock từ repo → repo chạy **mock v10.0 (mặc định k=g1) với host v11.0 (gửi B bằng k=g384, chỉ chấp nhận dạng siboot-single)**. Mock tính M3 bằng k=g1 → S khác host → host từ chối M3 → gửi M4-lỗi (State=4 + Error 0x02, KHÔNG có proof) → mock cũ đọc nhầm thành "M4: proof của host khớp dạng KHÔNG dạng nào". Bằng chứng: CI fail đúng dòng 1089 của mock v10.0 (dòng assert test 1), trong khi signboot.py dòng 291 đúng bản v11.0; chạy lại tại chỗ với mock v11.0 thì 22/22 đạt, kiểm tra toán SRP thuần 200/200 đạt — toán không sai, chỉ sai phiên bản file trên repo.
+- **SỬA:**
+  - **BẮT BUỘC khi đẩy v11.1 lên git: đẩy CẢ `signboot/sb_mockdevice.py` (23 file, không được bỏ file này).** Mock chỉ ở trong repo để CI chạy test, install.sh vẫn KHÔNG tải nó về máy khách, zip release vẫn loại nó — chỉ khác là file này phải có trong repo, cùng phiên bản với host.
+  - `sb_mockdevice.py` (`recv_validate_m4`): M4-lỗi giờ được nhận diện riêng — verdict "M4 LOI 0x02 — host TU CHOI M3", không còn báo nhầm thành "proof khớp dạng KHÔNG dạng nào" nữa.
+  - `signboot.py` (`--selftest`): thêm chốt chặn trước khi chạy test mock — so sánh dạng k mặc định của mock (`_mock_srp_client`, k_g_form) với dạng k mặc định của host (`_make_session_ctx`, k_form); lệch nhau thì dừng ngay với thông báo rõ "Mock/Host LỆCH DẠNG SRP — up file sb_mockdevice.py CÙNG PHIÊN BẢN với host lên repo", thay vì chạy test rồi fail khó hiểu ở M4.
+  - install.sh: ghi rõ mock PHẢI CÓ trong repo GitHub (cùng phiên bản với host) — chỉ không ship trong gói cài, không phải không đẩy lên git.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock 22/22 + `--diag` 25/25 + `--selftest` exit 0 + kiểm tra toán SRP thuần 200/200 + chốt chặn lệch phiên bản đã thử âm: đổi mock về k=g1 thì dừng ngay với thông báo rõ). Lần test tới trên máy thật vẫn như v11.0: xóa `Documents/.signboot`, chạy lệnh 1 dòng, bấm 1 nút "Bắt đầu ghép nối", sang Cài đặt bấm Pair, nhập mật khẩu máy rồi nhập PIN trên PiP — kỳ vọng ghép ngay lần 1.
+
+---
+
 # signboot 11.0 — Làm lại theo cách siboot (chỉ học ý tưởng, 100% code của mình) + lược bỏ đồ thừa + PiP nét
 
 ## Có gì mới trong v11.0 (2026-12-07) — 4 cách làm của siboot + gọn lại + PiP nét + 1 lần bấm là xong
