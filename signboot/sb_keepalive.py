@@ -25,6 +25,7 @@ import time
 from sb_common import HOME, log, ok, warn
 
 PIP_HTML_PATH = os.path.join(HOME, "keepalive.html")
+PIN_JSON_PATH = os.path.join(HOME, "pin.json")
 
 PIP_HTML = """<!DOCTYPE html>
 <html lang="vi"><head><meta charset="utf-8">
@@ -42,14 +43,29 @@ Bam nut duoi de bat Picture-in-Picture, roi chuyen sang Cai dat.</p>
 <button id="pip">Bat Picture-in-Picture</button>
 <p id="msg"></p>
 <script>
+var PIN = "__PIN__";  // Python chen ma PIN 6 so vao day truoc khi ghi file.
 var cv = document.getElementById('c'), cx = cv.getContext('2d');
 var v = document.getElementById('v');
-function draw(t){ cx.fillStyle = '#015C92'; cx.fillRect(0,0,320,180);
-  cx.fillStyle = '#fff'; cx.font = '28px sans-serif';
-  cx.fillText('SignBoot dang cho...', 20, 95);
-  cx.fillStyle = '#88CDF6';
-  cx.fillRect(20, 120, 280 * ((t/1000 % 5)/5), 12);
-  requestAnimationFrame(draw); }
+function drawPin(){
+  cx.fillStyle = '#015C92'; cx.fillRect(0,0,320,180);
+  cx.fillStyle = '#BCE6FF'; cx.font = 'bold 20px sans-serif';
+  cx.textAlign = 'center';
+  cx.fillText('MA PIN GHEP NOI', 160, 38);
+  cx.fillStyle = '#fff'; cx.font = 'bold 64px sans-serif';
+  cx.fillText(PIN, 160, 110);   // MA PIN la nhan vat chinh cua cua so PiP.
+  cx.fillStyle = '#88CDF6'; cx.font = '16px sans-serif';
+  cx.fillText('SignBoot dang cho...', 160, 150);
+  cx.fillStyle = '#2D82B5';
+  cx.fillRect(20, 162, 280 * ((Date.now()/1000 % 5)/5), 8); }
+function draw(){ drawPin(); requestAnimationFrame(draw); }
+// Cap nhat PIN neu Python viet lai pin.json (PIN tao lai): fetch file
+// local co the bi trinh duyet chan — PIN chen san trong HTML moi la
+// duong chinh, phan nay chi la them. Neu fetch loi thi giu PIN cu.
+setInterval(function(){
+  fetch('pin.json').then(function(r){ return r.json(); }).then(function(j){
+    if (j && j.pin && j.pin !== PIN) { PIN = j.pin; }
+  }).catch(function(){});
+}, 1000);
 requestAnimationFrame(draw);
 try { v.srcObject = cv.captureStream(30); v.play(); }
 catch(e){ document.getElementById('msg').textContent = 'Khong lay duoc stream: ' + e; }
@@ -64,11 +80,24 @@ document.getElementById('pip').onclick = async function(){
 """
 
 
-def write_pip_html(path=PIP_HTML_PATH):
-    """Ghi file keepalive.html de mo trong internalbrowser cua a-Shell.
+def write_pin_json(pin, path=PIN_JSON_PATH):
+    """Ghi file pin.json canh keepalive.html: {"pin": "123456"}.
+    Trang PiP doc lai moi 1 giay de cap nhat neu PIN tao lai.
     Tra duong dan file."""
+    import json
     with open(path, "w", encoding="utf-8") as f:
-        f.write(PIP_HTML)
+        json.dump({"pin": str(pin)}, f)
+    return path
+
+
+def write_pip_html(path=PIP_HTML_PATH, pin=None):
+    """Ghi file keepalive.html de mo trong internalbrowser cua a-Shell.
+    pin: ma PIN 6 so — duoc chen san vao HTML (bien PIN + ve to len
+    canvas) de cua so PiP hien luon ma, khong can quay ve a-Shell doc.
+    Tra duong dan file."""
+    html = PIP_HTML.replace("__PIN__", str(pin) if pin else "------")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
     return path
 
 
@@ -133,9 +162,14 @@ class KeepAlive:
             self._thread.join(timeout=3)
 
 
-def pip_instructions():
-    """In huong dan PiP bang tay (Python khong tu bat PiP duoc)."""
-    path = write_pip_html()
+def pip_instructions(pin=None):
+    """In huong dan PiP bang tay (Python khong tu bat PiP duoc).
+    pin: ma PIN 6 so — da duoc tao TRUOC khi ghi keepalive.html, nen
+    cua so PiP hien luon ma cho user doc khi dang o Cai dat."""
+    path = write_pip_html(pin=pin)
+    if pin:
+        write_pin_json(pin)
+        print("\n  >>> MA PIN GHEP NOI HIEN LUON TREN CUA SO PiP: %s" % pin)
     print("\n  --- GIU a-Shell SONG TRONG LUC O CAI DAT (PiP) ---")
     print("  Python khong tu bat duoc PiP, lam bang tay 1 lan nay:")
     print("  1) Trong a-Shell, mo file: %s" % path)
@@ -151,10 +185,19 @@ def pip_instructions():
 def _self_test():
     import tempfile
     # PiP HTML: co canvas + video + nut PiP, khong rong.
-    p = write_pip_html(os.path.join(tempfile.mkdtemp(), "keepalive.html"))
+    d = tempfile.mkdtemp()
+    p = write_pip_html(os.path.join(d, "keepalive.html"), pin="201899")
     html = open(p, encoding="utf-8").read()
     assert "<video" in html and "requestPictureInPicture" in html
     assert "captureStream" in html and "SignBoot" in html
+    # v7.1: PIN phai co san trong HTML, ve TO len canvas (>= 56px).
+    assert "201899" in html, "PIN khong co trong keepalive.html"
+    assert "bold 64px" in html, "co PIN tren canvas nho hon 56px"
+    assert "MA PIN GHEP NOI" in html
+    # pin.json: ghi + doc lai dung PIN.
+    import json
+    pj = write_pin_json("201899", os.path.join(d, "pin.json"))
+    assert json.load(open(pj, encoding="utf-8"))["pin"] == "201899"
     # Watchdog: advertiser gia chet -> restart_fn duoc goi trong <= 3 giay.
     class FakeAdv:
         def __init__(self):
@@ -182,7 +225,7 @@ def _self_test():
     ka2 = KeepAlive(fake2, interval=60)
     ka2.notify_returned()
     assert fake2.starts >= 10, "notify_returned khong burst"
-    print("sb_keepalive self-test: PiP HTML + watchdog 3s + burst khi quay ve OK")
+    print("sb_keepalive self-test: PiP HTML (PIN 64px) + pin.json + watchdog 3s + burst khi quay ve OK")
     return 0
 
 

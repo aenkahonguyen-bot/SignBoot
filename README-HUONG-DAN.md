@@ -1,4 +1,4 @@
-# signboot 7.0 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.1 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python, chỉ dùng thư viện chuẩn +
 thư viện `cryptography` có sẵn trong a-Shell),
@@ -7,6 +7,14 @@ iPhone đang chạy nó, ký bằng **Apple ID của chính bạn** (miễn phí
 Không cài app khác, không cài SideStore / LiveContainer / AltStore, không chèn tweak.
 Tự chủ hoàn toàn: tự ký Mach-O (CodeDirectory + CMS bằng openssl) và tự cài
 qua AFC / InstallationProxy — không cần zsign, không cần ESign / SideStore.
+
+## Có gì mới trong v7.1 (2026-12-07) — cửa sổ PiP hiện luôn mã PIN ghép nối
+
+- **PiP hiện mã PIN to trên màn hình:** video PiP lấy stream từ canvas, nên thứ gì vẽ lên canvas sẽ hiện trong cửa sổ nổi trên Cài đặt. v7.1 vẽ chữ "MA PIN GHEP NOI" nhỏ ở trên và 6 số PIN **cỡ 64px đậm, trắng trên nền xanh #015C92** ở giữa canvas 320×180 — mã PIN là nhân vật chính của cửa sổ PiP, đọc được ngay khi đang ở Cài đặt, **không cần quay về a-Shell để xem mã nữa**.
+- **Sửa lỗi thứ tự ở v7:** v7 tạo PIN sau khi đã ghi `keepalive.html`, nên trang PiP không bao giờ biết mã. v7.1 tạo PIN 6 số **trước tiên** trong `run_pair_setup_host()`, rồi mới ghi `keepalive.html` (PIN chen sẵn vào HTML) và `pin.json` cạnh đó.
+- **Cập nhật trực tiếp nếu PIN đổi:** trang PiP đọc lại `pin.json` mỗi 1 giây và vẽ lại canvas khi mã thay đổi. **Giới hạn thật:** đọc file local bằng `fetch` có thể bị trình duyệt nội bộ chặn — khi đó PIN chen sẵn trong HTML vẫn là đường chính, trang vẫn hiện đúng mã của lần chạy này.
+- **Luồng mới:** chạy tool → mở `keepalive.html` trong a-Shell, bấm nút PiP → sang Cài đặt > Developer Mode, bấm "Pair with signboot" → đọc mã PIN 6 số **trên cửa sổ PiP đang nổi** và nhập vào ô hỏi của Cài đặt.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline (PIN có trong HTML, cỡ chữ 64px, pin.json đọc lại đúng).
 
 ## Có gì mới trong v7 (2026-12-07) — unicast trick + PiP keepalive + cryptography
 
