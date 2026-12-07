@@ -143,6 +143,10 @@ class WebUIState:
         # "Da cho phep" tren trang (hoac het 300 giay cho).
         self.need_permission = True
         self._permission_event = threading.Event()
+        # v9.6: dem so lan trang fetch /api/ping toi duoc server qua IP
+        # Wi-Fi — de biet yeu cau mang cuc bo co toi that khong (neu
+        # dem = 0 thi fetch chua bao gio toi, popup khong the hien).
+        self.lan_ping_hits = 0
         self._appleid_event = threading.Event()
         self._twofa_event = threading.Event()
         self._p12_event = threading.Event()
@@ -238,6 +242,7 @@ class WebUIState:
                 "need_pair_confirm": self.need_pair_confirm,
                 "need_continue": self.need_continue,
                 "need_permission": self.need_permission,
+                "lan_pings": self.lan_ping_hits,  # v9.6: so lan fetch /api/ping toi duoc server qua IP Wi-Fi
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
                 "diag": self.diag_result,
@@ -443,7 +448,9 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <h1 style="font-size:19px">BƯỚC 0 — Cho phép mạng cục bộ</h1>
 <p class="note">SignBoot cần quyền <b>Mạng cục bộ</b> thì iPhone mới ghép nối được. Trang này vừa gửi 1 yêu cầu tới địa chỉ Wi-Fi của máy để iOS hiện popup xin quyền.</p>
 <p class="note" id="permstatus">Đang gửi yêu cầu mạng cục bộ…</p>
-<p class="note"><b>Nếu thấy popup “Cho phép 'a-Shell mini' tìm các thiết bị trên mạng cục bộ?” thì bấm <span style="color:#015C92">CHO PHÉP</span>.</b><br>Nếu không thấy popup: vào <b>Cài đặt &gt; Quyền riêng tư &amp; Bảo mật &gt; Mạng cục bộ &gt; bật a-Shell</b>, rồi quay lại đây bấm nút dưới.</p>
+<p class="note" id="lanstatus"></p>
+<p class="note"><b>Nếu thấy popup “Cho phép 'a-Shell mini' tìm các thiết bị trên mạng cục bộ?” thì bấm <span style="color:#015C92">CHO PHÉP</span>.</b></p>
+<p class="warn"><b>Chú ý — iOS chỉ hỏi 1 lần:</b> nếu trước đây bạn đã bấm <b>TỪ CHỐI</b> thì popup sẽ <b>KHÔNG bao giờ hiện lại nữa</b>, dù chạy tool bao nhiêu lần. Lúc đó phải bật tay: <b>Cài đặt &gt; Quyền riêng tư &amp; Bảo mật &gt; Mạng cục bộ &gt; bật a-Shell lên</b>, rồi quay lại đây bấm nút dưới.</p>
 <button id="permbtn" type="button">Đã cho phép — Bắt đầu ghép nối</button>
 </div>
 
@@ -653,6 +660,8 @@ show('ipacard',!!j.need_ipa);
 show('donecard',!!j.done);
 show('errcard',!!j.error);
 if(j.diag){document.getElementById('diag').textContent=j.diag;}
+var ls=document.getElementById('lanstatus');
+if(ls){ls.textContent=(typeof j.lan_pings==='number'&&j.lan_pings>0)?('Máy chủ đã nhận '+j.lan_pings+' yêu cầu mạng cục bộ qua Wi-Fi — yêu cầu đã tới được server, kiểm tra xem popup có hiện không.'):'Chưa nhận được yêu cầu mạng cục bộ nào qua Wi-Fi — nếu vẫn 0 thì kiểm tra Wi-Fi rồi tải lại trang.';}
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
 }).catch(function(){});}
@@ -833,6 +842,15 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/ping":
             # v9.4: tra loi cho fetch kich hoat quyen Mang cuc bo tu
             # trang (cross-origin 127.0.0.1 -> IP Wi-Fi, can CORS).
+            # v9.6: dem + ghi log moi lan fetch toi duoc — de biet yeu
+            # cau mang cuc bo co toi that khong (neu dem = 0 thi trang
+            # chua bao gio fetch toi duoc, popup khong the hien).
+            with STATE._lock:
+                STATE.lan_ping_hits += 1
+                _n = STATE.lan_ping_hits
+            _term_log("Web UI: nhan ping mang cuc bo tu %s (tong %d lan) "
+                      "— yeu cau qua IP Wi-Fi da toi server"
+                      % (self.client_address[0] if self.client_address else "?", _n))
             self._send_json({"ok": True}, cors=True)
         elif self.path == "/api/pairing-log":
             self._send_pairing_log()
@@ -1100,16 +1118,24 @@ def _self_test():
         # mo khoa cho luong chinh.
         assert "BƯỚC 0" in html and "Đã cho phép" in html
         assert "Cho phép mạng cục bộ" in html
+        # v9.6: canh bao iOS chi hoi 1 lan + dong trang thai lan_pings.
+        assert "chỉ hỏi 1 lần" in html and "TỪ CHỐI" in html, html[:2000]
+        assert 'id="lanstatus"' in html
         STATE.set_wifi_ip("192.168.1.4")
         with urllib.request.urlopen(url + "api/lan-url", timeout=5) as r:
             _lan = json.loads(r.read().decode("utf-8"))
         assert _lan["lan_url"] == "http://192.168.1.4:%d/" % port, _lan
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["lan_pings"] == 0
         req = urllib.request.Request(
             url + "api/ping", headers={"Origin": "http://127.0.0.1:%d" % port})
         with urllib.request.urlopen(req, timeout=5) as r:
             assert json.loads(r.read().decode("utf-8"))["ok"] is True
             assert r.headers.get("Access-Control-Allow-Origin") == "*", \
                 "api/ping phai co CORS de trang fetch cross-origin duoc"
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["lan_pings"] == 1, \
+                "api/ping phai tang bo dem lan_pings len 1"
         with urllib.request.urlopen(url + "api/status", timeout=5) as r:
             assert json.loads(r.read().decode("utf-8"))["need_permission"] is True
         req = urllib.request.Request(
@@ -1119,8 +1145,9 @@ def _self_test():
             assert json.loads(r.read().decode("utf-8"))["ok"] is True
         with urllib.request.urlopen(url + "api/status", timeout=5) as r:
             assert json.loads(r.read().decode("utf-8"))["need_permission"] is False
-        print("sb_webui self-test: the quyen Mang cuc bo + /api/lan-url + "
-              "/api/ping (CORS) + /api/permission-ok OK")
+        print("sb_webui self-test: the quyen Mang cuc bo + canh bao iOS chi "
+              "hoi 1 lan + /api/lan-url + /api/ping (CORS, dem lan_pings) + "
+              "/api/permission-ok OK")
         # auto_open: tat ca that bai -> None, khong raise.
         assert auto_open_url(
             url,

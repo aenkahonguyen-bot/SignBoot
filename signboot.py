@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 9.5.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 9.6.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -99,17 +99,23 @@ def check_localdev(host="10.7.0.1", rppairing_port=49152, lockdown_port=62078):
     return False
 
 
-def _trigger_local_network_prompt():
-    """v9.5: kich hoat popup quyen Mang cuc bo cho a-Shell.
+def _trigger_local_network_prompt(webui_port=None):
+    """v9.6: kich hoat popup quyen Mang cuc bo cho a-Shell — MANH HON.
     iOS chi hien popup "Cho phep 'a-Shell mini' tim cac thiet bi tren
-    mang cuc bo?" khi app THAT SU truy cap mang cuc bo. signboot
-    truoc day chi dung loopback (127.0.0.1, iOS mien quyen) + mDNS
-    multicast nen khong bao gio kich hoat duoc popup — dung cach
-    siboot chuan bi qua trinh duyet. Ham nay: gui 1 goi UDP toi
-    broadcast Wi-Fi:5353 + TCP connect toi IP Wi-Fi cua chinh may
-    (chi kich hoat, khong doi tra loi). Neu quyen da duoc cap/tu choi
-    tu truoc thi khong co popup nua — xem lai trong Cai dat > Quyen
-    rieng tu & Bao mat > Mang cuc bo > a-Shell."""
+    mang cuc bo?" khi app THAT SU tao luu luong mang cuc bo. v9.4/v9.5
+    that bai vi: (1) UDP broadcast toi .255:5353 bi Errno 13 trong
+    a-Shell nen gui khong di; (2) TCP connect toi (IP Wi-Fi, 49152) —
+    KHONG co gi nghe o 49152 truoc khi Pair-Setup mo listener nen
+    connect that bai, khong co luu luong that nao ca.
+    v9.6 lam 2 buoc THAT: (a) Bonjour browse that — query PTR
+    _services._dns-sd._udp.local toi IP Wi-Fi:5353 (unicast, duong
+    a-Shell gui duoc, v7.5) + lang nghe tra loi 2 giay; (b) TCP connect
+    toi (IP Wi-Fi, cong web UI) — web UI dang nghe o 0.0.0.0 nen day
+    la ket noi mang cuc bo THAT (khong phai loopback mien quyen).
+    Neu ca 2 deu khong tao duoc luu luong thi quyen co the da bi TU
+    CHOI tu truoc — iOS CHI HOI 1 LAN, khong bao gio hien popup lai,
+    phai bat tay trong Cai dat > Quyen rieng tu & Bao mat > Mang cuc
+    bo > bat a-Shell. Tra True neu it nhat 1 buoc tao duoc luu luong."""
     try:
         from sb_mdns import detect_wifi_ip
         ip = detect_wifi_ip()
@@ -117,22 +123,33 @@ def _trigger_local_network_prompt():
         ip = None
     if not ip:
         warn("Khong xac dinh duoc IP Wi-Fi — khong kich hoat duoc popup Mang cuc bo")
-        return
+        return False
+    ok_any = False
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        s.sendto(b"signboot-lan-trigger",
-                 (ip.rsplit(".", 1)[0] + ".255", 5353))
-        s.close()
-    except Exception:
-        pass
-    try:
-        s = socket.create_connection((ip, 49152), timeout=2)
-        s.close()
-    except Exception:
-        pass
-    log("Da gui yeu cau truy cap mang cuc bo toi %s — neu thay popup "
-        "'Cho phep a-Shell mini...' thi bam CHO PHEP" % ip)
+        from sb_mdns import browse_local_network
+        sent, got_reply = browse_local_network(timeout=2.0)
+        ok_any = sent > 0
+    except Exception as e:
+        warn("Browse mang cuc bo loi: %s" % e)
+    if webui_port:
+        try:
+            s = socket.create_connection((ip, int(webui_port)), timeout=2)
+            s.close()
+            ok_any = True
+            log("Da ket noi mang cuc bo toi %s:%d (web UI) — luu luong "
+                "that, iOS se hien popup neu chua hoi" % (ip, webui_port))
+        except Exception as e:
+            warn("Ket noi mang cuc bo toi %s:%d loi (%s) — web UI co the "
+                 "chua nghe o 0.0.0.0" % (ip, webui_port, e))
+    if ok_any:
+        log("Da gui yeu cau truy cap mang cuc bo toi %s — neu thay popup "
+            "'Cho phep a-Shell mini...' thi bam CHO PHEP" % ip)
+    else:
+        warn("Khong tao duoc luu luong mang cuc bo nao toi %s — neu khong "
+             "thay popup, quyen co the da bi TU CHOI tu truoc: iOS chi hoi "
+             "1 lan, mo Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo "
+             "> bat a-Shell roi chay lai" % ip)
+    return ok_any
 
 
 def _self_test_check_localdev():
@@ -237,7 +254,7 @@ def selftest():
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
     assert sb_webui._self_test() == 0
-    print("  ✓ Web UI v9.5: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo + /api/lan-url + /api/ping (CORS) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau OK")
+    print("  ✓ Web UI v9.6: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
@@ -245,14 +262,14 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v9.5: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 sai proof gui M4 loi + PIN moi o M1 ke + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
+    print("  ✓ Pair-Setup host v9.6: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 thu CA 8 bien the SRP (u/K/M pad/toi thieu, ghi ten bien the khop) + M3 sai proof gui M4 loi + PIN moi o M1 ke + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     import sb_mockdevice
     assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v9.5: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + --diag OK")
+    print("  ✓ Mock iPhone nghiem ngat v9.6: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + SRP client DOC LAP (_mock_srp_client, khong dung srp_client_*) + M3 dang padded/min-u (host thu 8 bien the) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -450,7 +467,7 @@ def main():
     check_only = "--check" in args
 
     if "--cli" in args:
-        # v9.5: kich hoat popup quyen Mang cuc bo + doi xac nhan truoc
+        # v9.6: kich hoat popup quyen Mang cuc bo + doi xac nhan truoc
         # khi ghep noi (luong terminal khong co trang web de bam nut).
         _trigger_local_network_prompt()
         print("Neu thay popup 'Cho phep a-Shell mini tim cac thiet bi tren")
@@ -476,6 +493,11 @@ def main():
               % (type(e).__name__, e))
         return _run_flow(ipa_path, check_only, None)
     _ui.set_step(0, "Đang chuẩn bị…")
+    # v9.6: kich hoat popup quyen Mang cuc bo TRUOC KHI mo trang web
+    # (browse Bonjour that + TCP toi web UI qua IP Wi-Fi) — de iOS hien
+    # popup luc a-Shell dang o truoc, truoc khi trang web mo len che
+    # man hinh. Trang web mo xong se fetch them 1 lan nua (/api/ping).
+    _trigger_local_network_prompt(_port)
     opened = auto_open_url(_url)
     print("Giao dien web: %s" % _url)
     if opened:
@@ -483,11 +505,11 @@ def main():
     else:
         print("Khong tu mo duoc trang web — mo bang tay: %s" % _url)
         print("  (trong a-Shell: internalbrowser %s)" % _url)
-    # v9.5: BUOC 0 — kich hoat popup quyen Mang cuc bo + doi user bam
-    # "Da cho phep" tren trang web (toi da 300 giay) TRUOC KHI ghep
-    # noi. Het gio thi canh bao roi chay tiep (quyen co the da duoc cap
-    # tu truoc; neu Pair that bai thi kiem tra Cai dat > Mang cuc bo).
-    _trigger_local_network_prompt()
+    # v9.6: BUOC 0 — doi user bam "Da cho phep" tren trang web (toi da
+    # 300 giay) TRUOC KHI ghep noi. Het gio thi canh bao roi chay tiep
+    # (quyen co the da duoc cap tu truoc; neu Pair that bai, kiem tra
+    # Cai dat > Mang cuc bo — iOS chi hoi 1 lan, neu da bam TU CHOI
+    # truoc day thi popup khong bao gio hien lai).
     try:
         if _ui.wait_permission(timeout=300):
             ok("Da cho phep Mang cuc bo — bat dau ghep noi")

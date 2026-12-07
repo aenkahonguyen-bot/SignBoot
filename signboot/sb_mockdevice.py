@@ -15,9 +15,15 @@
 #   - TU CHOI phan hoi handshake neu BAT KY truong nao khac dang BariStore
 #     muc 6 (ghi ro truong nao), va CHI gui M1 sau khi phan hoi hop le.
 #   - Kiem tra M2: State=2, salt 16 byte, B 384 byte DANG TOI THIEU.
-#   - Tinh SRP phia client DOC LAP (srp_client_* voi PIN doc tu noi user
-#     thay — web UI STATE.pin / pin.json — de chung minh PIN hien == PIN
-#     dung SRP), proof M1 dang toi thieu (BariStore muc 6 buoc 5).
+#   - Tinh SRP phia client HOAN TOAN DOC LAP (_mock_srp_client trong
+#     file nay, PIN doc tu noi user thay — web UI STATE.pin / pin.json
+#     — de chung minh PIN hien == PIN dung SRP), proof M1 dang toi
+#     thieu (BariStore muc 6 buoc 5). v9.6: KHONG dung srp_client_* cua
+#     sb_rppairing nua — mock dung chung code voi host thi gia dinh
+#     sai ve dang pad/toi thieu khong bao gio bi phat hien (dung bai
+#     hoc nhom SRP 2048-bit o v8.7). Mock co the gui M3 theo tung bien
+#     the (minimal/padded/min-u/min-u-pad) de test host thu du 8 bien
+#     the.
 #   - M4: chap nhan proof dang pad-A HOAC toi thieu-A, ghi lai dang nao
 #     khop (BariStore khong ghi chu gi them ve M4 — cho mo, khong doan).
 #   - M5: gui Info OPACK co BACK-REFERENCE (name tro ve model) nhu may
@@ -45,11 +51,8 @@ from sb_cryptolib import (chacha20_poly1305_decrypt,
                           ed25519_verify)
 from sb_opack import opack_decode
 from sb_pairsetup import (MAGIC, _accessory_x, _pad_nonce,
-                          _recv_envelope, _setup_cipher_key,
-                          _srp_server_proof)
-from sb_rppairing import (SRP_G, SRP_N, _min_bytes, _srp_k, hkdf_sha512,
-                          srp_client_proof, srp_client_session,
-                          srp_client_start, tlv_decode, tlv_encode,
+                          _recv_envelope, _setup_cipher_key)
+from sb_rppairing import (SRP_G, SRP_N, _min_bytes, tlv_decode, tlv_encode,
                           TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_IDENTIFIER,
                           TLV_INFO, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
                           TLV_SALT, TLV_SIGNATURE, TLV_STATE)
@@ -75,6 +78,51 @@ def default_pin_reader():
             return str(pin) if pin else None
     except Exception:
         return None
+
+
+def _mock_srp_client(a, A, B, salt, pin, variant="minimal",
+                     username="Pair-Setup"):
+    """SRP phia client HOAN TOAN DOC LAP (v9.6) — tinh x/u/S/K/M bang
+    code RIENG trong file nay, KHONG dung srp_client_* cua sb_rppairing
+    (chi dung hang so giao thuc SRP_N/SRP_G — giong nhu 2 ban cai dat
+    doc lap cung doc 1 spec). Neu ca host lan mock dung chung 1 ham thi
+    gia dinh sai ve dang pad/toi thieu khong bao gio bi phat hien.
+    variant — dang ma hoa u/K/M:
+      "minimal": u = H(A pad384 || B pad384), K = SHA512(S toi thieu),
+                 M dung A/B toi thieu (dang cu, BariStore muc 6 buoc 5)
+      "padded":  u = H(A pad384 || B pad384), K = SHA512(S pad 384),
+                 M dung A/B pad 384 (dang HAP-spec)
+      "min-u":   u = H(A toi thieu || B toi thieu), K = SHA512(S toi
+                 thieu), M dung A/B toi thieu
+      "min-u-pad": u = H(A toi thieu || B toi thieu), K = SHA512(S pad
+                 384), M dung A/B pad 384
+    Tra (session_key, proof_M). PIN dang chuoi 6 so ASCII (strip khoang
+    trang 2 dau, GIU so 0 o dau)."""
+    pin = str(pin).strip()
+    _k = int.from_bytes(hashlib.sha512(
+        SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(),
+        "big")
+    _inner = hashlib.sha512(username.encode() + b":" + pin.encode()).digest()
+    _x = int.from_bytes(hashlib.sha512(salt + _inner).digest(), "big")
+    if variant == "min-u" or variant == "min-u-pad":
+        _u = int.from_bytes(hashlib.sha512(
+            _min_bytes(A) + _min_bytes(B)).digest(), "big")
+    else:
+        _u = int.from_bytes(hashlib.sha512(
+            A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
+    _S = pow((B - _k * pow(SRP_G, _x, SRP_N)) % SRP_N, a + _u * _x, SRP_N)
+    if variant == "padded" or variant == "min-u-pad":
+        _K = hashlib.sha512(_S.to_bytes(384, "big")).digest()
+        _A_b, _B_b = A.to_bytes(384, "big"), B.to_bytes(384, "big")
+    else:
+        _K = hashlib.sha512(_min_bytes(_S)).digest()
+        _A_b, _B_b = _min_bytes(A), _min_bytes(B)
+    _h_n = hashlib.sha512(SRP_N.to_bytes(384, "big")).digest()
+    _h_g = hashlib.sha512(SRP_G.to_bytes(1, "big")).digest()
+    _h_xor = bytes(x ^ y for x, y in zip(_h_n, _h_g))
+    _h_u = hashlib.sha512(username.encode()).digest()
+    _M = hashlib.sha512(_h_xor + _h_u + salt + _A_b + _B_b + _K).digest()
+    return _K, _M
 
 
 def _mock_m5_info_opack(alt_irk):
@@ -320,19 +368,29 @@ class StrictMockDevice:
         return self.salt, self.B
 
     # ---------- M3 / M4 ----------
-    def send_m3(self, pin):
-        """Tinh SRP client doc lap voi PIN doc tu noi user thay, gui M3."""
-        self.A, self.a = srp_client_start()
-        self.sess = srp_client_session(self.a, self.A, self.B,
-                                       self.salt, pin)
-        self.proof = srp_client_proof(self.A, self.B, self.sess,
-                                      self.salt)
+    def send_m3(self, pin, variant="minimal"):
+        """Tinh SRP client HOAN TOAN DOC LAP (_mock_srp_client, v9.6)
+        voi PIN doc tu noi user thay, gui M3. variant: dang ma hoa
+        u/K/M ("minimal" mac dinh — dang cu; "padded"/"min-u"/
+        "min-u-pad" de test host thu du 8 bien the). A/a tao inline
+        (a 32 byte ngau nhien, thu lai toi khi A day 384 byte dang toi
+        thieu — khong dung srp_client_start nua)."""
+        while True:
+            self.a = int.from_bytes(secrets.token_bytes(32), "big")
+            if self.a < 2:
+                continue
+            self.A = pow(SRP_G, self.a, SRP_N)
+            if self.A.bit_length() > 8 * 383:
+                break
+        self.sess, self.proof = _mock_srp_client(
+            self.a, self.A, self.B, self.salt, pin, variant)
+        self.srp_variant = variant
         self._send_device_tlv(tlv_encode(
             [(TLV_STATE, b"\x03"),
              (TLV_PUBLIC_KEY, self.A.to_bytes(384, "big")),
              (TLV_PROOF, self.proof)]))
-        log("Mock: da gui M3 (A %d byte, proof %d byte)"
-            % (384, len(self.proof)))
+        log("Mock: da gui M3 (bien the SRP: %s, A %d byte, proof %d byte)"
+            % (variant, 384, len(self.proof)))
 
     def recv_validate_m4(self, seq=2):
         """Nhan M4, chap nhan proof dang pad-A HOAC toi thieu-A, ghi lai
@@ -506,10 +564,11 @@ class StrictMockDevice:
             except Exception:
                 pass
 
-    def run_full_display_pin(self):
+    def run_full_display_pin(self, srp_variant="minimal"):
         """Full M1-M6, PIN doc tu noi user thay (web/pin.json) sau M2 —
         dung duong PIN-o-M1 that cua v8.8 (host tu tao PIN o M1, khong
-        duoc bao truoc). Tra True neu moi buoc dat."""
+        duoc bao truoc). Tra True neu moi buoc dat. srp_variant: dang
+        ma hoa SRP cua M3 (v9.6)."""
         try:
             self.send_handshake()
             if not self.recv_validate_handshake():
@@ -528,7 +587,7 @@ class StrictMockDevice:
                     "PIN-o-M1: doc duoc PIN that o noi user thay sau M2")
             if pin is None:
                 return False
-            self.send_m3(pin)
+            self.send_m3(pin, srp_variant)
             if not self.recv_validate_m4():
                 return False
             self.send_m5()
@@ -539,11 +598,12 @@ class StrictMockDevice:
             except Exception:
                 pass
 
-    def run_full(self, pin, m1_delay=0.0):
+    def run_full(self, pin, m1_delay=0.0, srp_variant="minimal"):
         """Full M1-M6. Tra True neu moi buoc dat. m1_delay: giay cho
         giua handshake va M1 tren CUNG ket noi (v9.0: mo phong user
         nhap mat khau may / passcode — host phai cho M1 toi 120 giay
-        ma khong dong ket noi, khong chan listener)."""
+        ma khong dong ket noi, khong chan listener). srp_variant: dang
+        ma hoa SRP cua M3 (v9.6)."""
         try:
             self.send_handshake()
             if not self.recv_validate_handshake():
@@ -553,7 +613,7 @@ class StrictMockDevice:
             self.send_m1()
             if self.recv_validate_m2() is None:
                 return False
-            self.send_m3(pin)
+            self.send_m3(pin, srp_variant)
             if not self.recv_validate_m4():
                 return False
             self.send_m5()
@@ -992,7 +1052,61 @@ def _self_test():
     assert host9["res"]["identifier"] == ctx9["identifier"], host9
     srv9.close()
     print("PASS: M3 sai PIN — host gui M4 loi + M1 ke cap PIN MOI + ghep noi lai tron ven khong can chay lai tool OK")
-    print("sb_mockdevice self-test: 9/9 passed")
+    # (10) v9.6 — M3 DANG PADDED: mock tinh proof bang code RIENG
+    # (_mock_srp_client, bien the "padded": u pad, K = SHA512(S pad
+    # 384), M dung A/B pad 384) — host PHAI thu du 8 bien the, khop
+    # bien the "padded", gui M4 dung, roi tron M1-M6. Day la bien the
+    # HAP-spec — neu may that dung dang nay thi v9.5 (chi tinh dang
+    # minimal) bao proof sai du PIN dung.
+    from sb_webui import STATE as _STATE10
+    _STATE10.pin = "------"
+    ctx10 = _make_session_ctx("123456")
+    h10, m10s = socket.socketpair()
+    mock10 = StrictMockDevice(m10s, ctx10["identifier"], ctx10["alt_irk"])
+    stats10 = {"connections": 0, "last_step": "cho ket noi",
+               "last_error": "", "probes": 0}
+    host10 = {}
+
+    def _host10():
+        host10["res"] = _try_session(
+            h10, ("127.0.0.1", 0), ctx10, stats=stats10,
+            msg_timeout=10, save=False)
+
+    t10 = threading.Thread(target=_host10, daemon=True)
+    t10.start()
+    passed10 = mock10.run_full("123456", srp_variant="padded")
+    t10.join(timeout=15)
+    assert passed10, [t2 for p, t2 in mock10.verdicts if not p]
+    assert isinstance(host10.get("res"), dict), host10
+    assert host10["res"]["device_identifier"] == MOCK_DEVICE_IDENT, host10
+    print("PASS: M3 dang PADDED (code SRP rieng cua mock) — host thu 8 bien the, khop padded, full M1-M6 OK")
+
+    # (11) v9.6 — M3 DANG MIN-U: u = H(A toi thieu || B toi thieu),
+    # K = SHA512(S toi thieu), M dung A/B toi thieu — host PHAI khop
+    # bien the "min-u", tron M1-M6.
+    from sb_webui import STATE as _STATE11
+    _STATE11.pin = "------"
+    ctx11 = _make_session_ctx("123456")
+    h11, m11s = socket.socketpair()
+    mock11 = StrictMockDevice(m11s, ctx11["identifier"], ctx11["alt_irk"])
+    stats11 = {"connections": 0, "last_step": "cho ket noi",
+               "last_error": "", "probes": 0}
+    host11 = {}
+
+    def _host11():
+        host11["res"] = _try_session(
+            h11, ("127.0.0.1", 0), ctx11, stats=stats11,
+            msg_timeout=10, save=False)
+
+    t11 = threading.Thread(target=_host11, daemon=True)
+    t11.start()
+    passed11 = mock11.run_full("123456", srp_variant="min-u")
+    t11.join(timeout=15)
+    assert passed11, [t2 for p, t2 in mock11.verdicts if not p]
+    assert isinstance(host11.get("res"), dict), host11
+    assert host11["res"]["device_identifier"] == MOCK_DEVICE_IDENT, host11
+    print("PASS: M3 dang MIN-U (u dung A/B toi thieu) — host thu 8 bien the, khop min-u, full M1-M6 OK")
+    print("sb_mockdevice self-test: 11/11 passed")
     return 0
 
 

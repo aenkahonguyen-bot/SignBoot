@@ -100,6 +100,74 @@ def detect_wifi_ip():
     return None
 
 
+def browse_local_network(timeout=2.0):
+    """v9.6 — BONJOUR BROWSE THAT de kich hoat popup quyen Mang cuc bo.
+    Gui 1 query PTR cho _services._dns-sd._udp.local (danh sach dich
+    vu tren mang) toi IP Wi-Fi cua chinh may:5353 bang UNICAST (duong
+    a-Shell gui duoc, da chung minh o v7.5), thu them multicast
+    224.0.0.251:5353 + broadcast subnet (best-effort), roi LANG NGHE
+    toi `timeout` giay de nhan bat ky tra loi nao (browse that, khong
+    phai gui roi bo). Day la luu luong mang cuc bo THAT — iOS hien
+    popup xin quyen cho app khi app truy cap mang cuc bo kieu nay.
+    Tra (so_dia_chi_gui_duoc, co_tra_loi). Khong bao gio nem loi.
+    Tai sao v9.4/v9.5 that bai: (a) UDP broadcast toi .255:5353 bi
+    Errno 13 trong a-Shell nen gui khong di; (b) TCP connect toi (IP
+    Wi-Fi, 49152) — KHONG co gi nghe o 49152 truoc khi Pair-Setup mo
+    listener nen connect that bai, khong co luu luong that nao ca.
+    Neu ca browse lan TCP toi web UI deu khong tao duoc luu luong thi
+    quyen co the da bi TU CHOI tu truoc — iOS chi hoi 1 lan, phai bat
+    tay trong Cai dat > Mang cuc bo > a-Shell (xem signboot.py)."""
+    ip = detect_wifi_ip()
+    if not ip:
+        warn("Browse mang cuc bo: khong xac dinh duoc IP Wi-Fi")
+        return 0, False
+    q = struct.pack(">HHHHHH", 0x0000, 0x0000, 1, 0, 0, 0)
+    q += _encode_name("_services._dns-sd._udp.local") + struct.pack(">HH", 12, 1)
+    dests = [(ip, MDNS_PORT), ("224.0.0.251", MDNS_PORT)]
+    try:
+        bc = subnet_broadcast(ip)
+        if bc and bc != ip:
+            dests.append((bc, MDNS_PORT))
+    except Exception:
+        pass
+    sent = 0
+    got_reply = False
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except Exception:
+            pass
+        s.settimeout(0.2)
+        for dest in dests:
+            try:
+                s.sendto(q, dest)
+                sent += 1
+            except Exception as e:
+                log("Browse mang cuc bo: gui query toi %s:%d loi (%s) — "
+                    "bo qua duong nay" % (dest[0], dest[1], e))
+        deadline = time.time() + max(0.5, timeout)
+        while time.time() < deadline:
+            try:
+                data, addr = s.recvfrom(4096)
+                if data:
+                    got_reply = True
+                    log("Browse mang cuc bo: nhan tra loi %d byte tu %s "
+                        "(co thiet bi/dich vu tren mang cuc bo)" % (len(data), addr[0]))
+                    break
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        s.close()
+    except Exception as e:
+        warn("Browse mang cuc bo loi: %s" % e)
+    log("Browse mang cuc bo: gui query toi %d/%d dia chi, %s tra loi "
+        "(IP Wi-Fi %s)" % (sent, len(dests),
+                           "co" if got_reply else "khong co", ip))
+    return sent, got_reply
+
+
 def subnet_broadcast(ip):
     """Dia chi broadcast cua subnet chua IP Wi-Fi. Co gang doc netmask that
     qua getifaddrs (ctypes); khong doc duoc thi gia dinh /24 va GHI RO

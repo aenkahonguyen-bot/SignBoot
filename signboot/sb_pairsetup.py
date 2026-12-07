@@ -1,4 +1,38 @@
-# sb_pairsetup.py — signboot v9.5: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v9.6: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v9.6 (2026-12-07) — M3 VAN BAO "Connection was invalidated" + POPUP
+#   MANG CUC BO KHONG BAO GIO HIEN (test that v9.5, IMG_6130, 20:15):
+#   PiP hien PIN 280725, o nhap PIN hien, nhap PIN xong iOS van bao
+#   "Khong the ghep doi voi 'SignBoot' — Internal logic error:
+#   Connection was invalidated" (giong het v9.4, da thu may lan).
+#   (1) PROOF M3 — NGHI PHAM CHINH BAY GIO: host tinh proof M3 bang
+#       1 dang ma hoa duy nhat (u = H(A pad384 || B pad384),
+#       K = SHA512(S toi thieu), M = H(..., A toi thieu, B toi thieu,
+#       K)) theo BariStore muc 6 — nhung HAP spec / may that co the
+#       dung dang KHAC (A/B/K pad 384, hoac u dung A/B toi thieu).
+#       Mock dung CHUNG code srp_client_* nen gia dinh sai khong bao
+#       gio bi phat hien (dung bai hoc nhom SRP 2048-bit o v8.7).
+#       v9.6: host THU CA 8 TO HOP (u pad/min x K pad/min x M pad/min)
+#       o local — khong can them vong di lai voi may — bien the nao
+#       khop thi dung session_key cua bien the do di tiep (M4/M5/M6),
+#       ghi ro ten bien the vao log (1 dong). Mock gio tinh SRP bang
+#       code RIENG trong sb_mockdevice (_mock_srp_client, khong dung
+#       srp_client_* nua) va co the gui M3 theo tung bien the de test.
+#   (2) POPUP MANG CUC BO KHONG BAO GIO HIEN: kich hoat v9.4/v9.5
+#       that bai vi (a) UDP broadcast toi .255:5353 bi Errno 13 trong
+#       a-Shell nen gui khong di; (b) TCP connect toi (IP Wi-Fi, 49152)
+#       — KHONG co gi nghe o 49152 truoc khi Pair-Setup mo listener
+#       nen connect that bai, khong co luu luong mang cuc bo that nao.
+#       v9.6: browse Bonjour THAT (query PTR _services._dns-sd._udp.
+#       local toi IP Wi-Fi:5353 unicast + lang nghe tra loi 2 giay) +
+#       TCP connect toi (IP Wi-Fi, cong web UI — web UI dang nghe o
+#       0.0.0.0) TRUOC KHI mo trang web. Trang web hien them canh bao:
+#       iOS CHI HOI 1 LAN — neu truoc day da bam TU CHOI thi popup
+#       KHONG bao gio hien lai, phai bat tay trong Cai dat > Mang cuc
+#       bo > a-Shell; server dem so lan trang fetch /api/ping toi
+#       duoc va hien len trang de biet yeu cau co toi that khong.
+#   THANH THAT: v9.6 CHUA TEST tren iPhone that — chi kiem tra offline
+#   (mock nghiem ngat + --diag + frame that "AAEABgEB"/"czrEP8").
 #
 # v9.5 (2026-12-07) — O NHAP PIN DA HIEN, NHAP PIN XONG BAO "Connection
 #   was invalidated" (test that v9.4, IMG_6128, 20:01): PiP hien PIN
@@ -544,6 +578,83 @@ def _srp_server_proof(A, B, session_key, salt, username=USERNAME):
                               + _min_bytes(B) + session_key).digest()
     m_server = hashlib.sha512(A.to_bytes(384, "big") + m_client + session_key).digest()
     return m_client, m_server
+
+
+# v9.6 — THU CA 8 BIEN THE DANG MA HOA SRP KHI KIEM TRA PROOF M3.
+# Ly do (test that v9.5, IMG_6130): nhap PIN dung xong may van bao
+# "Connection was invalidated" — proof M3 cua may co the dung dang ma
+# hoa KHAC voi dang duy nhat host tinh truoc day (u/K/A/B pad 384 hay
+# toi thieu). HAP spec / cac ban cai dat khac nhau ve cho nay: u =
+# H(A||B) co the dung A/B pad 384 (dang truyen tren day, co dinh 384
+# byte) hoac dang toi thieu; K = SHA512(S) co the dung S pad 384 hoac
+# toi thieu; M co the dung A/B pad hoac toi thieu. Host chi can thu 8
+# to hop o local (S chi phu thuoc u nen chi tinh 2 lan, K/M la SHA512
+# re) — khong can them vong di lai voi may, khong can doan truoc dang
+# nao dung. Bien the nao khop thi dung session_key cua bien the do
+# cho M4/M5/M6 (K khac nhau theo bien the).
+_SRP_M3_VARIANTS = (
+    # (ten, u_mode, k_mode, m_mode) — "pad" = 384 byte, "min" = toi thieu.
+    ("minimal", "pad", "min", "min"),   # dang cu (BariStore muc 6 buoc 5)
+    ("padded", "pad", "pad", "pad"),    # dang HAP-spec (A/B/K pad 384)
+    ("padK-minM", "pad", "pad", "min"),
+    ("minK-padM", "pad", "min", "pad"),
+    ("min-u", "min", "min", "min"),
+    ("min-u-pad", "min", "pad", "pad"),
+    ("min-u-padK-minM", "min", "pad", "min"),
+    ("min-u-minK-padM", "min", "min", "pad"),
+)
+
+
+def _srp_verify_m3(b, A, B, salt, pin, v, proof_client, username=USERNAME):
+    """Kiem tra proof M3 cua may bang CA 8 bien the dang ma hoa SRP.
+    Tra (session_key, m_server, ten_bien_the, da_thu) neu 1 bien the
+    khop; (None, None, None, da_thu) neu khong bien the nao khop.
+    da_thu: [(ten, 4 byte dau cua proof tinh duoc)] — de log phan biet
+    "PIN sai" (khong bien the nao gan khop) voi "toan hoc lech" (1 bien
+    the gan khop). m_server = H(A pad384 || M_client || K) theo chuan
+    HAP (A trong M4 luon pad — mock chap nhan ca 2 dang nen khong anh
+    huong). PIN chi dung o day dang chuoi 6 so ASCII (strip khoang
+    trang 2 dau, GIU so 0 o dau — "012345" van la "012345")."""
+    if A % SRP_N == 0:
+        raise SignBootError("SRP: A cua may = 0 mod N — tu choi")
+    pin = str(pin).strip()
+    k = _srp_k()
+    from sb_rppairing import _min_bytes
+    h_n = hashlib.sha512(SRP_N.to_bytes(384, "big")).digest()
+    h_g = hashlib.sha512(SRP_G.to_bytes(1, "big")).digest()
+    h_xor = bytes(a ^ c for a, c in zip(h_n, h_g))
+    h_u = hashlib.sha512(username.encode()).digest()
+    _S_cache = {}
+    tried = []
+    for _name, _u_mode, _k_mode, _m_mode in _SRP_M3_VARIANTS:
+        if _u_mode == "min":
+            u = int.from_bytes(hashlib.sha512(
+                _min_bytes(A) + _min_bytes(B)).digest(), "big")
+        else:
+            u = int.from_bytes(hashlib.sha512(
+                A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(),
+                "big")
+        if _u_mode not in _S_cache:
+            _S_cache[_u_mode] = pow((A * pow(v, u, SRP_N)) % SRP_N, b, SRP_N)
+        S = _S_cache[_u_mode]
+        if _k_mode == "pad":
+            session_key = hashlib.sha512(S.to_bytes(384, "big")).digest()
+        else:
+            session_key = hashlib.sha512(_min_bytes(S)).digest()
+        if _m_mode == "pad":
+            m_client = hashlib.sha512(
+                h_xor + h_u + salt + A.to_bytes(384, "big")
+                + B.to_bytes(384, "big") + session_key).digest()
+        else:
+            m_client = hashlib.sha512(
+                h_xor + h_u + salt + _min_bytes(A) + _min_bytes(B)
+                + session_key).digest()
+        tried.append((_name, m_client[:4].hex()))
+        if m_client == proof_client:
+            m_server = hashlib.sha512(
+                A.to_bytes(384, "big") + m_client + session_key).digest()
+            return session_key, m_server, _name, tried
+    return None, None, None, tried
 
 
 def _setup_cipher_key(session_key):
@@ -1290,23 +1401,28 @@ def _continue_from_m3(conn, ctx, m3_tlv, conn_no, stats=None):
                             "(khoa TLV: %s)" % sorted(m3.keys()))
     A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
     proof_client = m3[TLV_PROOF]
-    session_key, _u = _srp_server_session(b, A, B, salt, pin, v)
-    m_client, m_server = _srp_server_proof(A, B, session_key, salt)
-    if proof_client != m_client:
+    # v9.6: THU CA 8 BIEN THE dang ma hoa SRP (u/K/M pad hay toi thieu)
+    # — bien the nao khop thi dung session_key cua bien the do di tiep
+    # (M4/M5/M6). Khong con chi tinh 1 dang roi bao sai nua.
+    session_key, m_server, _variant, _tried = _srp_verify_m3(
+        b, A, B, salt, pin, v, proof_client)
+    if session_key is None:
         # v9.5: proof sai KHONG dong im lang nua (may chi thay ket noi
         # chet -> bao "Connection was invalidated"). Gui M4 dang loi
         # (State=4 + TLV_ERROR 0x02) dung khung long nhu M4 thuong, ghi
-        # 1 dong ly do (so byte A/proof + 4 byte dau cua proof tinh
-        # duoc/nhan duoc de phan biet "PIN sai" voi "toan hoc SRP lech"),
-        # danh dau pin_wrong, dua stage ve awaiting_m1 — user bam Pair
-        # lai thi M1 ke cap PIN MOI, thu lai khong can chay lai tool.
-        # Proof la hash, khong phai PIN — ghi 4 byte dau khong lo mat khau.
-        warn("Pair-Setup M3: proof cua may khong khop (A %d byte, proof "
-             "nhan %d byte, proof tinh %s... / nhan %s...) — PIN nhap sai "
-             "hoac toan hoc SRP lech phia may; gui M4 loi, cho M1 moi "
-             "cap PIN moi"
+        # 1 dong ly do (so byte A/proof + 4 byte dau cua proof nhan duoc
+        # + 4 byte dau cua tung bien the da thu — de phan biet "PIN sai"
+        # voi "toan hoc SRP lech"), danh dau pin_wrong, dua stage ve
+        # awaiting_m1 — user bam Pair lai thi M1 ke cap PIN MOI, thu
+        # lai khong can chay lai tool. Proof la hash, khong phai PIN —
+        # ghi 4 byte dau khong lo mat khau.
+        warn("Pair-Setup M3: proof cua may khong khop VOI CA 8 BIEN THE "
+             "SRP (A %d byte, proof nhan %d byte %s...) — PIN nhap sai "
+             "hoac may dung dang ma hoa thu 9 chua biet; da thu: %s; "
+             "gui M4 loi, cho M1 moi cap PIN moi"
              % (len(m3[TLV_PUBLIC_KEY]), len(proof_client),
-                m_client[:4].hex(), proof_client[:4].hex()))
+                proof_client[:4].hex(),
+                ", ".join("%s:%s" % (n, p) for n, p in _tried)))
         try:
             _send_pairing_tlv(conn, tlv_encode(
                 [(TLV_STATE, b"\x04"), (TLV_ERROR, b"\x02")]))
@@ -1325,8 +1441,9 @@ def _continue_from_m3(conn, ctx, m3_tlv, conn_no, stats=None):
         if stats is not None:
             stats["last_error"] = "M3 proof sai — da gui M4 loi, cho M1 moi"
         return None
-    ok("SRP M3 dung — PIN dung (A %d byte, proof %d byte)"
-       % (len(m3[TLV_PUBLIC_KEY]), len(proof_client)))
+    ok("SRP M3 dung — PIN dung (bien the SRP khop: %s; A %d byte, "
+       "proof %d byte)" % (_variant, len(m3[TLV_PUBLIC_KEY]),
+                           len(proof_client)))
     if _lk is not None:
         _lk.acquire()
     try:
@@ -1425,7 +1542,7 @@ def _continue_from_m5(conn, ctx, m5_tlv, conn_no, stats=None):
                "ed_private_pem_b64": None,
                "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                "psk_b64": None, "shared_secret_b64": None,
-               "source": "signboot-pair-setup-host-v9.5"}
+               "source": "signboot-pair-setup-host-v9.6"}
     if _lk is not None:
         _lk.acquire()
     try:
@@ -1878,7 +1995,7 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
     log("Log goi tin Pair-Setup ghi vao file: %s — tai ve o web UI nut "
         "'Tai log ghep noi' (file song ca khi tool tat, khong can copy "
         "log tren man hinh)" % pairing_log_path())
-    log("Pair-Setup host mode v9.5 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v9.6 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI se hien tren PiP/web SAU KHI may gui M1")
     print("  (PiP luc dau chi hien 'DANG CHO...' — dung nhu siboot.)")
     # v8.8: dang PIN cho "------" de web/PiP hien trang thai cho, khong
@@ -2007,6 +2124,24 @@ def _self_test():
     assert len(_smin) < 384 or _S.bit_length() > 8 * 383, "S toi thieu phai ngan hon 384 byte tru khi S that lon"
     m_c, m_s = _srp_server_proof(A, B, sess_s, salt)
     assert srp_client_proof(A, B, sess_c, salt) == m_c
+    # v9.6 — THU 8 BIEN THE M3: mock tinh proof bang code RIENG
+    # (_mock_srp_client, khong dung srp_client_*) theo tung bien the;
+    # host PHAI xac minh duoc ca 4 bien the chinh (minimal/padded/
+    # min-u/min-u-pad) va session_key 2 ben phai giong nhau (K cua
+    # bien the khop moi dung cho M4/M5/M6). PIN sai thi khong bien the
+    # nao khop.
+    from sb_mockdevice import _mock_srp_client as _mock_srp
+    for _var in ("minimal", "padded", "min-u", "min-u-pad"):
+        _k_mock, _proof_mock = _mock_srp(a, A, B, salt, pin, _var)
+        _sk, _ms, _vn, _tr = _srp_verify_m3(b, A, B, salt, pin, v, _proof_mock)
+        assert _sk is not None, "host phai xac minh duoc M3 bien the %s" % _var
+        assert _sk == _k_mock, "session_key host/mock phai giong nhau (bien the %s)" % _var
+        _ms_want = hashlib.sha512(A.to_bytes(384, "big") + _proof_mock + _k_mock).digest()
+        assert _ms == _ms_want, "M4 cua host phai khop (bien the %s)" % _var
+    _k_bad, _proof_bad = _mock_srp(a, A, B, salt, "000000", "minimal")
+    _sk2, _ms2, _vn2, _tr2 = _srp_verify_m3(b, A, B, salt, pin, v, _proof_bad)
+    assert _sk2 is None, "PIN sai thi khong bien the nao duoc khop"
+    assert len(_tr2) == 8, "phai thu du 8 bien the truoc khi bao sai"
     # M5/M6 ChaCha (khoa HKDF) + Ed25519 (cryptography) round-trip.
     seed = secrets.token_bytes(32)
     _s, pub = ed25519_keypair_from_seed(seed)
