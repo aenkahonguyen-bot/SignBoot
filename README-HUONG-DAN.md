@@ -1,4 +1,17 @@
-# signboot 7.6 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.7 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+## Có gì mới trong v7.7 (2026-12-07) — sửa broadcast Permission denied + không có query nào tới (IMG_6088)
+
+- **Bằng chứng trên iPhone thật (v7.6, 12:15:27):** quảng bá unicast tới `192.168.0.117:5353` thì gửi được ("tu port 5353: co"), nhưng gửi tới broadcast `192.168.0.255:5353` thì **`[Errno 13] Permission denied` lặp lại mỗi giây**; và **không có dòng `mDNS query:` nào cả** — khác hẳn v7.4 (IMG_6081) khi query tới mỗi giây. Tool chạy hết ~300 giây rồi dừng trong im lặng.
+- **Kết luận 2 điểm:** (1) Broadcast subnet là nhiễu vô ích — iOS chặn gửi broadcast từ a-Shell, không giúp iPhone thấy host; (2) Không có query tới nghĩa là trang Cài đặt > Chế độ nhà phát triển **không mở trong lúc tool chạy** (query chỉ tới khi trang đó đang mở), hoặc listener không nhận được — cần log rõ để phân biệt.
+- **Sửa ở `signboot/sb_mdns.py`:**
+  - **XÓA HOÀN TOÀN đích broadcast subnet** — chỉ gửi unicast tới IP Wi-Fi của chính máy (đường duy nhất đã chứng minh được ở v7.4). Không thử broadcast nữa, không còn lỗi Permission denied mỗi giây.
+  - **Bo đếm query/response** (`queries_received`, `responses_sent`) trên advertiser.
+  - **Heartbeat "chưa nhận được query":** nếu 30 giây không có query nào, log 1 lần: "Chưa nhận được query nào trong 30 giây — hãy mở Cài đặt > Chế độ nhà phát triển để iPhone hỏi tìm host".
+  - Listener dùng chung 1 socket bind `0.0.0.0:5353` như v7.6 (giữ nguyên — gói vẫn đi từ port 5353).
+- **Sửa ở `signboot/sb_pairsetup.py`:** không `accept()` chặn 300 giây trong im lặng nữa — chờ theo từng khoảng 5 giây, **cứ 30 giây log 1 dòng trạng thái** (đã chờ bao lâu, query đã nhận: mấy, trả lời đã gửi: mấy). Hết 300 giây thì báo timeout rõ.
+- **Luồng mới — QUAN TRỌNG:** dán lệnh 1 dòng → tool tự mở trang PiP → bấm 1 nút PiP → **mở Cài đặt > Chế độ nhà phát triển NGAY LÚC ĐÓ và để trang đó mở** (query chỉ tới khi trang đang mở, và cửa sổ PiP hiện mã PIN nổi trên trang đó). Chờ trong trang đó, bấm "Pair with signboot" khi nó hiện, nhập mã PIN trên PiP. Nếu log cứ báo "chưa nhận được query nào trong 30 giây" thì nghĩa là trang Cài đặt chưa mở.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline; "Pair with signboot" có hiện hay không vẫn chỉ biết khi chạy trên máy thật với trang Cài đặt đang mở.
 
 ## Có gì mới trong v7.6 (2026-12-07) — sửa "Pair with signboot" không hiện trong Cài đặt
 

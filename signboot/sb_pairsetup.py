@@ -1,4 +1,4 @@
-# sb_pairsetup.py — signboot v7.6: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v7.7: Pair-Setup HOST MODE, 100% code cua SignDev.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
@@ -45,6 +45,7 @@ import json
 import secrets
 import socket
 import struct
+import time
 
 from sb_common import HOME, SignBootError, log, ok, warn
 from sb_cryptolib import (chacha20_poly1305_decrypt,
@@ -270,7 +271,7 @@ def run_pair_setup_host(timeout=300):
     host_seed = secrets.token_bytes(32)
     _seed, host_pub = ed25519_keypair_from_seed(host_seed)
     salt, v, b, B, _x = _srp_server_start(pin, USERNAME)
-    log("Pair-Setup host mode v7.6 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v7.7 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
     print("  Mo Cai dat > Quyen rieng tu & Bao mat > Che do nha phat trien,")
     print("  bam 'Pair with signboot', nhap ma PIN tren khi may hoi.\n")
@@ -309,9 +310,32 @@ def run_pair_setup_host(timeout=300):
         warn("keepalive: watchdog khong chay duoc (%s) — van quang ba binh thuong" % e)
     conn = None
     try:
+        # v7.7 — khong accept() chan 300 giay trong im lang nua: cho theo
+        # tung khoang 5 giay, cu 30 giay log 1 dong trang thai (da cho bao
+        # lau, da nhan/tra loi bao nhieu query) de anh chup thay tien trinh.
         log("Dang cho iPhone ket noi toi listener port %d (toi da %d giay)..."
             % (LISTEN_PORT, timeout))
-        conn, addr = srv.accept()
+        log("Luu y: mo Cai dat > Che do nha phat trien NGAY BAY GIO de iPhone "
+            "hoi tim host — query chi toi khi trang do dang mo.")
+        wait_started = time.time()
+        next_status = wait_started + 30.0
+        srv.settimeout(5)
+        while True:
+            try:
+                conn, addr = srv.accept()
+                break
+            except socket.timeout:
+                if time.time() - wait_started >= timeout:
+                    raise socket.timeout(
+                        "het %d giay cho iPhone ket noi toi listener port %d"
+                        % (timeout, LISTEN_PORT))
+                if time.time() >= next_status:
+                    log("Dang cho... da cho %.0f giay / toi da %d giay — "
+                        "query da nhan: %d, tra loi da gui: %d"
+                        % (time.time() - wait_started, timeout,
+                           adv.queries_received, adv.responses_sent))
+                    next_status = time.time() + 30.0
+                continue
         ok("iPhone da ket noi tu %s" % (addr[0],))
         adv.stop()
         if keepalive is not None:
@@ -393,7 +417,7 @@ def run_pair_setup_host(timeout=300):
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v7.6"}
+                   "source": "signboot-pair-setup-host-v7.7"}
         save_rppairing_file(pairing)
         ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
         return pairing

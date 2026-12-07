@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 7.6.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 7.7.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)

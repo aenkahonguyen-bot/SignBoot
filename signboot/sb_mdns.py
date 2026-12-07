@@ -1,4 +1,11 @@
-# sb_mdns.py — signboot v7.6: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v7.7: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+#
+# v7.7 (2026-12-07) — XOA broadcast subnet (IMG_6088): gui toi 192.168.0.255:5353
+#   bi iOS chan '[Errno 13] Permission denied' moi giay, chi la nhieu vo ich
+#   (khong lam iPhone thay host). Gio CHI gui unicast toi IP Wi-Fi cua chinh
+#   may — duong duy nhat da chung minh duoc o v7.4 (IMG_6081: query toi moi
+#   giay, tra loi duoc). Them heartbeat 'chua nhan duoc query' + bo dem
+#   query/response de anh chup man hinh thay duoc tien trinh.
 # Viet lai tu RFC 6762/6763, khong copy code tu bat ky du an nao.
 # Quang ba dich vu _remotepairing-pairable-host._tcp.local de iPhone thay
 # host nay trong Cai dat > Developer Mode > Pair with signboot.
@@ -314,17 +321,20 @@ class MDNSAdvertiser:
         self._thread = None
         self._sock = None  # v7.6: 1 socket duy nhat bind 0.0.0.0:5353, dung chung cho nghe + gui
         self.send_count = 0
+        self.queries_received = 0  # v7.7: so query mDNS da nhan duoc
+        self.responses_sent = 0    # v7.7: so tra loi query da gui duoc
         self.destinations = self._compute_destinations()
         self.active_interface = self.host_ip
 
     def _compute_destinations(self):
         """List cac dich unicast: ('v4', ip) / ('v6', addr, scope)."""
         dests = []
+        # v7.7 — CHI gui toi IP Wi-Fi cua chinh may. Broadcast subnet
+        # (192.168.0.255) da XOA HOAN TOAN: iOS chan gui broadcast tu
+        # a-Shell bang '[Errno 13] Permission denied' moi giay (IMG_6088),
+        # khong giup iPhone thay host, chi lam nhieu log. Khong thu lai.
         if self.host_ip and not self.host_ip.startswith("127."):
             dests.append(("v4", self.host_ip))
-            bcast = subnet_broadcast(self.host_ip)
-            if bcast and bcast != self.host_ip:
-                dests.append(("v4", bcast))
         for addr, scope in local_ipv6_addresses():
             dests.append(("v6", addr, scope))
         return dests
@@ -353,11 +363,8 @@ class MDNSAdvertiser:
                     else:
                         self._sock.sendto(packet, (d[1], MDNS_PORT, 0, d[2]))
                 elif d[0] == "v4":
+                    # v7.7: khong con dich broadcast nen khong can SO_BROADCAST.
                     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    try:
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                    except Exception:
-                        pass
                     s.sendto(packet, (d[1], MDNS_PORT))
                     s.close()
                 else:
@@ -397,6 +404,7 @@ class MDNSAdvertiser:
                 rs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 rs.sendto(packet, addr)
                 rs.close()
+            self.responses_sent += 1
             log("mDNS: da tra loi unicast cho %s:%d (%d byte, hex dau: %s)"
                 % (addr[0], addr[1], len(packet), packet[:100].hex()))
             return True
@@ -446,6 +454,11 @@ class MDNSAdvertiser:
             if not self.destinations:
                 warn("mDNS: khong tim duoc dich unicast nao (khong co IP Wi-Fi "
                      "lan IPv6) — iPhone se khong thay quang ba")
+            # v7.7 — heartbeat 'chua nhan duoc query': query chi toi khi
+            # trang Cai dat > Che do nha phat trien DANG MO. Neu 30 giay
+            # khong co query nao, log 1 lan de user biet phai mo trang do.
+            last_query_at = time.time()
+            next_heartbeat = last_query_at + 30.0
             while not self._stop.is_set():
                 self._send_once(self.packet)
                 self.send_count += 1
@@ -464,7 +477,16 @@ class MDNSAdvertiser:
                         break
                     if not _is_mdns_query(data):
                         continue
+                    self.queries_received += 1
+                    last_query_at = time.time()
+                    next_heartbeat = last_query_at + 30.0
                     self._reply_to_query(data, addr)
+                if (self.queries_received == 0
+                        and time.time() >= next_heartbeat):
+                    log("mDNS: chua nhan duoc query nao trong 30 giay — hay mo "
+                        "Cai dat > Che do nha phat trien de iPhone hoi tim host "
+                        "(query chi toi khi trang do dang mo)")
+                    next_heartbeat = time.time() + 30.0
             try:
                 if listener is not None:
                     listener.close()
@@ -474,7 +496,7 @@ class MDNSAdvertiser:
         self._thread = threading.Thread(target=_run, daemon=True)
         self._thread.start()
         dests = ", ".join(self._dest_label(d) for d in self.destinations) or "khong co"
-        log("mDNS v7.6: dang quang ba unicast %s (moi 1 giay, IP Wi-Fi: %s) toi: %s"
+        log("mDNS v7.7: dang quang ba unicast %s (moi 1 giay, IP Wi-Fi: %s) toi: %s"
             % (SERVICE_TYPE, self.host_ip or "khong biet", dests))
 
     def stop(self):
@@ -546,7 +568,12 @@ def _self_test():
     assert adv.host_ip == "192.168.1.10"
     assert not adv.is_alive()
     assert ("v4", "192.168.1.10") in adv.destinations
-    assert ("v4", "192.168.1.255") in adv.destinations
+    # v7.7 — KHONG con dich broadcast nao: gui toi .255 bi iOS chan
+    # '[Errno 13] Permission denied' moi giay (IMG_6088).
+    assert not any(d[0] == "v4" and d[1].endswith(".255")
+                   for d in adv.destinations), adv.destinations
+    assert not any(d[0] == "v4" and d[1] == "192.168.1.255"
+                   for d in adv.destinations)
     # Khong con multicast: trong phan code (tru comment giai thich + ham
     # self-test nay) khong co lenh mo socket multicast / join nhom nao.
     import sb_mdns as _self_mod
@@ -594,7 +621,36 @@ def _self_test():
     assert adv2._reply_to_query(q, ("192.168.1.10", 50000)) is True
     assert len(fake.sent) == 1 and fake.sent[0][1] == ("192.168.1.10", 50000)
     assert fake.sent[0][0][:2] == b"\x12\x34", "tra loi phai mang id cua query"
-    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) OK")
+    # v7.7 — listener nhan duoc goi: gui 1 query that toi 127.0.0.1:5353
+    # qua socket chung da bind, advertiser phai dem duoc query + tra loi.
+    adv3 = MDNSAdvertiser(inst, host, 49153, txt, host_ip="192.168.1.10")
+    adv3.start()
+    try:
+        time.sleep(0.3)
+        if adv3._sock is None:
+            print("sb_mdns self-test: bo qua test listener (khong bind duoc 5353 o may nay)")
+        else:
+            try:
+                qs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                qs.sendto(q, ("127.0.0.1", MDNS_PORT))
+                qs.close()
+            except (PermissionError, OSError) as e:
+                # May nay (sandbox VM) chan gui UDP toi :5353 — khong phai
+                # loi code: bo qua test listener, ghi ro ly do.
+                print("sb_mdns self-test: bo qua test listener (may nay chan gui UDP :5353: %s)" % e)
+                qs = None
+            if qs is not None:
+                ok_recv = False
+                for _ in range(20):
+                    time.sleep(0.1)
+                    if adv3.queries_received >= 1 and adv3.responses_sent >= 1:
+                        ok_recv = True
+                        break
+                assert ok_recv, ("listener khong nhan/tra loi query: queries=%d responses=%d"
+                                 % (adv3.queries_received, adv3.responses_sent))
+    finally:
+        adv3.stop()
+    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) OK")
     return 0
 
 
