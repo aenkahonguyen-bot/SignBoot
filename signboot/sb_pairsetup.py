@@ -33,7 +33,7 @@ import threading
 from sb_common import HOME, SignBootError, ask, log, ok, warn
 from sb_ed25519 import keypair_from_seed, public_from_seed, sign as ed_sign, verify as ed_verify
 from sb_chacha import chacha20_poly1305_encrypt, chacha20_poly1305_decrypt
-from sb_mdns import MDNSAdvertiser, make_pairing_advertisement
+from sb_mdns import MDNSAdvertiser, detect_wifi_ip, make_pairing_advertisement
 from sb_rppairing import (PAIRING_FILE, SRP_G, SRP_N, _srp_k, hkdf_sha512,
                           load_rppairing_file, save_rppairing_file,
                           tlv_decode, tlv_encode,
@@ -126,8 +126,13 @@ def run_pair_setup_host(timeout=300):
     srv.bind(("0.0.0.0", LISTEN_PORT))
     srv.listen(1)
     srv.settimeout(timeout)
+    # v6.1: log dia chi that may se noi toi — listener 0.0.0.0 nghia la
+    # tat ca interface, nhung iPhone se noi qua IP Wi-Fi (xem sb_mdns).
+    wifi_ip = detect_wifi_ip()
+    log("Listener dang nghe 0.0.0.0:%d — iPhone se noi toi IP Wi-Fi %s:%d"
+        % (LISTEN_PORT, wifi_ip or "khong biet", LISTEN_PORT))
     instance, host_name, txt, _auth_key = make_pairing_advertisement(LISTEN_PORT, identifier)
-    adv = MDNSAdvertiser(instance, host_name, LISTEN_PORT, txt)
+    adv = MDNSAdvertiser(instance, host_name, LISTEN_PORT, txt, host_ip=wifi_ip)
     adv.start()
     conn = None
     try:

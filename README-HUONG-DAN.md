@@ -1,4 +1,4 @@
-# signboot 6.0 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 6.1 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -14,6 +14,13 @@ Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v6.1 (2026-12-07) — sửa lỗi mDNS "No route to host"
+
+- **Nguyên nhân v6:** `sb_mdns.py` mở socket UDP mà không set `IP_MULTICAST_IF`, không chọn interface. Khi LocalDevVPN đang bật, tuyến mặc định đi qua VPN (utun) — utun không có tuyến multicast tới 224.0.0.251 nên `sendto()` lỗi `[Errno 65] No route to host`, iPhone không thấy gì trong Cài đặt > Developer Mode.
+- **Cách sửa:** tự phát hiện IP Wi-Fi thật (UDP connect tới 8.8.8.8, không gửi dữ liệu), set `IP_MULTICAST_IF` = IP Wi-Fi, TTL=255, LOOP=1, thử gửi lần lượt qua Wi-Fi → mặc định → loopback, ghi rõ interface + errno đã thử. Bản ghi A trong gói mDNS giờ là IP Wi-Fi thật (v6 cứng 10.7.0.1 là sai — đó là loopback qua VPN, máy không nối tới listener 49153 qua đó được). Listener 49153 vẫn bind 0.0.0.0 (mọi interface) và log rõ IP Wi-Fi để em thấy.
+- **Nếu vẫn không gửi được multicast:** tool báo rõ đã thử những interface nào, không giả vờ đã quảng bá. Lúc đó thử: Wi-Fi bật, a-Shell ở trước, LocalDevVPN Connect, chạy lại.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline (gói tin tự giải mã được, bản ghi A = IP Wi-Fi). Nếu iOS chặn multicast trong a-Shell hoàn toàn thì vẫn có thể không hiện "Pair with signboot" — lúc đó cần cách khác, xem phần giới hạn bên dưới.
 
 ## Có gì mới trong v6 (2026-12-07) — Pair-Setup tự tạo, 100% mã nguồn của mình
 
