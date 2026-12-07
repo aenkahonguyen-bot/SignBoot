@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "7.7.0"
+SIGNBOOT_VERSION = "8.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -82,20 +82,44 @@ def _resolve_home():
 HOME = _resolve_home()
 
 
+def _emit(msg):
+    """Gui 1 dong log toi cac sink da dang ky (v8: trang web).
+    Khong bao gio lam crash log chinh."""
+    for sink in list(_log_sinks):
+        try:
+            sink(msg)
+        except Exception:
+            pass
+
+
+_log_sinks = []
+
+
+def register_log_sink(fn):
+    """v8: dang ky ham nhan moi dong log (WebUIState.add_log).
+    sb_common KHONG import sb_webui (tranh vong tron)."""
+    if fn not in _log_sinks:
+        _log_sinks.append(fn)
+
+
 def log(msg):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    _emit(msg)
 
 
 def step(n, total, title):
     print("\n=== [%d/%d] %s ===" % (n, total, title), flush=True)
+    _emit("=== [%d/%d] %s ===" % (n, total, title))
 
 
 def ok(msg):
     print("  ✓ %s" % msg, flush=True)
+    _emit("✓ %s" % msg)
 
 
 def warn(msg):
     print("  ! %s" % msg, flush=True)
+    _emit("! %s" % msg)
 
 
 def fail(msg):

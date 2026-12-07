@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 7.7.0
+# install.sh — signboot 8.0.0
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
@@ -26,13 +26,13 @@ fi
 rm -f "$DEST/.write-test" 2>/dev/null || true
 BIN="$DEST/bin"
 
-echo "signboot 7.7.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 8.0.0 — cai dat (chi tai code Python cua SignDev)"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
 curl -fsSL "$REPO_RAW/signboot.py" -o "$DEST/signboot.py"
 mkdir -p "$DEST/signboot"
-for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_cryptolib.py sb_tlspsk.py sb_cdtunnel.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_keepalive.py sb_signer.py sb_installer.py; do
+for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_cryptolib.py sb_tlspsk.py sb_cdtunnel.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_keepalive.py sb_webui.py sb_signer.py sb_installer.py; do
   echo "-> Dang tai signboot/$f ..."
   curl -fsSL "$REPO_RAW/signboot/$f" -o "$DEST/signboot/$f"
 done

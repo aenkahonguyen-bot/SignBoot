@@ -1,3 +1,16 @@
+# signboot 8.0 — giao diện web tiếng Việt, chạy 1 lệnh là xong
+
+## Có gì mới trong v8 (2026-12-07) — giao diện web đẹp, tiếng Việt, lái toàn bộ luồng
+
+- **Yêu cầu của user (12:59–13:01):** chạy 1 lệnh là mở trình duyệt có giao diện, qua đó bật PiP để ghép nối, ghép nối xong quay về trình duyệt đó thì nó tự chạy tiếp tới bước nhập Apple ID và các bước sau — và "làm trình duyệt có giao diện UI đẹp đẹp xíu nhen với hiển thị bằng tiếng việt".
+- **Mới ở `signboot/sb_webui.py` (chỉ dùng Python stdlib, không thêm thư viện):** server web nhỏ chỉ nghe `127.0.0.1` (chỉ chính máy này mở được), cổng 18080 (bận thì đổi cổng kế tiếp), chạy ở thread riêng; luồng 7 bước chạy ở thread chính, mọi câu nhập đều đợi trên trang web thay vì gõ terminal.
+- **Giao diện (toàn tiếng Việt, chỉ giữ từ kỹ thuật bắt buộc như Apple ID, PIN, Wi-Fi):** màu xanh SignDev (#015C92, #2D82B5, #88CDF6, #BCE6FF), nền gradient xanh nhạt, thẻ trắng bo tròn 20px, thanh tiến độ + chỉ báo Bước 1..7, mã PIN 6 số to 64px, nút to, bố cục mobile cho màn hình iPhone. Trang tự cập nhật mỗi 1 giây: bước hiện tại, nhật ký chạy, mã PIN, và chỉ hiện form khi tới bước cần — form Apple ID (email + mật khẩu), form mã 2FA 6 số, form mật khẩu P12, form UDID, form đường dẫn IPA, nút "Tôi đã bấm Pair xong", nút "Thử tiếp / Dừng lại".
+- **PiP:** chính trang web là trang PiP — canvas vẽ mã PIN to + nút "Bật Picture-in-Picture" (kỹ thuật captureStream như keepalive.html). Bấm 1 nút là cửa sổ PiP hiện mã PIN nổi trên Cài đặt; ghép nối xong quay về trang web, nó tự chạy tiếp. Khi web UI đang bật, `sb_pairsetup` không mở thêm keepalive.html nữa (mở trang khác sẽ làm mất trang web), chỉ ghi pin.json dự phòng.
+- **Bảo mật:** mật khẩu Apple ID / mã 2FA / mật khẩu P12 chỉ giữ trong bộ nhớ để đăng nhập với Apple, KHÔNG BAO GIỜ ghi log, không ghi file, không trả về trong `/api/status` (đã có test chứng minh mật khẩu không lọt ra status/log). Sau khi dùng xong thì xóa khỏi bộ nhớ ngay.
+- **Giữ nguyên mọi thứ đã chạy được trên iPhone thật:** mDNS unicast chỉ tới IP Wi-Fi của chính máy (không broadcast), chung 1 socket bind 0.0.0.0:5353, fallback cryptography 3.4.8, kiểm tra VPN chỉ bằng TCP connect (không gửi QueryType), hỏi y/N an toàn với EOF. Thêm `--cli` để chạy lại luồng terminal cũ khi cần debug.
+- **Luồng mới:** dán lệnh 1 dòng → trang web tự mở → bấm 1 nút PiP → sang Cài đặt > Chế độ nhà phát triển, bấm "Pair with signboot" (nhập mật khẩu máy trước, rồi mới nhập mã PIN trên PiP), quay về trang web bấm "Tôi đã bấm Pair xong" → trang web tự chạy tiếp: nhập Apple ID phụ + mã 2FA trên web → tạo chứng chỉ/profile → ký IPA → cài SignDev.
+- **CHƯA TEST end-to-end trên iPhone thật** — đây là thay đổi lớn (viết lại luồng nhập liệu), chỉ kiểm tra offline; các bước sau Pair-Setup (tunnel, Apple ID, chứng chỉ, ký, cài) vẫn là phần chưa qua trên máy thật như các bản trước.
+
 # signboot 7.7 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 ## Có gì mới trong v7.7 (2026-12-07) — sửa broadcast Permission denied + không có query nào tới (IMG_6088)

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-# signboot 7.7.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 8.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
+# chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
+# Them --cli de chay lai luong terminal cu (debug).
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
@@ -190,7 +193,9 @@ def selftest():
             print("  ! CANH BAO: cryptography cu hon 3.4.8 — mot so API co the thieu, van thu chay tiep")
     except Exception as _e:
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
-    import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing
+    import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
+    assert sb_webui._self_test() == 0
+    print("  ✓ Web UI v8: server 127.0.0.1 + trang tieng Viet + PIN + POST Apple ID khong lo mat khau OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
@@ -226,11 +231,149 @@ def selftest():
     print("Pairing/Anisette/GSA/portal + ky/cai tren iPhone that van CHUA test.")
 
 
+def _run_flow(ipa_path, check_only, webui):
+    """Chay 7 buoc. webui=None -> luong terminal cu (--cli).
+    webui=WebUIState -> moi cau nhap (Apple ID, 2FA, P12, UDID, IPA,
+    tiep tuc, xac nhan Pair) doi tren trang web, khong go terminal."""
+    from sb_common import ask as _ask, ask_yes as _ask_yes
+    ui = webui
+
+    def _set_step(n, title):
+        if ui is not None:
+            ui.set_step(n, title)
+        step(n, 7, title)
+
+    def _log_device(text):
+        if ui is not None:
+            ui.set_device_info(text)
+
+    try:
+        # [1/7] Kiem tra LocalDevVPN
+        _set_step(1, "Kiểm tra LocalDevVPN + mạng")
+        if not check_localdev():
+            if check_only:
+                return 1
+            if ui is not None:
+                log("Web UI: doi ban chon 'Thu tiep' / 'Dung lai' tren trang web...")
+                if not ui.wait_continue(timeout=900):
+                    return 1
+            elif not stdin_is_tty():
+                print("\nChua noi duoc iPhone va khong hoi duoc ban (stdin khong")
+                print("phai terminal). Bat LocalDevVPN > Connect roi chay lai")
+                print("tu terminal a-Shell: python3 signboot.py")
+                return 2
+            elif not _ask_yes("Tiep tuc du khong noi duoc iPhone?", default=False):
+                return 1
+        if check_only:
+            print("Kiem tra xong.")
+            return 0
+
+        # [2/7] Ghep noi + lay thong tin may
+        _set_step(2, "Ghép nối iPhone với chính nó")
+        udid, _record = sb_pairing.pair()
+        if not udid:
+            if ui is not None:
+                log("Web UI: doi ban nhap UDID tren trang web...")
+                udid = ui.wait_udid(timeout=900)
+            else:
+                udid = _ask("Nhap UDID cua may (40 ky tu, lay tu udid.tech hoac SideStore)")
+        if len(udid) != 40:
+            warn("UDID nhap vao dai %d ky tu (chuan la 40) — Apple co the tu choi" % len(udid))
+        sock, session_id = sb_pairing.start_session()
+        info = sb_pairing.query_device_info(sock, session_id)
+        _log_device("%s • iOS %s" % (info.get("DeviceName") or "iPhone",
+                                     info.get("ProductVersion") or "?"))
+        ok("May: %s • iOS %s • UDID %s..." % (info.get("DeviceName"), info.get("ProductVersion"), str(info.get("UniqueDeviceID"))[:8]))
+        sock.close()
+
+        # [3/7] Anisette
+        _set_step(3, "Lấy Anisette")
+        anisette = sb_anisette.get_headers()
+
+        # [4/7] Dang nhap Apple ID + 2FA
+        _set_step(4, "Đăng nhập Apple ID")
+        if ui is not None:
+            log("Web UI: doi ban nhap Apple ID tren trang web...")
+            email, password = ui.wait_appleid(timeout=900)
+        else:
+            email = _ask("Email Apple ID (nen dung ID PHU)")
+            password = _ask("Mat khau Apple ID", secret=True)
+        try:
+            session = sb_gsa.sign_in(email, password, anisette)
+        except sb_gsa.Needs2FA:
+            if ui is not None:
+                log("Web UI: Apple doi ma 2FA — doi ban nhap tren trang web...")
+                code = ui.wait_2fa(timeout=900)
+            else:
+                code = _ask("Ma 2FA 6 so (gui ve thiet bi tin cay / SMS)")
+            session = sb_gsa.verify_2fa(code, email, password, anisette)
+        password = None  # xoa khoi bo nho ngay sau khi dung xong
+        if session["is_paid"]:
+            ok("Tai khoan tra phi — chung chi 1 nam, khong gioi han 3 app")
+        else:
+            warn("Tai khoan mien phi — chung chi 7 ngay, toi da 3 app")
+
+        # [5/7] Chung chi + profile
+        _set_step(5, "Tạo chứng chỉ + profile")
+        device_id = sb_portal.register_device(session, anisette, udid)
+        csr_pem = sb_crypto.make_key_and_csr(email)
+        cert_id, cert_der, _exp = sb_portal.request_certificate(session, anisette, csr_pem)
+        sb_crypto.save_cert_der(cert_der)
+        prov = sb_portal.create_profile(session, anisette, TARGET_BUNDLE_ID, cert_id, device_id)
+        with open(os.path.join(HOME, "signdev.mobileprovision"), "wb") as f:
+            f.write(prov)
+        if ui is not None:
+            log("Web UI: doi ban dat mat khau P12 tren trang web...")
+            p12_pw = ui.wait_p12(timeout=900)
+        else:
+            p12_pw = _ask("Dat mat khau cho file P12 (de SignDev dung sau nay)", secret=True)
+        sb_crypto.export_p12(p12_pw)
+        p12_pw = None
+
+        # [6/7] Ky IPA SignDev
+        _set_step(6, "Ký IPA SignDev")
+        if not ipa_path:
+            if ui is not None:
+                log("Web UI: doi ban nhap duong dan IPA tren trang web...")
+                ipa_path = ui.wait_ipa(timeout=900)
+            else:
+                ipa_path = _ask("Duong dan file IPA %s CHUA KY (tu GitHub Artifacts)" % TARGET_APP_NAME)
+        out_ipa = os.path.join(HOME, "SignDev-signed.ipa")
+        cert_pem = os.path.join(HOME, "signdev.cert.pem")
+        sb_signer.sign_ipa(ipa_path, os.path.join(HOME, "signdev.mobileprovision"),
+                           cert_pem, sb_crypto.KEY_PATH, out_ipa)
+
+        # [7/7] Cai len may
+        _set_step(7, "Cài SignDev lên máy")
+        sock, session_id = sb_pairing.start_session()
+        try:
+            sb_installer.install_signed_ipa(sock, session_id, out_ipa, TARGET_BUNDLE_ID)
+        finally:
+            sock.close()
+        if ui is not None:
+            ui.set_done()
+        print("\nXONG! Vao Cai dat > Cai dat chung > VPN & Quan ly thiet bi >")
+        print("tin cay Apple ID %s, roi mo %s len dung." % (email, TARGET_APP_NAME))
+        print("Sau nay %s tu gia han trong tab Apple ID, khong can signboot nua." % TARGET_APP_NAME)
+        return 0
+    except SignBootError as e:
+        if ui is not None:
+            ui.set_error(str(e))
+        print("\n✗ THAT BAI (khong gia vo thanh cong): %s" % e)
+        print("Gui lai cho anh: anh chup man hinh doan log tren + buoc dang chay.")
+        return 2
+    except KeyboardInterrupt:
+        print("\nDa dung lai theo yeu cau.")
+        return 130
+
+
 def main():
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:
         print("signboot %s — cai %s (%s) lan dau, bang Apple ID cua chinh ban." % (SIGNBOOT_VERSION, TARGET_APP_NAME, TARGET_BUNDLE_ID))
-        print("Dung: python3 signboot.py [--check | --selftest | --ipa <duong-dan-IPA>]")
+        print("Dung: python3 signboot.py [--cli | --check | --selftest | --ipa <duong-dan-IPA>]")
+        print("Mac dinh (v8): mo giao dien web tieng Viet o http://127.0.0.1:18080/")
+        print("  --cli: chay luong terminal cu (go lenh trong a-Shell, debug).")
         print("Can: iOS 27+, Wi-Fi, LocalDevVPN da Connect, a-Shell/a-Shell mini, Apple ID PHU.")
         print("Va: a-Shell duoc cap quyen Local Network (Cai dat > Mang cuc bo).")
         return 0
@@ -246,96 +389,31 @@ def main():
     ipa_path = None
     if "--ipa" in args:
         ipa_path = args[args.index("--ipa") + 1]
+    check_only = "--check" in args
 
+    if "--cli" in args:
+        return _run_flow(ipa_path, check_only, None)
+
+    # v8 (mac dinh): giao dien web — server chay o thread rieng, luong
+    # 7 buoc chay o thread chinh, moi cau nhap doi tren trang web.
+    from sb_webui import STATE as _ui, auto_open_url, start_webui
+    _server, _port, _url = start_webui()
+    _ui.set_step(0, "Đang chuẩn bị…")
+    opened = auto_open_url(_url)
+    print("Giao dien web: %s" % _url)
+    if opened:
+        print("Trang web da tu mo (%s) — lam theo huong dan tren trang." % opened)
+    else:
+        print("Khong tu mo duoc trang web — mo bang tay: %s" % _url)
+        print("  (trong a-Shell: internalbrowser %s)" % _url)
     try:
-        # [1/7] Kiem tra LocalDevVPN
-        step(1, 7, "Kiem tra LocalDevVPN + mang")
-        if not check_localdev():
-            if "--check" in args:
-                return 1
-            if not stdin_is_tty():
-                # v7.2: stdin khong phai terminal (vi du chay qua pipe ma
-                # khong gan lai /dev/tty) thi KHONG hoi "tiep tuc?".
-                # Hoi cung chi nhan EOF. Dung sach, huong dan chay lai.
-                print("\nChua noi duoc iPhone va khong hoi duoc ban (stdin khong")
-                print("phai terminal). Bat LocalDevVPN > Connect roi chay lai")
-                print("tu terminal a-Shell: python3 signboot.py")
-                return 2
-            if not ask_yes("Tiep tuc du khong noi duoc iPhone?", default=False):
-                return 1
-        if "--check" in args:
-            print("Kiem tra xong.")
-            return 0
-
-        # [2/7] Ghep noi
-        step(2, 7, "Ghep noi iPhone voi chinh no (Pair)")
-        udid, _record = sb_pairing.pair()
-        if not udid:
-            udid = ask("Nhap UDID cua may (40 ky tu, lay tu udid.tech hoac SideStore)")
-        if len(udid) != 40:
-            warn("UDID nhap vao dai %d ky tu (chuan la 40) — Apple co the tu choi" % len(udid))
-        sock, session_id = sb_pairing.start_session()
-        info = sb_pairing.query_device_info(sock, session_id)
-        ok("May: %s • iOS %s • UDID %s..." % (info.get("DeviceName"), info.get("ProductVersion"), str(info.get("UniqueDeviceID"))[:8]))
-        sock.close()
-
-        # [3/7] Anisette
-        step(3, 7, "Lay Anisette (dinh danh may cho Apple)")
-        anisette = sb_anisette.get_headers()
-
-        # [4/7] Dang nhap Apple ID + 2FA
-        step(4, 7, "Dang nhap Apple ID (chi gui cho Apple)")
-        email = ask("Email Apple ID (nen dung ID PHU)")
-        password = ask("Mat khau Apple ID", secret=True)
+        return _run_flow(ipa_path, check_only, _ui)
+    finally:
         try:
-            session = sb_gsa.sign_in(email, password, anisette)
-        except sb_gsa.Needs2FA:
-            code = ask("Ma 2FA 6 so (gui ve thiet bi tin cay / SMS)")
-            session = sb_gsa.verify_2fa(code, email, password, anisette)
-        if session["is_paid"]:
-            ok("Tai khoan tra phi — chung chi 1 nam, khong gioi han 3 app")
-        else:
-            warn("Tai khoan mien phi — chung chi 7 ngay, toi da 3 app")
-
-        # [5/7] Chung chi + profile cho com.hoang.signdev
-        step(5, 7, "Tao chung chi + profile cho %s" % TARGET_BUNDLE_ID)
-        device_id = sb_portal.register_device(session, anisette, udid)
-        csr_pem = sb_crypto.make_key_and_csr(email)
-        cert_id, cert_der, _exp = sb_portal.request_certificate(session, anisette, csr_pem)
-        sb_crypto.save_cert_der(cert_der)
-        prov = sb_portal.create_profile(session, anisette, TARGET_BUNDLE_ID, cert_id, device_id)
-        with open(os.path.join(HOME, "signdev.mobileprovision"), "wb") as f:
-            f.write(prov)
-        p12_pw = ask("Dat mat khau cho file P12 (de SignDev dung sau nay)", secret=True)
-        sb_crypto.export_p12(p12_pw)
-
-        # [6/7] Ky IPA SignDev
-        step(6, 7, "Ky IPA %s" % TARGET_APP_NAME)
-        if not ipa_path:
-            ipa_path = ask("Duong dan file IPA %s CHUA KY (tu GitHub Artifacts)" % TARGET_APP_NAME)
-        out_ipa = os.path.join(HOME, "SignDev-signed.ipa")
-        cert_pem = os.path.join(HOME, "signdev.cert.pem")
-        sb_signer.sign_ipa(ipa_path, os.path.join(HOME, "signdev.mobileprovision"),
-                           cert_pem, sb_crypto.KEY_PATH, out_ipa)
-
-        # [7/7] Cai len may
-        step(7, 7, "Cai %s len may" % TARGET_APP_NAME)
-        sock, session_id = sb_pairing.start_session()
-        try:
-            sb_installer.install_signed_ipa(sock, session_id, out_ipa, TARGET_BUNDLE_ID)
-        finally:
-            sock.close()
-        print("\nXONG! Vao Cai dat > Cai dat chung > VPN & Quan ly thiet bi >")
-        print("tin cay Apple ID %s, roi mo %s len dung." % (email, TARGET_APP_NAME))
-        print("Sau nay %s tu gia han trong tab Apple ID, khong can signboot nua." % TARGET_APP_NAME)
-        return 0
-    except SignBootError as e:
-        print("\n✗ THAT BAI (khong gia vo thanh cong): %s" % e)
-        print("Gui lai cho anh: anh chup man hinh doan log tren + buoc dang chay.")
-        return 2
-    except KeyboardInterrupt:
-        print("\nDa dung lai theo yeu cau.")
-        return 130
+            _server.shutdown()
+            _server.server_close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

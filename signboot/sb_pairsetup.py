@@ -1,4 +1,4 @@
-# sb_pairsetup.py — signboot v7.7: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8: Pair-Setup HOST MODE, 100% code cua SignDev.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
@@ -271,8 +271,15 @@ def run_pair_setup_host(timeout=300):
     host_seed = secrets.token_bytes(32)
     _seed, host_pub = ed25519_keypair_from_seed(host_seed)
     salt, v, b, B, _x = _srp_server_start(pin, USERNAME)
-    log("Pair-Setup host mode v7.7 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v8.0 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
+    # v8: day PIN len trang web (trang web ve PIN to len canvas PiP),
+    # khong can quay ve a-Shell doc ma nua.
+    try:
+        from sb_webui import publish_pin as _publish_pin
+        _publish_pin(pin)
+    except Exception:
+        pass
     print("  Mo Cai dat > Quyen rieng tu & Bao mat > Che do nha phat trien,")
     print("  bam 'Pair with signboot', nhap ma PIN tren khi may hoi.\n")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -296,11 +303,26 @@ def run_pair_setup_host(timeout=300):
     # va duoc goi TRUOC adv.start() o duoi, nen trang da mo san truoc
     # khi bat dau quang ba mDNS. Neu tu mo that bai thi in huong dan tay.
     try:
-        from sb_keepalive import KeepAlive, pip_instructions, write_pin_json
-        pip_instructions(pin)
-        write_pin_json(pin)
-    except Exception as e:
-        warn("keepalive: khong tao duoc huong dan PiP (%s) — van quang ba binh thuong" % e)
+        from sb_webui import is_webui_active as _webui_on
+        _webui = _webui_on()
+    except Exception:
+        _webui = False
+    if _webui:
+        # v8: trang web CHINH LA trang PiP (canvas ve PIN to + nut PiP),
+        # da mo san tu luc khoi dong — khong mo them keepalive.html nua
+        # (mo trang khac se lam mat trang web). Chi ghi pin.json du phong.
+        try:
+            from sb_keepalive import write_pin_json
+            write_pin_json(pin)
+        except Exception as e:
+            warn("keepalive: khong ghi duoc pin.json (%s)" % e)
+    else:
+        try:
+            from sb_keepalive import KeepAlive, pip_instructions, write_pin_json
+            pip_instructions(pin)
+            write_pin_json(pin)
+        except Exception as e:
+            warn("keepalive: khong tao duoc huong dan PiP (%s) — van quang ba binh thuong" % e)
     adv.start()
     try:
         from sb_keepalive import KeepAlive
@@ -310,7 +332,7 @@ def run_pair_setup_host(timeout=300):
         warn("keepalive: watchdog khong chay duoc (%s) — van quang ba binh thuong" % e)
     conn = None
     try:
-        # v7.7 — khong accept() chan 300 giay trong im lang nua: cho theo
+        # v7.7 (giu nguyen o v8) — khong accept() chan 300 giay trong im lang nua: cho theo
         # tung khoang 5 giay, cu 30 giay log 1 dong trang thai (da cho bao
         # lau, da nhan/tra loi bao nhieu query) de anh chup thay tien trinh.
         log("Dang cho iPhone ket noi toi listener port %d (toi da %d giay)..."
@@ -417,7 +439,7 @@ def run_pair_setup_host(timeout=300):
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v7.7"}
+                   "source": "signboot-pair-setup-host-v8"}
         save_rppairing_file(pairing)
         ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
         return pairing

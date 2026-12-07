@@ -243,7 +243,22 @@ def pair(udid_hint=None):
         print("  Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển")
         print("  Keo xuong cuoi > bam 'Pair with signboot'")
         print("  Nhap mat khau may, roi nhap ma 6 so hien tren man hinh.\n")
-        input("  Bam Enter o a-Shell SAU KHI da bam 'Pair' trong Cai Dat... ")
+        # v8: o che do web UI thi khong doi Enter o terminal (user dang o
+        # trinh duyet) — doi nut "Toi da bam Pair xong" tren trang web.
+        _webui_on = False
+        try:
+            from sb_webui import STATE as _ws, is_webui_active as _on
+            _webui_on = _on()
+        except Exception:
+            _ws = None
+        if _webui_on:
+            log("Web UI: doi ban bam 'Toi da bam Pair xong' tren trang web...")
+            if not _ws.wait_pair_confirm(timeout=300):
+                raise SignBootError(
+                    "Het 5 phut cho ban bam 'Pair with signboot' trong Cai Dat "
+                    "— chay lai signboot roi bam Pair trong luc tool dang cho")
+        else:
+            input("  Bam Enter o a-Shell SAU KHI da bam 'Pair' trong Cai Dat... ")
         host_cert, host_key = _host_cert()
         pair_req = {"MessageType": "Pair",
                     "PairRecord": {"HostID": ids["HostID"],

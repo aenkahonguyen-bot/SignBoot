@@ -1,0 +1,673 @@
+# sb_webui.py — signboot v8: giao dien web chay tren chinh may (127.0.0.1).
+#
+# 100% code cua SignDev, viet moi tu dau. Chi dung Python stdlib
+# (http.server, khong them thu vien nao). Server CHI nghe 127.0.0.1
+# (chi chinh may nay mo duoc, khong ai tren mang mo duoc).
+#
+# Luong: signboot.py khoi dong server o thread rieng, tu mo trang web
+# trong trinh duyet noi bo a-Shell, roi chay 7 buoc o thread chinh.
+# Trang web hien: tien do 1/7..7/7, log truc tiep, ma PIN 6 so TO,
+# nut PiP (canvas captureStream — cua so PiP hien luon ma PIN),
+# va cac form chi hien khi toi buoc can: Apple ID, ma 2FA, mat khau P12,
+# UDID, duong dan IPA, nut "Tiep tuc".
+#
+# BAO MAT: mat khau Apple ID / ma 2FA / mat khau P12 CHI giu trong bo
+# nho de dang nhap voi Apple, KHONG BAO GIO ghi log, KHONG ghi file,
+# KHONG tra ve trong /api/status. Sau khi dung xong thi xoa khoi bo nho.
+# Toan bo giao dien bang TIENG VIET (chi giu lai tu ky thuat bat buoc
+# nhu Apple ID, PIN, Wi-Fi). Mau xanh SignDev: #015C92, #2D82B5,
+# #88CDF6, #BCE6FF. Giao dien mobile, the tron, nut to.
+import json
+import os
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from sb_common import log as _term_log
+except Exception:  # chay doc lap khi test
+    def _term_log(msg):
+        print(msg, flush=True)
+
+WEBUI_HOST = "127.0.0.1"
+WEBUI_PORT = 18080
+
+STEP_TITLES = [
+    "",
+    "Kiểm tra LocalDevVPN + mạng",
+    "Ghép nối iPhone với chính nó",
+    "Lấy Anisette",
+    "Đăng nhập Apple ID",
+    "Tạo chứng chỉ + profile",
+    "Ký IPA SignDev",
+    "Cài SignDev lên máy",
+]
+
+
+class WebUIState:
+    """Trang thai dung chung giua thread chay 7 buoc va thread server web.
+    Mat khau / ma 2FA chi nam trong cac truong _apple_password,
+    _twofa_code, _p12_password — KHONG bao gio dua vao log hay status."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.step = 0
+        self.step_title = "Đang chuẩn bị…"
+        self.logs = []
+        self.pin = ""
+        self.need_appleid = False
+        self.need_2fa = False
+        self.need_p12 = False
+        self.need_udid = False
+        self.need_ipa = False
+        self.need_pair_confirm = False
+        self.need_continue = False
+        self.done = False
+        self.error = ""
+        self.device_info = ""
+        self.url = ""
+        self._appleid_event = threading.Event()
+        self._twofa_event = threading.Event()
+        self._p12_event = threading.Event()
+        self._udid_event = threading.Event()
+        self._ipa_event = threading.Event()
+        self._pair_event = threading.Event()
+        self._continue_event = threading.Event()
+        self._apple_email = ""
+        self._apple_password = ""
+        self._twofa_code = ""
+        self._p12_password = ""
+        self._udid = ""
+        self._ipa_path = ""
+        self._continue_answer = False
+
+    # ---------- cap nhat trang thai (thread chay 7 buoc goi) ----------
+    def set_step(self, n, title=""):
+        with self._lock:
+            self.step = int(n)
+            self.step_title = title or (STEP_TITLES[n] if 0 <= n < len(STEP_TITLES) else "")
+        self.add_log("— Bước %d/7: %s —" % (n, self.step_title))
+
+    def add_log(self, msg):
+        line = "[%s] %s" % (time.strftime("%H:%M:%S"), str(msg))
+        with self._lock:
+            self.logs.append(line)
+            del self.logs[:-200]
+
+    def set_pin(self, pin):
+        with self._lock:
+            self.pin = str(pin or "")
+
+    def set_error(self, msg):
+        with self._lock:
+            self.error = str(msg or "")
+
+    def set_done(self):
+        with self._lock:
+            self.done = True
+
+    def set_device_info(self, text):
+        with self._lock:
+            self.device_info = str(text or "")
+
+    def status(self):
+        """Tra ve cho trang web — KHONG BAO GIO chua mat khau / ma 2FA."""
+        with self._lock:
+            return {
+                "step": self.step, "step_title": self.step_title,
+                "logs": list(self.logs[-60:]), "pin": self.pin,
+                "need_appleid": self.need_appleid, "need_2fa": self.need_2fa,
+                "need_p12": self.need_p12, "need_udid": self.need_udid,
+                "need_ipa": self.need_ipa,
+                "need_pair_confirm": self.need_pair_confirm,
+                "need_continue": self.need_continue,
+                "done": self.done, "error": self.error,
+                "device_info": self.device_info,
+            }
+
+    # ---------- cho form tu trang web (thread chay 7 buoc doi) ----------
+    def wait_appleid(self, timeout=900):
+        with self._lock:
+            self.need_appleid = True
+            self._appleid_event.clear()
+        ok = self._appleid_event.wait(timeout)
+        with self._lock:
+            self.need_appleid = False
+            email, pw = self._apple_email, self._apple_password
+            self._apple_password = ""
+        if not ok:
+            raise TimeoutError("Hết 15 phút chờ nhập Apple ID")
+        return email, pw
+
+    def submit_appleid(self, email, password):
+        with self._lock:
+            self._apple_email = str(email or "").strip()
+            self._apple_password = str(password or "")
+            self._appleid_event.set()
+
+    def wait_2fa(self, timeout=900):
+        with self._lock:
+            self.need_2fa = True
+            self._twofa_event.clear()
+        ok = self._twofa_event.wait(timeout)
+        with self._lock:
+            self.need_2fa = False
+            code = self._twofa_code
+            self._twofa_code = ""
+        if not ok:
+            raise TimeoutError("Hết 15 phút chờ nhập mã 2FA")
+        return code
+
+    def submit_2fa(self, code):
+        with self._lock:
+            self._twofa_code = str(code or "").strip()
+            self._twofa_event.set()
+
+    def wait_p12(self, timeout=900):
+        with self._lock:
+            self.need_p12 = True
+            self._p12_event.clear()
+        ok = self._p12_event.wait(timeout)
+        with self._lock:
+            self.need_p12 = False
+            pw = self._p12_password
+            self._p12_password = ""
+        if not ok:
+            raise TimeoutError("Hết 15 phút chờ đặt mật khẩu P12")
+        return pw
+
+    def submit_p12(self, password):
+        with self._lock:
+            self._p12_password = str(password or "")
+            self._p12_event.set()
+
+    def wait_udid(self, timeout=900):
+        with self._lock:
+            self.need_udid = True
+            self._udid_event.clear()
+        ok = self._udid_event.wait(timeout)
+        with self._lock:
+            self.need_udid = False
+            v = self._udid
+        if not ok:
+            raise TimeoutError("Hết 15 phút chờ nhập UDID")
+        return v
+
+    def submit_udid(self, udid):
+        with self._lock:
+            self._udid = str(udid or "").strip()
+            self._udid_event.set()
+
+    def wait_ipa(self, timeout=900):
+        with self._lock:
+            self.need_ipa = True
+            self._ipa_event.clear()
+        ok = self._ipa_event.wait(timeout)
+        with self._lock:
+            self.need_ipa = False
+            v = self._ipa_path
+        if not ok:
+            raise TimeoutError("Hết 15 phút chờ nhập đường dẫn IPA")
+        return v
+
+    def submit_ipa(self, path):
+        with self._lock:
+            self._ipa_path = str(path or "").strip()
+            self._ipa_event.set()
+
+    def wait_pair_confirm(self, timeout=300):
+        with self._lock:
+            self.need_pair_confirm = True
+            self._pair_event.clear()
+        ok = self._pair_event.wait(timeout)
+        with self._lock:
+            self.need_pair_confirm = False
+        return ok
+
+    def submit_pair_confirm(self):
+        with self._lock:
+            self._pair_event.set()
+
+    def wait_continue(self, timeout=900):
+        with self._lock:
+            self.need_continue = True
+            self._continue_event.clear()
+        ok = self._continue_event.wait(timeout)
+        with self._lock:
+            self.need_continue = False
+            ans = self._continue_answer
+        return bool(ok and ans)
+
+    def submit_continue(self, answer):
+        with self._lock:
+            self._continue_answer = bool(answer)
+            self._continue_event.set()
+
+
+STATE = WebUIState()
+_WEBUI_ACTIVE = False
+
+
+def is_webui_active():
+    return _WEBUI_ACTIVE
+
+
+def publish_pin(pin):
+    """sb_pairsetup goi khi tao xong ma PIN — hien len web + PiP."""
+    STATE.set_pin(pin)
+
+
+def register_log_sink():
+    """Dang ky de moi log() cua sb_common cung chay vao trang web."""
+    try:
+        from sb_common import register_log_sink as _reg
+        _reg(STATE.add_log)
+    except Exception:
+        pass
+
+
+# ---------------- Giao dien web (tieng Viet, mau SignDev) ----------------
+WEBUI_HTML = """<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SignBoot — Cài SignDev</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  background:linear-gradient(180deg,#BCE6FF 0%,#eaf6ff 55%,#ffffff 100%);
+  color:#0b2a3d;min-height:100vh;padding:16px 14px 40px}
+.card{background:#fff;border-radius:20px;box-shadow:0 6px 24px rgba(1,92,146,.14);
+  padding:18px;margin:0 auto 14px;max-width:560px}
+h1{margin:0;font-size:22px;color:#015C92;text-align:center}
+.sub{text-align:center;color:#2D82B5;font-size:14px;margin:6px 0 0}
+.bar{height:12px;background:#BCE6FF;border-radius:99px;overflow:hidden;margin:14px 0 6px}
+.bar>i{display:block;height:100%;background:linear-gradient(90deg,#015C92,#2D82B5);
+  border-radius:99px;transition:width .4s}
+.stepnow{text-align:center;font-weight:700;font-size:15px;color:#015C92}
+.steps{display:flex;gap:6px;margin:12px 0 0}
+.steps span{flex:1;text-align:center;font-size:11px;color:#7aa7bf;padding:6px 2px;
+  border-radius:99px;background:#eaf6ff}
+.steps span.on{background:#015C92;color:#fff;font-weight:700}
+.steps span.done{background:#88CDF6;color:#015C92}
+.pin{text-align:center;background:linear-gradient(160deg,#015C92,#2D82B5);
+  color:#fff;border-radius:20px;padding:18px 10px 14px}
+.pin .lbl{font-size:15px;letter-spacing:2px;color:#BCE6FF;font-weight:700}
+.pin .num{font-size:64px;font-weight:800;letter-spacing:6px;line-height:1.1;margin:4px 0}
+.pin .hint{font-size:13px;color:#BCE6FF}
+button{width:100%;border:none;border-radius:16px;padding:15px;font-size:18px;
+  font-weight:700;background:#015C92;color:#fff;margin-top:10px}
+button.ghost{background:#fff;color:#015C92;border:2px solid #015C92}
+button:disabled{background:#88CDF6}
+label{display:block;font-weight:700;margin:12px 0 6px;font-size:15px}
+input{width:100%;padding:13px 14px;font-size:17px;border:2px solid #88CDF6;
+  border-radius:14px;outline:none;background:#f7fcff}
+input:focus{border-color:#015C92}
+.note{font-size:13px;color:#2D82B5;line-height:1.5}
+.err{background:#fde8e8;color:#a11;border-radius:14px;padding:12px;font-weight:700}
+.okbox{background:#e6f7ec;color:#146c2e;border-radius:14px;padding:12px;font-weight:700}
+video{width:100%;max-width:320px;background:#015C92;border-radius:14px;display:block;margin:0 auto}
+pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
+  background:#0b2a3d;color:#BCE6FF;border-radius:14px;padding:12px;
+  max-height:260px;overflow:auto;margin:0}
+.hidden{display:none}
+.warn{background:#fff4d6;color:#7a5200;border-radius:14px;padding:12px;font-size:14px;line-height:1.5}
+</style></head>
+<body>
+<div class="card"><h1>SignBoot — Cài SignDev</h1>
+<p class="sub">Chạy 1 lệnh là xong • Dùng Apple ID phụ • Mật khẩu chỉ gửi cho Apple</p>
+<div class="bar"><i id="bar" style="width:0%"></i></div>
+<div class="stepnow" id="stepnow">Đang chuẩn bị…</div>
+<div class="steps" id="steps"></div>
+<div class="note" id="device" style="text-align:center;margin-top:8px"></div>
+</div>
+
+<div class="card pin" id="pincard">
+<div class="lbl">MÃ PIN GHÉP NỐI</div>
+<div class="num" id="pin">------</div>
+<div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi</div>
+<canvas id="c" width="320" height="180" style="display:none"></canvas>
+<video id="v" muted loop playsinline autoplay></video><br>
+<button id="pip" type="button">Bật Picture-in-Picture</button>
+<p class="hint" id="pipmsg">Bấm nút này 1 lần để cửa sổ PiP hiện mã PIN nổi trên Cài đặt.</p>
+</div>
+
+<div class="card hidden" id="paircard">
+<h1 style="font-size:19px">Đã bấm “Pair” trong Cài đặt chưa?</h1>
+<p class="note">Nếu bạn đã bấm “Pair with signboot” trong Cài đặt, đã nhập mật khẩu máy rồi nhập mã PIN, thì bấm nút dưới để SignBoot chạy tiếp.</p>
+<button id="pairbtn" type="button">Tôi đã bấm Pair xong — Chạy tiếp</button>
+</div>
+
+<div class="card hidden" id="continuecard">
+<h1 style="font-size:19px">Chưa nối được iPhone</h1>
+<p class="note">Hãy kiểm tra: LocalDevVPN đã Connect chưa, Wi-Fi đang bật không, a-Shell đã được cấp quyền Mạng cục bộ chưa. Muốn thử tiếp dù chưa nối được không?</p>
+<button id="yesbtn" type="button">Thử tiếp</button>
+<button id="nobtn" type="button" class="ghost">Dừng lại</button>
+</div>
+
+<div class="card hidden" id="applecard">
+<h1 style="font-size:19px">Đăng nhập Apple ID</h1>
+<p class="note">Nên dùng <b>Apple ID phụ</b>, không dùng Apple ID chính của SideStore. Mật khẩu chỉ gửi cho Apple, không lưu lại.</p>
+<label for="email">Email Apple ID</label>
+<input id="email" type="email" placeholder="vidu@icloud.com" autocomplete="username">
+<label for="pw">Mật khẩu Apple ID</label>
+<input id="pw" type="password" placeholder="Mật khẩu" autocomplete="current-password">
+<button id="applebtn" type="button">Đăng nhập</button>
+<p class="note" id="applemsg"></p>
+</div>
+
+<div class="card hidden" id="facard">
+<h1 style="font-size:19px">Nhập mã xác thực 2FA</h1>
+<p class="note">Apple vừa gửi mã 6 số về thiết bị tin cậy hoặc tin nhắn SMS tới số điện thoại của Apple ID đó. Nhập mã vào đây.</p>
+<label for="code">Mã 2FA (6 số)</label>
+<input id="code" type="text" inputmode="numeric" maxlength="6" placeholder="123456">
+<button id="fabtn" type="button">Xác nhận mã</button>
+</div>
+
+<div class="card hidden" id="p12card">
+<h1 style="font-size:19px">Đặt mật khẩu cho file P12</h1>
+<p class="note">File P12 dùng để SignDev ký app sau này. Đặt một mật khẩu dễ nhớ, ví dụ 123456.</p>
+<label for="p12">Mật khẩu P12</label>
+<input id="p12" type="password" placeholder="Ví dụ: 123456">
+<button id="p12btn" type="button">Lưu mật khẩu P12</button>
+</div>
+
+<div class="card hidden" id="udidcard">
+<h1 style="font-size:19px">Nhập UDID của máy</h1>
+<p class="note">UDID có 40 ký tự. Lấy ở udid.tech hoặc trong SideStore.</p>
+<label for="udid">UDID (40 ký tự)</label>
+<input id="udid" type="text" maxlength="40" placeholder="00008030-...">
+<button id="udidbtn" type="button">Lưu UDID</button>
+</div>
+
+<div class="card hidden" id="ipacard">
+<h1 style="font-size:19px">Đường dẫn file IPA chưa ký</h1>
+<p class="note">File IPA SignDev chưa ký, lấy từ GitHub Artifacts.</p>
+<label for="ipa">Đường dẫn IPA</label>
+<input id="ipa" type="text" placeholder="/.../SignDev.ipa">
+<button id="ipabtn" type="button">Ký file IPA này</button>
+</div>
+
+<div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Vào Cài đặt &gt; Cài đặt chung &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev lên dùng. Sau này SignDev tự gia hạn trong tab Apple ID.</div></div>
+<div class="card hidden" id="errcard"><div class="err" id="errtext"></div></div>
+<div class="card"><h1 style="font-size:17px;text-align:left">Nhật ký chạy</h1><pre id="log">Đang chờ…</pre></div>
+<script>
+var PIN="------";
+var cv=document.getElementById('c'),cx=cv.getContext('2d');
+var v=document.getElementById('v');
+function drawPin(){cx.fillStyle='#015C92';cx.fillRect(0,0,320,180);
+cx.fillStyle='#BCE6FF';cx.font='bold 20px sans-serif';cx.textAlign='center';
+cx.fillText('MÃ PIN GHÉP NỐI',160,38);
+cx.fillStyle='#fff';cx.font='bold 64px sans-serif';cx.fillText(PIN,160,110);
+cx.fillStyle='#88CDF6';cx.font='16px sans-serif';cx.fillText('SignBoot đang chờ…',160,150);
+cx.fillStyle='#2D82B5';cx.fillRect(20,162,280*((Date.now()/1000%5)/5),8);}
+function draw(){drawPin();requestAnimationFrame(draw);}
+requestAnimationFrame(draw);
+try{v.srcObject=cv.captureStream(30);v.play();}catch(e){}
+document.getElementById('pip').onclick=async function(){
+try{await v.requestPictureInPicture();
+document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.';}
+catch(e){document.getElementById('pipmsg').textContent='Không bật được PiP trên trình duyệt này: '+e;}};
+function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
+function post(path,data,msgEl,btn){
+if(btn){btn.disabled=true;}
+fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(data||{})}).then(function(r){return r.json();}).then(function(j){
+if(btn){btn.disabled=false;}
+if(msgEl){msgEl.textContent=j.ok?'Đã nhận — đang chạy tiếp…':'Lỗi: '+(j.error||'không rõ');}
+}).catch(function(e){if(btn){btn.disabled=false;}if(msgEl){msgEl.textContent='Lỗi mạng: '+e;}});}
+document.getElementById('applebtn').onclick=function(){
+post('/api/appleid',{email:document.getElementById('email').value,
+password:document.getElementById('pw').value},
+document.getElementById('applemsg'),this);
+document.getElementById('pw').value='';};
+document.getElementById('fabtn').onclick=function(){
+post('/api/2fa',{code:document.getElementById('code').value},null,this);};
+document.getElementById('p12btn').onclick=function(){
+post('/api/p12',{password:document.getElementById('p12').value},null,this);
+document.getElementById('p12').value='';};
+document.getElementById('udidbtn').onclick=function(){
+post('/api/udid',{udid:document.getElementById('udid').value},null,this);};
+document.getElementById('ipabtn').onclick=function(){
+post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
+document.getElementById('pairbtn').onclick=function(){post('/api/pair-confirm',{},null,this);};
+document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answer:true},null,this);};
+document.getElementById('nobtn').onclick=function(){post('/api/continue',{answer:false},null,this);};
+var stepsEl=document.getElementById('steps');
+for(var i=1;i<=7;i++){var s=document.createElement('span');s.textContent='Bước '+i;stepsEl.appendChild(s);}
+function tick(){
+fetch('/api/status').then(function(r){return r.json();}).then(function(j){
+document.getElementById('bar').style.width=Math.round(j.step/7*100)+'%';
+document.getElementById('stepnow').textContent=j.step>0?('Bước '+j.step+'/7: '+j.step_title):j.step_title;
+var spans=stepsEl.children;
+for(var i=0;i<7;i++){spans[i].className=i+1<j.step?'done':(i+1===j.step?'on':'');}
+document.getElementById('device').textContent=j.device_info||'';
+if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
+show('pincard',j.step===2&&!!j.pin);
+show('paircard',!!j.need_pair_confirm);
+show('continuecard',!!j.need_continue);
+show('applecard',!!j.need_appleid);
+show('facard',!!j.need_2fa);
+show('p12card',!!j.need_p12);
+show('udidcard',!!j.need_udid);
+show('ipacard',!!j.need_ipa);
+show('donecard',!!j.done);
+show('errcard',!!j.error);
+if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
+document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
+}).catch(function(){});}
+setInterval(tick,1000);tick();
+</script></body></html>
+"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass  # khong ghi log request ra terminal
+
+    def _send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_html(self):
+        data = WEBUI_HTML.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if n <= 0 or n > 65536:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self._send_html()
+        elif self.path == "/api/status":
+            self._send_json(STATE.status())
+        else:
+            self._send_json({"ok": False, "error": "Không tìm thấy trang"}, 404)
+
+    def do_POST(self):
+        body = self._read_json()
+        try:
+            if self.path == "/api/appleid":
+                email = str(body.get("email") or "").strip()
+                if "@" not in email or not body.get("password"):
+                    self._send_json({"ok": False, "error": "Nhập đủ email và mật khẩu Apple ID"})
+                else:
+                    STATE.submit_appleid(email, body.get("password"))
+                    self._send_json({"ok": True})
+            elif self.path == "/api/2fa":
+                code = str(body.get("code") or "").strip()
+                if len(code) < 6:
+                    self._send_json({"ok": False, "error": "Mã 2FA phải đủ 6 số"})
+                else:
+                    STATE.submit_2fa(code)
+                    self._send_json({"ok": True})
+            elif self.path == "/api/p12":
+                if not body.get("password"):
+                    self._send_json({"ok": False, "error": "Nhập mật khẩu P12"})
+                else:
+                    STATE.submit_p12(body.get("password"))
+                    self._send_json({"ok": True})
+            elif self.path == "/api/udid":
+                if len(str(body.get("udid") or "").strip()) < 25:
+                    self._send_json({"ok": False, "error": "UDID quá ngắn — kiểm tra lại"})
+                else:
+                    STATE.submit_udid(body.get("udid"))
+                    self._send_json({"ok": True})
+            elif self.path == "/api/ipa":
+                if not str(body.get("path") or "").strip():
+                    self._send_json({"ok": False, "error": "Nhập đường dẫn file IPA"})
+                else:
+                    STATE.submit_ipa(body.get("path"))
+                    self._send_json({"ok": True})
+            elif self.path == "/api/pair-confirm":
+                STATE.submit_pair_confirm()
+                self._send_json({"ok": True})
+            elif self.path == "/api/continue":
+                STATE.submit_continue(bool(body.get("answer")))
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"ok": False, "error": "Không tìm thấy trang"}, 404)
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+
+def start_webui(port=WEBUI_PORT):
+    """Khoi dong server web o thread rieng, chi nghe 127.0.0.1.
+    Thu port 18080, ban thi doi port ke tiep (toi 18089).
+    Tra (server, port, url)."""
+    global _WEBUI_ACTIVE
+    last_err = None
+    for p in range(int(port), int(port) + 10):
+        try:
+            server = ThreadingHTTPServer((WEBUI_HOST, p), _Handler)
+            break
+        except Exception as e:
+            last_err = e
+            continue
+    else:
+        raise OSError("Khong mo duoc cong web UI 18080-18089: %s" % last_err)
+    STATE.url = "http://%s:%d/" % (WEBUI_HOST, p)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    _WEBUI_ACTIVE = True
+    register_log_sink()
+    _term_log("Web UI dang chay o %s (chi tren may nay)" % STATE.url)
+    return server, p, STATE.url
+
+
+def auto_open_url(url, popen=None, system=None, webbrowser_open=None):
+    """Tu mo URL web UI trong trinh duyet noi bo a-Shell — giong
+    sb_keepalive.auto_open_pip_page: internalbrowser -> open ->
+    webbrowser, khong bao gio crash. Tra ten cach mo duoc hoac None."""
+    import webbrowser
+    if popen is None:
+        popen = subprocess.Popen
+    if system is None:
+        system = os.system
+    if webbrowser_open is None:
+        webbrowser_open = webbrowser.open
+    try:
+        proc = popen(["internalbrowser", url],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+        if rc is None or rc == 0:
+            _term_log("Web UI: da tu mo bang internalbrowser")
+            return "internalbrowser"
+    except Exception as e:
+        _term_log("Web UI: internalbrowser khong mo duoc (%s)" % e)
+    try:
+        if system("open '%s' >/dev/null 2>&1 &" % url.replace("'", "'\\''")) == 0:
+            _term_log("Web UI: da tu mo bang open")
+            return "open"
+    except Exception as e:
+        _term_log("Web UI: open khong mo duoc (%s)" % e)
+    try:
+        if webbrowser_open(url):
+            _term_log("Web UI: da tu mo bang trinh duyet")
+            return "webbrowser"
+    except Exception as e:
+        _term_log("Web UI: webbrowser khong mo duoc (%s)" % e)
+    return None
+
+
+def _self_test():
+    """Test offline: server khoi dong tren 127.0.0.1, trang chu co tieng
+    Viet + nut PiP, /api/status tra JSON co buoc + PIN, POST Apple ID
+    duoc nhan ma mat khau KHONG lo ra log/status."""
+    import urllib.request
+    server, port, url = start_webui(18080)
+    try:
+        assert url.startswith("http://127.0.0.1:")
+        with urllib.request.urlopen(url, timeout=5) as r:
+            html = r.read().decode("utf-8")
+        assert "SignBoot" in html and "Picture-in-Picture" in html
+        assert "MÃ PIN GHÉP NỐI" in html and "Đăng nhập Apple ID" in html
+        assert "Bước " in html
+        publish_pin("364426")
+        STATE.set_step(2, "Ghép nối iPhone với chính nó")
+        STATE.add_log("log test khong chua mat khau")
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            st = json.loads(r.read().decode("utf-8"))
+        assert st["pin"] == "364426" and st["step"] == 2
+        assert "password" not in json.dumps(st)
+        # POST Apple ID: nhan duoc, nhung mat khau khong lo ra status/log.
+        req = urllib.request.Request(
+            url + "api/appleid",
+            data=json.dumps({"email": "test@icloud.com",
+                             "password": "MAT-KHAU-BI-MAT-123"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            st2 = json.loads(r.read().decode("utf-8"))
+        blob = json.dumps(st2) + "\n".join(STATE.logs)
+        assert "MAT-KHAU-BI-MAT-123" not in blob, "mat khau lo ra status/log!"
+        assert st2["need_appleid"] is False  # da co nguoi doi, event da set
+        # POST 2FA thieu so -> tu choi ro rang.
+        req = urllib.request.Request(
+            url + "api/2fa",
+            data=json.dumps({"code": "12"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is False
+        # auto_open: tat ca that bai -> None, khong raise.
+        assert auto_open_url(
+            url,
+            popen=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no")),
+            system=lambda c: 1,
+            webbrowser_open=lambda u: False) is None
+        print("sb_webui self-test: server 127.0.0.1 + trang tieng Viet + "
+              "PIN + POST Apple ID khong lo mat khau + auto-open fallback OK")
+        return 0
+    finally:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())
