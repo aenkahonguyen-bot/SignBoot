@@ -339,7 +339,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="num" id="pin">------</div>
 <div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
-<video id="v" muted loop playsinline autoplay style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
+<video id="v" muted loop playsinline style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
 <audio id="sil" loop></audio>
 <button id="pip" type="button">Bật Picture-in-Picture</button>
 <p class="hint" id="pipmsg">Bấm nút này 1 lần để cửa sổ PiP hiện mã PIN nổi trên Cài đặt.</p>
@@ -429,10 +429,19 @@ try{v.srcObject=cv.captureStream(8);}catch(e){}
 // v8.8 (theo siboot): video KHONG BAO GIO display:none — de o hop
 // 2x2 px, opacity 0.02 (WebKit dung frame neu an han). Phat lai khi
 // bi pause, khi trang an/hien, va moi 1 giay trong luc o PiP.
+// v9.0 (BariStore muc 9 muc 1): BO `autoplay` o the <video> + CHI phat
+// lai khi DANG O PiP — WKWebView cua a-Shell khong set
+// allowsInlineMediaPlayback nen MOI play() ngoai gesture bam nut deu
+// mo FULLSCREEN player tren iPhone, lam PiP tat (dung trieu chung
+// "PiP tu dong ngat" o v8.2). keepPlaying() chi dung TRONG gesture bam
+// nut PiP (PiP truoc, play() sau); cac duong phat lai nen (pause /
+// an-hien trang / moi 1 giay) dung replayIfPip() — chi play() khi
+// document.pictureInPictureElement da co.
 function keepPlaying(){try{if(v.paused){v.play();}}catch(e){}}
-v.addEventListener('pause',function(){setTimeout(keepPlaying,100);});
-document.addEventListener('visibilitychange',function(){keepPlaying();});
-setInterval(function(){if(document.pictureInPictureElement){keepPlaying();}},1000);
+function replayIfPip(){try{if(document.pictureInPictureElement&&v.paused){v.play();}}catch(e){}}
+v.addEventListener('pause',function(){setTimeout(replayIfPip,100);});
+document.addEventListener('visibilitychange',function(){replayIfPip();});
+setInterval(function(){replayIfPip();},1000);
 var actx=null;
 function startSilentAudio(){
 // v8.5: am thanh im lang lap — giu a-Shell song khi user sang Cai dat

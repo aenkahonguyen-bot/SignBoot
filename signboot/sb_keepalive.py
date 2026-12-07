@@ -48,7 +48,7 @@ p.note{font-size:17px;font-weight:bold}</style></head>
 Nut PiP phai bam bang tay 1 lan (iOS bat buoc) — sau do ma PIN hien
 luon tren cua so PiP noi tren man hinh.</p>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
-<video id="v" muted loop playsinline autoplay></video><br>
+<video id="v" muted loop playsinline></video><br>
 <audio id="sil" loop></audio>
 <p id="msg"></p>
 <script>
@@ -86,10 +86,18 @@ try { v.srcObject = cv.captureStream(8); } catch(e){}
 // v8.8 (theo siboot): phat lai khi bi pause, khi trang an/hien, va
 // moi 1 giay trong luc o PiP — WebKit tam dung video khi a-Shell
 // roi khoi man hinh truoc.
+// v9.0 (BariStore muc 9 muc 1): BO `autoplay` o the <video> + CHI phat
+// lai khi DANG O PiP — WKWebView cua a-Shell khong set
+// allowsInlineMediaPlayback nen MOI play() ngoai gesture bam nut deu
+// mo FULLSCREEN player tren iPhone, lam PiP tat (dung trieu chung
+// "PiP tu dong ngat" o v8.2). keepPlaying() chi dung TRONG gesture bam
+// nut PiP (PiP truoc, play() sau); cac duong phat lai nen dung
+// replayIfPip() — chi play() khi document.pictureInPictureElement da co.
 function keepPlaying(){ try { if (v.paused) { v.play(); } } catch(e){} }
-v.addEventListener('pause', function(){ setTimeout(keepPlaying, 100); });
-document.addEventListener('visibilitychange', function(){ keepPlaying(); });
-setInterval(function(){ if (document.pictureInPictureElement) { keepPlaying(); } }, 1000);
+function replayIfPip(){ try { if (document.pictureInPictureElement && v.paused) { v.play(); } } catch(e){} }
+v.addEventListener('pause', function(){ setTimeout(replayIfPip, 100); });
+document.addEventListener('visibilitychange', function(){ replayIfPip(); });
+setInterval(function(){ replayIfPip(); }, 1000);
 document.getElementById('pip').onclick = function(){
   // v8.9 (BariStore muc 9): am thanh im lang DUNG CHUAN la phan tu
   // <audio> lap file WAV im lang 1 giay (8kHz, 16-bit mono, toan so 0)

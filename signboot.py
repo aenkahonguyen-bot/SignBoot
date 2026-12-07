@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 8.9.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 9.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -209,14 +209,14 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v8.9: SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' OK")
+    print("  ✓ Pair-Setup host v9.0: SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + log ket noi #N OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     import sb_mockdevice
     assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v8.9: full M1-M6 + PIN-o-M1 + test am + --diag OK")
+    print("  ✓ Mock iPhone nghiem ngat v9.0: full M1-M6 + PIN-o-M1 + test am + M1 cham 20 giay cung ket noi + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")

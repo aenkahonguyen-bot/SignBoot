@@ -1,4 +1,9 @@
-# sb_mockdevice.py — signboot v8.7: mock iPhone NGHIEM NGAT + che do chan doan.
+# sb_mockdevice.py — signboot v9.0: mock iPhone NGHIEM NGAT + che do chan doan.
+#
+# v9.0 (2026-12-07): mock doi theo dang BariStore (forRequestIdentifier=0
+#   SO NGUYEN, KHONG correlationIdentifier) — tu choi dang echo v8.9;
+#   them test (7): M1 cham 20 giay tren CUNG ket noi (mo phong nhap
+#   passcode), host phai toi duoc M2.
 #
 # Muc dich: kiem tra host Pair-Setup theo DUNG hanh vi may that, thay vi
 # mock de tinh cu (chi doi chieu server/client CUNG code — khong bao gio
@@ -173,22 +178,23 @@ class StrictMockDevice:
         except Exception:
             self._v(False, "handshake: khong co message.plain._0.response")
             return False
-        _chk(set(resp.keys()) == {"forRequestIdentifier", "_1",
-                                  "correlationIdentifier"},
-             "handshake: response co 3 khoa forRequestIdentifier/_1/"
-             "correlationIdentifier (nhan %s)" % sorted(resp.keys()))
+        _chk(set(resp.keys()) == {"forRequestIdentifier", "_1"},
+             "handshake: response co 2 khoa forRequestIdentifier/_1 "
+             "(KHONG correlationIdentifier — dang BariStore, nhan %s)"
+             % sorted(resp.keys()))
         _chk(type(resp.get("forRequestIdentifier")) is int
              and resp.get("forRequestIdentifier") == 0,
              "handshake: forRequestIdentifier == 0 (SO NGUYEN, nhan %r)"
              % resp.get("forRequestIdentifier"))
-        # v8.9 — to hop chua bao gio thu: forRequestIdentifier=0 SO NGUYEN
-        # + correlationIdentifier echo {"value": <corr may gui>}. RemoteXPC
-        # ghep phan hoi voi request bang correlationIdentifier; v8.6 bo han
-        # truong nay cung that bai tren may that nhu v8.4 (echo chuoi vao
-        # forRequestIdentifier). Mock chi gui M1 khi ca 2 deu dung.
-        _chk(resp.get("correlationIdentifier") == {"value": self._corr},
-             "handshake: correlationIdentifier echo == {'value': %r} "
-             "(nhan %r)" % (self._corr, resp.get("correlationIdentifier")))
+        # v9.0 — quay ve DANG BARISTORE (nhu v8.6): forRequestIdentifier=0
+        # SO NGUYEN + KHONG correlationIdentifier. Day la dang DUY NHAT
+        # co bang chung ghep noi that (12 lan, BariStore). To hop v8.9
+        # (0 + echo correlationIdentifier) la phong doan chua bao gio
+        # duoc chung minh tren may that, va lan chay v8.9 cung that bai
+        # — mock tu choi dang echo nay.
+        _chk("correlationIdentifier" not in resp,
+             "handshake: KHONG co correlationIdentifier (nhan %r)"
+             % resp.get("correlationIdentifier"))
         try:
             hs0 = resp["_1"]["handshake"]["_0"]
         except Exception:
@@ -463,12 +469,17 @@ class StrictMockDevice:
             except Exception:
                 pass
 
-    def run_full(self, pin):
-        """Full M1-M6. Tra True neu moi buoc dat."""
+    def run_full(self, pin, m1_delay=0.0):
+        """Full M1-M6. Tra True neu moi buoc dat. m1_delay: giay cho
+        giua handshake va M1 tren CUNG ket noi (v9.0: mo phong user
+        nhap mat khau may / passcode — host phai cho M1 toi 120 giay
+        ma khong dong ket noi, khong chan listener)."""
         try:
             self.send_handshake()
             if not self.recv_validate_handshake():
                 return False
+            if m1_delay:
+                time.sleep(m1_delay)
             self.send_m1()
             if self.recv_validate_m2() is None:
                 return False
@@ -535,7 +546,8 @@ def run_diag(sink=None):
 
 def _self_test():
     """Full M1-M6 giua host that (_try_session) va mock nghiem ngat +
-    2 test am (host sai dang v8.5, host cham 6 giay)."""
+    2 test am (host sai dang v8.5, host dang echo v8.9) + test cham
+    M1 tren cung ket noi (v9.0)."""
     from sb_pairsetup import _make_session_ctx, _try_session
 
     # (1) Full M1-M6: PIN doc tu noi user thay (web STATE.pin) — chung
@@ -616,10 +628,10 @@ def _self_test():
     h1.close()
     print("PASS: test am host sai dang v8.5 — mock tu choi, khong gui M1 OK")
 
-    # (2b) Test am v8.9: host dang v8.6 (forRequestIdentifier=0 SO NGUYEN,
-    # KHONG co correlationIdentifier) — mock KHONG gui M1 (RemoteXPC
-    # ghep phan hoi bang correlationIdentifier; v8.6 that bai tren may
-    # that dung dang nay).
+    # (2b) Test am v9.0: host dang v8.9 (forRequestIdentifier=0 SO NGUYEN
+    # + correlationIdentifier echo) — mock KHONG gui M1 (dang BariStore
+    # khong co truong nay; to hop v8.9 la phong doan chua bao gio duoc
+    # chung minh tren may that, lan chay v8.9 cung that bai).
     h1b, m1bs = socket.socketpair()
     bad_mock_b = StrictMockDevice(m1bs, "IDENT-XB", bytes(16))
     bad_b = {"m1_seen": False}
@@ -630,6 +642,7 @@ def _self_test():
             assert req["message"]["plain"]["_0"]["request"]["_0"]["handshake"]
             resp = {"message": {"plain": {"_0": {"response": {
                 "forRequestIdentifier": 0,
+                "correlationIdentifier": {"value": "nVnsUG"},
                 "_1": {"handshake": {"_0": {
                     "wireProtocolVersion": 26}}}}}}},
                 "originatedBy": "device", "sequenceNumber": 0}
@@ -646,13 +659,13 @@ def _self_test():
 
     btb = threading.Thread(target=_bad_host_b, daemon=True)
     btb.start()
-    assert bad_mock_b.run_handshake_m1_m2() is False, "mock phai tu choi dang v8.6 (khong echo corr)"
-    assert not bad_mock_b.m1_sent, "mock KHONG duoc gui M1 khi thieu echo correlationIdentifier"
+    assert bad_mock_b.run_handshake_m1_m2() is False, "mock phai tu choi dang v8.9 (echo correlationIdentifier)"
+    assert not bad_mock_b.m1_sent, "mock KHONG duoc gui M1 khi co correlationIdentifier echo"
     btb.join(timeout=5)
     assert not bad_b.get("m1_seen"), "host gia thay M1 — test am vo nghia"
     assert "err" not in bad_b, bad_b.get("err")
     h1b.close()
-    print("PASS: test am host dang v8.6 (khong echo correlationIdentifier) — mock tu choi, khong gui M1 OK")
+    print("PASS: test am host dang v8.9 (echo correlationIdentifier) — mock tu choi, khong gui M1 OK")
 
     # (3) Test am: host cham 6 giay moi tra handshake — mock dong truoc
     # M1 (qua han 5 giay), ghi verdict "qua 5 giay".
@@ -769,7 +782,36 @@ def _self_test():
     assert host6["res"]["identifier"] == ctx6["identifier"], host6
     srv6.close()
     print("PASS: ket noi #1 dong truoc M1 + ket noi #2 M1 cham 15 giay — host toi duoc M2, full M1-M6 OK")
-    print("sb_mockdevice self-test: 6/6 passed")
+
+    # (7) v9.0 — bien the CUNG ket noi: mock handshake xong, cho 20 giay
+    # (user nhap mat khau may / passcode) roi gui M1 tren CUNG ket noi
+    # #1 — host PHAI toi duoc M2 (M1_TIMEOUT 120 giay), va log phai ghi
+    # ro M1 den o ket noi #1 sau ~20 giay ke tu phan hoi handshake.
+    from sb_webui import STATE as _STATE7
+    _STATE7.pin = "------"
+    ctx7 = _make_session_ctx("123456")
+    h7, m7s = socket.socketpair()
+    mock7 = StrictMockDevice(m7s, ctx7["identifier"], ctx7["alt_irk"])
+    stats7 = {"connections": 1, "last_step": "cho ket noi",
+              "last_error": "", "probes": 0}
+    host7 = {}
+
+    def _host7():
+        host7["res"] = _try_session(
+            h7, ("127.0.0.1", 0), ctx7, stats=stats7,
+            msg_timeout=30, save=False, conn_no=1)
+
+    t7 = threading.Thread(target=_host7, daemon=True)
+    t7.start()
+    _t7 = time.time()
+    passed7 = mock7.run_full("123456", m1_delay=20)
+    _elapsed7 = time.time() - _t7
+    t7.join(timeout=30)
+    assert passed7, [t2 for p, t2 in mock7.verdicts if not p]
+    assert isinstance(host7.get("res"), dict), host7
+    assert _elapsed7 >= 20, "M1 phai den sau >=20 giay (mo phong nhap passcode), thuc te %.1f giay" % _elapsed7
+    print("PASS: M1 cham 20 giay tren CUNG ket noi (mo phong nhap passcode) — host toi duoc M2, full M1-M6 OK")
+    print("sb_mockdevice self-test: 7/7 passed")
     return 0
 
 
