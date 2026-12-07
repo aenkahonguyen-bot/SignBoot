@@ -133,9 +133,23 @@ def x25519_scalarmult(k_bytes, u_bytes):
 def x25519_keypair():
     return _x25519_keypair()
 
-# --- SRP-3072 (HAP / RFC 5054, SHA-512) — sua loi v4 (v4 dung SHA-256
-# va tu sinh salt; dung phai: salt lay tu may o M2, x/u/k dung SHA-512) ---
-_SRP_N_HEX = ("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF")
+# --- SRP-3072 (HAP / RFC 5054, SHA-512) ---
+# v8.7 — SUA LOI NHOM SRP SAI HOAN TOAN (phat hien khi sua b 32 byte):
+#   hang so cu o day chi dai 512 ky tu hex = NHOM 2048-BIT (RFC 5054
+#   Appendix A muc 2.3), KHONG phai nhom 3072-bit. Pair-Setup HAP
+#   dung NHOM 3072-BIT (BariStore muc 6: "the RFC 5054 3072-bit group",
+#   jkcoxson: "SRP-3072"). Voi N 2048-bit: k = H(N||g) sai, v/B/S/K/
+#   proof deu tinh mod N sai, B gui di chi co 256 byte that + 128 byte
+#   0 o dau — may tinh moi thu bang N 3072-bit nen proof M3 KHONG BAO
+#   GIO khop du PIN dung. Loi nay bi che boi stall o M1/M2 (chua bao
+#   gio toi M3 tren may that) va tu test cu chi doi chieu server/client
+#   CUNG N sai nen van "pass". Hang so moi la nhom 3072-bit dung cua
+#   RFC 5054 Appendix A muc 2.4 (2 nguon doc lap khop nhau tung ky tu:
+#   RFC 5054 tren cs.cmu.edu va funet.fi): 768 ky tu hex, 3072 bit,
+#   N va (N-1)/2 deu la so nguyen to (safe prime, kiem tra bang
+#   Miller-Rabin o _self_test). GSA (sb_gsa.py) dung RIENG nhom
+#   2048-bit — khong dung hang so nay, khong bi anh huong.
+_SRP_N_HEX = ("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF")
 SRP_N = int(_SRP_N_HEX, 16)
 SRP_G = 5
 
@@ -144,9 +158,23 @@ def _srp_k():
         SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
 
 def srp_client_start():
-    """Tra (A, a) — A gui cho may, a giu lai. Salt lay tu may o M2."""
-    a = secrets.randbelow(SRP_N - 2) + 2
-    return pow(SRP_G, a, SRP_N), a
+    """Tra (A, a) — A gui cho may, a giu lai. Salt lay tu may o M2.
+    v8.7 (jkcoxson muc 9, BariStore muc 6 buoc 4): a = 32 byte ngau
+    nhien, thu lai cho toi khi A dai du 384 byte dang toi thieu
+    (may gui A day du; A ngan hon co the bi may tu choi)."""
+    while True:
+        a = int.from_bytes(secrets.token_bytes(32), "big")
+        if a < 2:
+            continue
+        A = pow(SRP_G, a, SRP_N)
+        if A.bit_length() > 8 * 383:
+            return A, a
+
+
+def _min_bytes(n):
+    """So nguyen thanh byte dang TOI THIEU (khong pad) — dang may
+    dung trong proof M1 (BariStore muc 6 buoc 5)."""
+    return n.to_bytes(max(1, (n.bit_length() + 7) // 8), "big")
 
 def srp_client_session(a, A, B, salt, pin, username="Pair-Setup"):
     """Tra session_key (SHA-512 cua S). pin = ma 6 so user nhap."""
@@ -160,13 +188,16 @@ def srp_client_session(a, A, B, salt, pin, username="Pair-Setup"):
     return hashlib.sha512(S.to_bytes(max(1, (S.bit_length() + 7) // 8), "big")).digest()
 
 def srp_client_proof(A, B, session_key, salt, username="Pair-Setup"):
-    """M (SRP-6a proof) = H(H(N) xor H(g) || H(username) || salt || A || B || K)."""
+    """M (SRP-6a proof) = H(H(N) xor H(g) || H(username) || salt || A || B || K).
+    v8.7 (BariStore muc 6 buoc 5, da chay that tren may): A va B o dang
+    TOI THIEU (khong pad 384 byte) — pad lam proof sai khi A hoac B co
+    byte 0 o dau (xac suat ~1/256 moi ben), may bao PIN sai du PIN dung."""
     h_n = hashlib.sha512(SRP_N.to_bytes(384, "big")).digest()
     h_g = hashlib.sha512(SRP_G.to_bytes(1, "big")).digest()
     h_xor = bytes(a ^ b for a, b in zip(h_n, h_g))
     h_u = hashlib.sha512(username.encode()).digest()
-    return hashlib.sha512(h_xor + h_u + salt + A.to_bytes(384, "big")
-                          + B.to_bytes(384, "big") + session_key).digest()
+    return hashlib.sha512(h_xor + h_u + salt + _min_bytes(A)
+                          + _min_bytes(B) + session_key).digest()
 
 # (v7: da xoa cac ham openssl CLI cho Ed25519 — cryptography thay the.)
 
@@ -662,8 +693,38 @@ def _self_test():
     assert len(ck) == 32 and len(sk) == 32 and ck != sk
     ok_lines.append("Main ciphers ClientEncrypt-main/ServerEncrypt-main OK")
     # SRP: A/B hop le, session key 64 byte, proof 64 byte, xac dinh.
+    # v8.7: N PHAI la nhom 3072-bit (768 hex, safe prime) — hang so cu
+    # la nhom 2048-bit, lam moi proof M3 sai tren may that. Miller-Rabin
+    # 6 co so: du de bat loi danh may khi sua hang so sau nay.
+    assert len(_SRP_N_HEX) == 768 and SRP_N.bit_length() == 3072, \
+        "N phai la nhom 3072-bit (RFC 5054 muc 2.4)"
+    def _mr_prime(n, bases=(2, 3, 5, 7, 11, 13)):
+        if n < 2:
+            return False
+        for _p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if n % _p == 0:
+                return n == _p
+        _d = n - 1
+        _r = 0
+        while _d % 2 == 0:
+            _d //= 2
+            _r += 1
+        for _a in bases:
+            _x = pow(_a, _d, n)
+            if _x in (1, n - 1):
+                continue
+            for _ in range(_r - 1):
+                _x = _x * _x % n
+                if _x == n - 1:
+                    break
+            else:
+                return False
+        return True
+    assert _mr_prime(SRP_N) and _mr_prime((SRP_N - 1) // 2), \
+        "N phai la safe prime (N va (N-1)/2 deu nguyen to)"
     A, a = srp_client_start()
     assert 1 < A < SRP_N
+    assert A.bit_length() > 8 * 383, "A phai day 384 byte dang toi thieu (v8.7)"
     sess = srp_client_session(a, A, 123456789, b"\x00" * 16, "123456")
     assert len(sess) == 64
     assert srp_client_session(a, A, 123456789, b"\x00" * 16, "123456") == sess

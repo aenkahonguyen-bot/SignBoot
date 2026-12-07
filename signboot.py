@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-# signboot 8.6.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 8.7.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
+# v8.7: sua loi chuyen sau luong Pair-Setup (nhom SRP 3072-bit dung,
+# proof M1 dang toi thieu, B day 384 byte, moi ket noi 1 thread,
+# attemptPairVerify dung ngay, PIN moi khi PIN cu sai, cong du phong,
+# ten host doi theo identity, OPACK back-reference, bc-subnet tro lai)
+# + mock iPhone nghiem ngat (sb_mockdevice) + --diag.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
 #   python3 signboot.py --selftest     (tu test phan lam duoc offline)
+#   python3 signboot.py --diag         (chan doan handshake+M1+M2 vs mock)
 #   python3 signboot.py --help
 # Can: thu vien `cryptography` cua a-Shell (3.4.8) + quyen Local Network
 # cho a-Shell (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo).
@@ -199,13 +205,18 @@ def selftest():
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
-    print("  ✓ mDNS unicast v7: goi tin + 7 TXT + authTag base64 OK")
+    print("  ✓ mDNS unicast v7 + v8.7 (ten host doi theo identity + bc-subnet + duong loi tat vinh vien) OK")
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v8.6: SRP + handshake + M1-M6 tron qua TCP that (M1 plain) + ket noi rac/timeout OK")
+    print("  ✓ Pair-Setup host v8.7: SRP-3072 dung + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' OK")
     assert sb_rppairing._self_test() == 0
-    print("  ✓ RPPairing: X25519/HKDF/SRP/OPack OK")
+    print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
+    # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
+    # test am (host sai dang, host cham) + run_diag.
+    import sb_mockdevice
+    assert sb_mockdevice._self_test() == 0
+    print("  ✓ Mock iPhone nghiem ngat v8.7: full M1-M6 + test am + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -375,15 +386,20 @@ def main():
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:
         print("signboot %s — cai %s (%s) lan dau, bang Apple ID cua chinh ban." % (SIGNBOOT_VERSION, TARGET_APP_NAME, TARGET_BUNDLE_ID))
-        print("Dung: python3 signboot.py [--cli | --check | --selftest | --ipa <duong-dan-IPA>]")
+        print("Dung: python3 signboot.py [--cli | --check | --selftest | --diag | --ipa <duong-dan-IPA>]")
         print("Mac dinh (v8): mo giao dien web tieng Viet o http://127.0.0.1:18080/")
         print("  --cli: chay luong terminal cu (go lenh trong a-Shell, debug).")
+        print("  --diag: chan doan handshake+M1+M2 vs mock iPhone nghiem ngat (khong can may that).")
         print("Can: iOS 27+, Wi-Fi, LocalDevVPN da Connect, a-Shell/a-Shell mini, Apple ID PHU.")
         print("Va: a-Shell duoc cap quyen Local Network (Cai dat > Mang cuc bo).")
         return 0
     if "--selftest" in args:
         selftest()
         return 0
+    if "--diag" in args:
+        # v8.7: chi chay handshake+M1+M2 vs mock, khong can may that.
+        from sb_mockdevice import run_diag
+        return run_diag()
 
     print("signboot %s — cai %s lan dau (chi 1 app nay, khong cai app khac)" % (SIGNBOOT_VERSION, TARGET_APP_NAME))
     print("CANH BAO: hay dung Apple ID PHU, khong dung Apple ID chinh.")

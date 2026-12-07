@@ -1,5 +1,10 @@
 # sb_webui.py — signboot v8: giao dien web chay tren chinh may (127.0.0.1).
 #
+# v8.7: them nut "Chay chan doan (mock)" + /api/diag — chay rieng
+# handshake + M1 + M2 giua host that va mock iPhone nghiem ngat
+# (sb_mockdevice.run_diag), ket qua hien o the <pre id="diag">, de lan
+# toi may that loi thi so sanh voi lan chay local da biet dung nay.
+#
 # 100% code cua SignDev, viet moi tu dau. Chi dung Python stdlib
 # (http.server, khong them thu vien nao). Server CHI nghe 127.0.0.1
 # (chi chinh may nay mo duoc, khong ai tren mang mo duoc).
@@ -66,6 +71,7 @@ class WebUIState:
         self.done = False
         self.error = ""
         self.device_info = ""
+        self.diag_result = ""  # v8.7: ket qua lan chay chan doan gan nhat
         self.url = ""
         self._appleid_event = threading.Event()
         self._twofa_event = threading.Event()
@@ -111,6 +117,11 @@ class WebUIState:
         with self._lock:
             self.device_info = str(text or "")
 
+    def set_diag(self, text):
+        """v8.7: luu ket qua chan doan (chuoi nhieu dong) de web hien."""
+        with self._lock:
+            self.diag_result = str(text or "")
+
     def status(self):
         """Tra ve cho trang web — KHONG BAO GIO chua mat khau / ma 2FA."""
         with self._lock:
@@ -124,6 +135,7 @@ class WebUIState:
                 "need_continue": self.need_continue,
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
+                "diag": self.diag_result,
             }
 
     # ---------- cho form tu trang web (thread chay 7 buoc doi) ----------
@@ -390,6 +402,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 
 <div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Vào Cài đặt &gt; Cài đặt chung &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev lên dùng. Sau này SignDev tự gia hạn trong tab Apple ID.</div></div>
 <div class="card hidden" id="errcard"><div class="err" id="errtext"></div></div>
+<div class="card"><h1 style="font-size:17px;text-align:left">Chẩn đoán ghép nối (mock iPhone)</h1><p class="note">Chạy thử handshake + M1 + M2 với một iPhone giả nghiêm ngặt ngay trên máy này (không cần iPhone thật). Nếu chẩn đoán ĐẠT mà máy thật vẫn lỗi, lỗi nằm ở phía máy thật / mạng / a-Shell bị tạm dừng — không phải ở dạng tin host gửi.</p><button id="diagbtn" type="button">Chạy chẩn đoán (mock)</button><pre id="diag">Chưa chạy chẩn đoán.</pre></div>
 <div class="card"><h1 style="font-size:17px;text-align:left">Nhật ký chạy</h1><pre id="log">Đang chờ…</pre></div>
 <script>
 var PIN="------";
@@ -447,6 +460,7 @@ post('/api/udid',{udid:document.getElementById('udid').value},null,this);};
 document.getElementById('ipabtn').onclick=function(){
 post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
 document.getElementById('pairbtn').onclick=function(){post('/api/pair-confirm',{},null,this);};
+document.getElementById('diagbtn').onclick=function(){document.getElementById('diag').textContent='Đang chạy chẩn đoán…';post('/api/diag',{},null,this);}; // ket qua hien qua tick() 1 giay/lan tu /api/status
 document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answer:true},null,this);};
 document.getElementById('nobtn').onclick=function(){post('/api/continue',{answer:false},null,this);};
 var stepsEl=document.getElementById('steps');
@@ -469,6 +483,7 @@ show('udidcard',!!j.need_udid);
 show('ipacard',!!j.need_ipa);
 show('donecard',!!j.done);
 show('errcard',!!j.error);
+if(j.diag){document.getElementById('diag').textContent=j.diag;}
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
 }).catch(function(){});}
@@ -557,6 +572,16 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/pair-confirm":
                 STATE.submit_pair_confirm()
                 self._send_json({"ok": True})
+            elif self.path == "/api/diag":
+                # v8.7: chay chan doan handshake+M1+M2 vs mock nghiem
+                # ngat (lazy import de tranh vong tron import).
+                from sb_mockdevice import run_diag
+                lines = []
+                code = run_diag(sink=lines.append)
+                text = "\n".join(lines)
+                STATE.set_diag(text)
+                self._send_json({"ok": True, "passed": code == 0,
+                                 "diag": text})
             elif self.path == "/api/continue":
                 STATE.submit_continue(bool(body.get("answer")))
                 self._send_json({"ok": True})

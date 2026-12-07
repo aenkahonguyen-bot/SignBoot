@@ -1,5 +1,20 @@
-# sb_mdns.py — signboot v8.6: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v8.7: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
 #
+# v8.7 (2026-12-07) — SUA CHUYEN SAU theo BariStore docs/pairing.md
+#   muc 3 + muc 4 (da chay that 12 lan):
+#   (a) Ten host SRV/A doi theo tung identity: "signboot-<8 hex>.local"
+#       (BariStore dung "baristore-<8 hex>.local") thay vi "signboot.local"
+#       co dinh moi lan chay — ten co dinh la 1 dinh danh on dinh cua
+#       host ben canh UUID, may co the nho no khi quyet dinh doi
+#       Pair-Verify thay vi Pair-Setup. Ban ghi A phai trung ten SRV.
+#   (b) Quang ba lai qua CA 3 duong nhu BariStore muc 4 (uni-wifi +
+#       bc-subnet + uni6) — v7.7 xoa bc-subnet vi Errno 13 moi giay.
+#       Nguyen nhan that co the la socket KHONG bat SO_BROADCAST
+#       (gui broadcast khong co co nay bi iOS tu choi). v8.7 bat
+#       SO_BROADCAST tren socket chung + socket tam; neu 1 duong van
+#       loi thi TAT DUONG DO vinh vien trong lan chay nay (ghi log
+#       1 lan) thay vi spam loi moi giay — dung quy tac BariStore muc 8
+#       "1 duong bi tu choi khong lam dung cac duong khac".
 # v8.4 (2026-12-07) — sua theo BANG CHUNG LOG THAT (IMG_6100, 15:14:18):
 #   goi query 631 byte tu 192.168.1.4:5353 "giai khong duoc — tra loi bang
 #   goi mac dinh". 2 kha nang: (a) iOS gui query NHIEU QUESTION trong 1
@@ -325,11 +340,14 @@ def build_mdns_packet(service_instance, host_name, port, txt_records, ttl=120, h
     return pkt
 
 
-def _query_matches_us(q):
+def _query_matches_us(q, host_name=None):
     """Query nay co hoi dich vu cua minh khong? Tra True neu BAT KY
     question nao trong goi (v8.4: goi co the co nhieu question) hoi ten
     dich vu, ten instance, ten host, hoac _services._dns-sd.
-    Query khong giai duoc thi tra False (khong tra loi bua)."""
+    Query khong giai duoc thi tra False (khong tra loi bua).
+    host_name: ten host SRV/A cua lan chay nay (v8.7 doi theo identity,
+    vd "signboot-AB12CD34.local") — neu khong truyen thi chap nhan bat
+    ky ten "signboot-*.local" nao + ten cu "signboot.local"."""
     if q is None:
         return False
     questions = q.get("questions") or [q]
@@ -337,8 +355,15 @@ def _query_matches_us(q):
         name = item.get("qname", "").lower()
         if (name == SERVICE_TYPE + "."
                 or name == "_services._dns-sd._udp.local."
-                or name.endswith("._remotepairing-pairable-host._tcp.local.")
-                or name == "signboot.local."):
+                or name.endswith("._remotepairing-pairable-host._tcp.local.")):
+            return True
+        if host_name and name == host_name.lower() + ".":
+            return True
+        if not host_name and name.startswith("signboot-") and name.endswith(".local."):
+            # Chi khi goi o muc module (khong biet ten host cua lan chay
+            # nay, vd _is_mdns_query): chap nhan bat ky signboot-*.local.
+            return True
+        if name == "signboot.local.":
             return True
     return False
 
@@ -382,6 +407,7 @@ class MDNSAdvertiser:
         self._stop = threading.Event()
         self._thread = None
         self._sock = None  # v7.6: 1 socket duy nhat bind 0.0.0.0:5353, dung chung cho nghe + gui
+        self._dead_dests = set()  # v8.7: dich nao loi thi tat vinh vien, khong spam
         self.send_count = 0
         self.queries_received = 0  # v7.7: so query mDNS da nhan duoc
         self.responses_sent = 0    # v7.7: so tra loi query da gui duoc
@@ -389,14 +415,22 @@ class MDNSAdvertiser:
         self.active_interface = self.host_ip
 
     def _compute_destinations(self):
-        """List cac dich unicast: ('v4', ip) / ('v6', addr, scope)."""
+        """List cac dich unicast: ('v4', ip) / ('v6', addr, scope).
+        v8.7 (BariStore muc 4): CA 3 duong — uni-wifi + bc-subnet +
+        uni6, cung 1 ten + 1 identity + cung 1 goi tin. Broadcast
+        subnet duoc them lai (v7.7 xoa vi Errno 13 moi giay — co the
+        do socket khong bat SO_BROADCAST); neu duong nao loi thi
+        _send_once se tat no vinh vien trong lan chay nay (ghi log
+        1 lan), khong spam, khong lam dung cac duong khac."""
         dests = []
-        # v7.7 — CHI gui toi IP Wi-Fi cua chinh may. Broadcast subnet
-        # (192.168.0.255) da XOA HOAN TOAN: iOS chan gui broadcast tu
-        # a-Shell bang '[Errno 13] Permission denied' moi giay (IMG_6088),
-        # khong giup iPhone thay host, chi lam nhieu log. Khong thu lai.
         if self.host_ip and not self.host_ip.startswith("127."):
             dests.append(("v4", self.host_ip))
+            try:
+                bcast = subnet_broadcast(self.host_ip)
+            except Exception:
+                bcast = None
+            if bcast and bcast != self.host_ip:
+                dests.append(("v4", bcast))
         for addr, scope in local_ipv6_addresses():
             dests.append(("v6", addr, scope))
         return dests
@@ -415,9 +449,15 @@ class MDNSAdvertiser:
         lien tuc moi giay (khong nhan duoc cau tra loi hop le) va muc
         'Cac thiet bi khac' cu xoay mai. Gio dung CHUNG 1 socket da bind
         0.0.0.0:5353 (self._sock) cho MOI lan gui; neu chua bind duoc
-        thi moi dung socket tam (va ghi warn). Tra so dich gui thanh cong."""
+        thi moi dung socket tam (va ghi warn). Tra so dich gui thanh cong.
+        v8.7: duong nao loi (vd broadcast bi tu choi) thi TAT vinh vien
+        trong lan chay nay (self._dead_dests, ghi log 1 lan) — khong
+        spam loi moi giay nhu v7.7, khong lam dung cac duong khac.
+        Socket tam gui broadcast phai bat SO_BROADCAST truoc."""
         ok_n = 0
-        for d in self.destinations:
+        for d in list(self.destinations):
+            if d in self._dead_dests:
+                continue
             try:
                 if self._sock is not None:
                     if d[0] == "v4":
@@ -425,10 +465,12 @@ class MDNSAdvertiser:
                     else:
                         self._sock.sendto(packet, (d[1], MDNS_PORT, 0, d[2]))
                 elif d[0] == "v4":
-                    # v7.7: khong con dich broadcast nen khong can SO_BROADCAST.
                     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    s.sendto(packet, (d[1], MDNS_PORT))
-                    s.close()
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        s.sendto(packet, (d[1], MDNS_PORT))
+                    finally:
+                        s.close()
                 else:
                     s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
                     s.sendto(packet, (d[1], MDNS_PORT, 0, d[2]))
@@ -438,7 +480,10 @@ class MDNSAdvertiser:
                     log("mDNS unicast: da gui toi %s (tu port 5353: %s)"
                         % (self._dest_label(d), "co" if self._sock is not None else "KHONG - socket tam"))
             except Exception as e:
-                warn("mDNS unicast: KHONG gui duoc toi %s: %s"
+                # v8.7: tat duong nay vinh vien, ghi log 1 lan duy nhat.
+                self._dead_dests.add(d)
+                warn("mDNS unicast: KHONG gui duoc toi %s: %s — tat duong "
+                     "nay cho lan chay nay, cac duong khac van chay"
                      % (self._dest_label(d), e))
         return ok_n
 
@@ -466,7 +511,7 @@ class MDNSAdvertiser:
             packet = bytearray(self.packet)
             packet[0:2] = struct.pack(">H", qid)
             packet = bytes(packet)
-        elif not _query_matches_us(q):
+        elif not _query_matches_us(q, self._host_name):
             return False
         else:
             asked = ", ".join("%s (loai %d)" % (item["qname"], item["qtype"])
@@ -523,6 +568,14 @@ class MDNSAdvertiser:
                     pass
                 listener.bind(("0.0.0.0", MDNS_PORT))
                 listener.settimeout(0.2)
+                # v8.7: bat SO_BROADCAST tren socket chung de gui duoc
+                # toi broadcast subnet (BariStore muc 4). v7.7 bi Errno 13
+                # moi giay co the do thieu co nay — neu van bi tu choi
+                # thi _send_once se tat duong broadcast (ghi log 1 lan).
+                try:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                except Exception:
+                    pass
                 # v8.2: JOIN nhom multicast 224.0.0.251 CHI DE NGHE query.
                 # Gui multicast bi iOS chan, nhung join de nhan thi duoc
                 # phep va can thiet de nghe query (BariStore muc 6). Gui
@@ -612,9 +665,13 @@ def make_pairing_advertisement(port, identifier, alt_irk,
       - 7 khoa TXT: name, identifier, authTag, model, flags, ver, minVer,
       - authTag = base64(6 byte dau SipHash-2-4(identifier, khoa alt_irk),
         dao nguoc). alt_irk nay phai duoc gui cho may o M6 va luu cung
-        pairing record — neu doi alt_irk thi authTag sai."""
+        pairing record — neu doi alt_irk thi authTag sai.
+    v8.7 (BariStore muc 3): ten host SRV/A doi theo tung identity,
+    "signboot-<8 hex dau cua UUID>.local" (nhu "baristore-<8 hex>.local"),
+    thay vi "signboot.local" co dinh — ten co dinh la 1 dinh danh on
+    dinh ben canh UUID, may co the nho no khi doi Pair-Verify."""
     instance = identifier + "._remotepairing-pairable-host._tcp.local"
-    host_name = "signboot.local"
+    host_name = "signboot-%s.local" % identifier.replace("-", "")[:8]
     tag = host_auth_tag(alt_irk, identifier)
     txt = [("name", name),
            ("identifier", identifier),
@@ -643,6 +700,8 @@ def _self_test():
     ident = "ABCDEFGH-1234-5678-90AB-CDEF12345678"
     inst, host, txt, key = make_pairing_advertisement(49153, ident, alt_irk)
     assert inst == ident + "._remotepairing-pairable-host._tcp.local"
+    # v8.7: ten host SRV/A doi theo identity (8 hex dau cua UUID).
+    assert host == "signboot-ABCDEFGH.local", host
     assert len(txt) == 7 and [k for k, _v in txt] == [
         "name", "identifier", "authTag", "model", "flags", "ver", "minVer"]
     assert dict(txt)["identifier"] == ident
@@ -662,10 +721,36 @@ def _self_test():
     assert ("v4", "192.168.1.10") in adv.destinations
     # v7.7 — KHONG con dich broadcast nao: gui toi .255 bi iOS chan
     # '[Errno 13] Permission denied' moi giay (IMG_6088).
-    assert not any(d[0] == "v4" and d[1].endswith(".255")
-                   for d in adv.destinations), adv.destinations
-    assert not any(d[0] == "v4" and d[1] == "192.168.1.255"
-                   for d in adv.destinations)
+    # v8.7 — XOA quy tac cu: BariStore muc 4 chung minh bc-subnet
+    # quang ba + ghep noi duoc; v8.7 bat SO_BROADCAST + tat duong loi
+    # vinh vien (ghi log 1 lan) thay vi spam. Broadcast PHAI co trong
+    # dich, va 1 duong loi phai bi tat sau 1 lan thu (khong thu lai).
+    assert ("v4", "192.168.1.255") in adv.destinations, adv.destinations
+    adv_dead = MDNSAdvertiser(inst, host, 49153, txt, host_ip="192.168.1.10")
+    class _FakeSockDead:
+        def __init__(self):
+            self.tries = []
+        def sendto(self, data, addr):
+            self.tries.append(addr)
+            if addr[0] == "192.168.1.255":
+                raise PermissionError("[Errno 13] Permission denied")
+    fake_dead = _FakeSockDead()
+    adv_dead._sock = fake_dead
+    adv_dead._send_once(adv_dead.packet)
+    assert ("v4", "192.168.1.255") in adv_dead._dead_dests, adv_dead._dead_dests
+    _n_before = len(fake_dead.tries)
+    adv_dead._send_once(adv_dead.packet)
+    assert not any(a[0] == "192.168.1.255" for a in fake_dead.tries[_n_before:]), \
+        "duong chet phai khong duoc thu lai"
+    assert ("v4", "192.168.1.10") in adv_dead.destinations
+    # v8.7 — ten host dong: query hoi ten host cua lan chay nay thi
+    # khop; query hoi ten host cua lan chay KHAC thi khong khop.
+    assert _query_matches_us(
+        {"id": 1, "qname": "signboot-ABCDEFGH.local.", "qtype": 1, "qclass": 1},
+        "signboot-ABCDEFGH.local") is True
+    assert _query_matches_us(
+        {"id": 1, "qname": "signboot-ABCDEFGH.local.", "qtype": 1, "qclass": 1},
+        "signboot-11111111.local") is False
     # Khong con multicast: trong phan code (tru comment giai thich + ham
     # self-test nay) khong co lenh mo socket multicast / join nhom nao.
     import sb_mdns as _self_mod
@@ -806,7 +891,7 @@ def _self_test():
                                  % (adv3.queries_received, adv3.responses_sent))
     finally:
         adv3.stop()
-    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) + v8.2 (join multicast CHI DE NGHE) + v8.4 (parse nhieu question + con tro nen + phan biet response/query + reply echo het question + goi la co ly do) OK")
+    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v8.2 (join multicast CHI DE NGHE) + v8.4 (parse nhieu question + con tro nen + phan biet response/query + reply echo het question + goi la co ly do) + v8.7 (ten host doi theo identity + bc-subnet co SO_BROADCAST + duong loi tat vinh vien 1 lan + query khop dung ten host) OK")
     return 0
 
 

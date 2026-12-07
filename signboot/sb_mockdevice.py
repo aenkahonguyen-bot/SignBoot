@@ -1,0 +1,604 @@
+# sb_mockdevice.py — signboot v8.7: mock iPhone NGHIEM NGAT + che do chan doan.
+#
+# Muc dich: kiem tra host Pair-Setup theo DUNG hanh vi may that, thay vi
+# mock de tinh cu (chi doi chieu server/client CUNG code — khong bao gio
+# phat hien duoc loi nhom SRP sai, proof pad sai, handshake sai dang).
+# Mock nay doc lap voi code host o moi cho quan trong:
+#   - Gui handshake THAT (correlationIdentifier 6 ky tu, attemptPairVerify
+#     False, originatedBy "host", seq 0) bang ham gui RIENG (khong dung
+#     _send_envelope — ham do dong dau originatedBy "device" cho host).
+#   - TU CHOI phan hoi handshake neu BAT KY truong nao khac dang BariStore
+#     muc 6 (ghi ro truong nao), va CHI gui M1 sau khi phan hoi hop le.
+#   - Kiem tra M2: State=2, salt 16 byte, B 384 byte DANG TOI THIEU.
+#   - Tinh SRP phia client DOC LAP (srp_client_* voi PIN doc tu noi user
+#     thay — web UI STATE.pin / pin.json — de chung minh PIN hien == PIN
+#     dung SRP), proof M1 dang toi thieu (BariStore muc 6 buoc 5).
+#   - M4: chap nhan proof dang pad-A HOAC toi thieu-A, ghi lai dang nao
+#     khop (BariStore khong ghi chu gi them ve M4 — cho mo, khong doan).
+#   - M5: gui Info OPACK co BACK-REFERENCE (name tro ve model) nhu may
+#     that khi name == model — de bat loi giai OPACK neu tai phat.
+#   - Dong ket noi neu host cham tra handshake qua 5 giay (may that chi
+#     cho vai giay roi dong truoc M1).
+#
+# run_diag(): chay RIENG handshake + M1 + M2 giua host that (_try_session)
+# va mock, in tung buoc dat/loi — de lan toi may that loi thi so sanh voi
+# lan chay local da biet dung nay. CLI: python3 signboot.py --diag.
+# 100% code cua SignDev, chi dung tai lieu cong khai lam tai lieu tham khao.
+import base64
+import hashlib
+import json
+import secrets
+import socket
+import struct
+import threading
+import time
+
+from sb_common import HOME, log, ok, warn
+from sb_cryptolib import (chacha20_poly1305_decrypt,
+                          chacha20_poly1305_encrypt,
+                          ed25519_keypair_from_seed, ed25519_sign,
+                          ed25519_verify)
+from sb_opack import opack_decode
+from sb_pairsetup import (MAGIC, _accessory_x, _pad_nonce,
+                          _recv_envelope, _setup_cipher_key,
+                          _srp_server_proof)
+from sb_rppairing import (SRP_G, SRP_N, _min_bytes, _srp_k, hkdf_sha512,
+                          srp_client_proof, srp_client_session,
+                          srp_client_start, tlv_decode, tlv_encode,
+                          TLV_ENCRYPTED_DATA, TLV_IDENTIFIER, TLV_INFO,
+                          TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
+                          TLV_SALT, TLV_SIGNATURE, TLV_STATE)
+
+HANDSHAKE_DEADLINE = 5.0
+MOCK_DEVICE_IDENT = "MOCK-DEVICE-1"
+MOCK_MODEL = "iPhone18,2"
+
+
+def default_pin_reader():
+    """Doc PIN o NOI USER THAY (khong doc ctx cua host): web UI STATE.pin
+    truoc, pin.json sau. Tra None neu chua co."""
+    try:
+        from sb_webui import STATE
+        pin = getattr(STATE, "pin", None)
+        if pin:
+            return str(pin)
+    except Exception:
+        pass
+    try:
+        with open(HOME + "/pin.json", encoding="utf-8") as f:
+            pin = json.load(f).get("pin")
+            return str(pin) if pin else None
+    except Exception:
+        return None
+
+
+def _mock_m5_info_opack(alt_irk):
+    """Blob Info M5 dang may that gui khi name == model: name la con tro
+    0xA3 tro ve "iPhone18,2" (da giai o vi tri 3). Bang index: 0 altIRK,
+    1 bytes(16), 2 model, 3 "iPhone18,2", 4 name."""
+    return (b"\xe5" + b"\x46altIRK" + b"\x80" + bytes(alt_irk)
+            + b"\x45model" + b"\x4a" + MOCK_MODEL.encode()
+            + b"\x44name" + b"\xa3"
+            + b"\x49accountID" + b"\x4cMOCK-ACCOUNT"
+            + b"\x52remotepairing_udid" + b"\x4eMOCK-UDID-1234")
+
+
+class StrictMockDevice:
+    """Mock iPhone nghiem ngat, chay tren 1 socket da noi toi host."""
+
+    def __init__(self, conn, expected_identifier, expected_alt_irk,
+                 pin_reader=None, host_name="SignBoot", host_model="Mac17,7",
+                 handshake_deadline=HANDSHAKE_DEADLINE, msg_timeout=30.0):
+        self.conn = conn
+        self.expected_identifier = expected_identifier
+        self.expected_alt_irk = expected_alt_irk
+        self.pin_reader = pin_reader or default_pin_reader
+        self.host_name = host_name
+        self.host_model = host_model
+        self.handshake_deadline = handshake_deadline
+        self.msg_timeout = msg_timeout
+        self.verdicts = []  # [(dat, dong)]
+        self.m1_sent = False
+        self.m4_form = None  # "padded" | "minimal"
+        self._seq = 0
+        self._corr = "".join(secrets.choice(
+            "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
+            for _ in range(6))
+        self.salt = self.B = self.A = self.a = self.sess = None
+
+    def _v(self, passed, text):
+        self.verdicts.append((bool(passed), text))
+        (ok if passed else warn)("Mock: [%s] %s"
+                                 % ("DAT" if passed else "LOI", text))
+        return passed
+
+    def _send_device_frame(self, obj):
+        """Gui frame DANG MAY (originatedBy "host", seq rieng dem tu 0).
+        KHONG dung _send_envelope — ham do dong dau host ("device")."""
+        obj = dict(obj)
+        obj["originatedBy"] = "host"
+        obj["sequenceNumber"] = self._seq
+        self._seq += 1
+        data = json.dumps(obj, separators=(",", ":")).encode()
+        self.conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+
+    def _send_device_tlv(self, tlv_bytes):
+        self._send_device_frame({"event": {"_0": {"pairingData": {"_0": {
+            "data": base64.b64encode(tlv_bytes).decode(),
+            "startNewSession": False,
+            "kind": "setupManualPairing"}}}}})
+
+    # ---------- Handshake ----------
+    def send_handshake(self):
+        self._send_device_frame({"message": {"plain": {"_0": {
+            "request": {"_0": {"handshake": {"_0": {
+                "correlationIdentifier": {"value": self._corr},
+                "hostOptions": {"attemptPairVerify": False},
+                "wireProtocolVersion": 26}}}}}}}})
+        log("Mock: da gui handshake (correlationIdentifier=%r, "
+            "attemptPairVerify=false)" % self._corr)
+
+    def recv_validate_handshake(self):
+        """Nhan phan hoi handshake, kiem tra TUNG TRUONG theo dang
+        BariStore muc 6. Tra True neu hop le (moi gui M1), False neu
+        co truong nao sai (ghi ro truong do, khong gui M1)."""
+        self.conn.settimeout(self.handshake_deadline)
+        try:
+            env = _recv_envelope(self.conn, self.handshake_deadline)
+        except Exception as e:
+            self._v(False, "handshake: host cham tra qua %.0f giay "
+                     "(may that dong truoc M1): %s"
+                     % (self.handshake_deadline, e))
+            return False
+        finally:
+            try:
+                self.conn.settimeout(self.msg_timeout)
+            except Exception:
+                pass
+        all_ok = True
+
+        def _chk(cond, text):
+            nonlocal all_ok
+            if not self._v(cond, text):
+                all_ok = False
+
+        _chk(env.get("originatedBy") == "device",
+             "handshake: originatedBy == 'device' (nhan %r)"
+             % env.get("originatedBy"))
+        _chk(env.get("sequenceNumber") == 0,
+             "handshake: sequenceNumber == 0 (nhan %r)"
+             % env.get("sequenceNumber"))
+        try:
+            resp = env["message"]["plain"]["_0"]["response"]
+        except Exception:
+            self._v(False, "handshake: khong co message.plain._0.response")
+            return False
+        _chk(set(resp.keys()) == {"forRequestIdentifier", "_1"},
+             "handshake: response chi co 2 khoa forRequestIdentifier/_1 "
+             "(nhan %s)" % sorted(resp.keys()))
+        _chk(type(resp.get("forRequestIdentifier")) is int
+             and resp.get("forRequestIdentifier") == 0,
+             "handshake: forRequestIdentifier == 0 (SO NGUYEN, nhan %r)"
+             % resp.get("forRequestIdentifier"))
+        _chk("correlationIdentifier" not in resp,
+             "handshake: response KHONG co correlationIdentifier")
+        try:
+            hs0 = resp["_1"]["handshake"]["_0"]
+        except Exception:
+            self._v(False, "handshake: khong co _1.handshake._0")
+            return False
+        _chk(hs0.get("wireProtocolVersion") == 26,
+             "handshake: wireProtocolVersion == 26 (nhan %r)"
+             % hs0.get("wireProtocolVersion"))
+        _chk(hs0.get("minimumSupportedWireProtocolVersion") == 8,
+             "handshake: minimumSupportedWireProtocolVersion == 8 "
+             "(nhan %r)" % hs0.get("minimumSupportedWireProtocolVersion"))
+        opts = hs0.get("deviceOptions") or {}
+        _chk(set(opts.keys()) == {"allowsPairSetup", "allowsPinlessPairing",
+                                  "allowsIncomingTunnelConnections",
+                                  "allowsUpgradeOfLockdownPairings",
+                                  "allowsSharingSensitiveInfo"},
+             "handshake: deviceOptions du 5 khoa (nhan %s)"
+             % sorted(opts.keys()))
+        _chk(opts.get("allowsPairSetup") is True
+             and opts.get("allowsPinlessPairing") is False
+             and opts.get("allowsIncomingTunnelConnections") is False
+             and opts.get("allowsUpgradeOfLockdownPairings") is False
+             and opts.get("allowsSharingSensitiveInfo") is False,
+             "handshake: deviceOptions = PairSetup true, 4 cai con lai false "
+             "(nhan %s)" % opts)
+        pi = hs0.get("peerDeviceInfo") or {}
+        _chk(set(pi.keys()) == {"udid", "deviceKVSIncludesSensitiveInfo",
+                                "identifier", "name", "model"},
+             "handshake: peerDeviceInfo du 5 khoa (nhan %s)"
+             % sorted(pi.keys()))
+        _chk(pi.get("udid") == "",
+             "handshake: peerDeviceInfo.udid == '' (nhan %r)"
+             % pi.get("udid"))
+        _chk(pi.get("deviceKVSIncludesSensitiveInfo") is False,
+             "handshake: deviceKVSIncludesSensitiveInfo == false")
+        _chk(pi.get("identifier") == self.expected_identifier,
+             "handshake: identifier KHOP voi mDNS (%r)"
+             % pi.get("identifier"))
+        _chk(pi.get("name") == self.host_name,
+             "handshake: name == %r (nhan %r)"
+             % (self.host_name, pi.get("name")))
+        _chk(pi.get("model") == self.host_model,
+             "handshake: model == %r (nhan %r)"
+             % (self.host_model, pi.get("model")))
+        return all_ok
+
+    # ---------- M1 / M2 ----------
+    def send_m1(self):
+        self._send_device_tlv(tlv_encode(
+            [(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")]))
+        self.m1_sent = True
+        log("Mock: da gui M1 (Method=0, State=1)")
+
+    def recv_validate_m2(self):
+        """Nhan M2, kiem tra dang event + TLV. Tra (salt, B) neu dat,
+        None neu sai (khong gui M3)."""
+        try:
+            env = _recv_envelope(self.conn, self.msg_timeout)
+        except Exception as e:
+            self._v(False, "M2: khong nhan duoc M2: %s" % e)
+            return None
+        all_ok = True
+
+        def _chk(cond, text):
+            nonlocal all_ok
+            if not self._v(cond, text):
+                all_ok = False
+
+        _chk(env.get("originatedBy") == "device",
+             "M2: originatedBy == 'device' (nhan %r)"
+             % env.get("originatedBy"))
+        _chk(env.get("sequenceNumber") == 1,
+             "M2: sequenceNumber == 1 (nhan %r)"
+             % env.get("sequenceNumber"))
+        try:
+            pd = env["event"]["_0"]["pairingData"]
+            inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
+            _chk(isinstance(inner, dict)
+                 and inner.get("kind") == "setupManualPairing",
+                 "M2: pairingData kind == setupManualPairing")
+            _chk(inner.get("startNewSession") is False,
+                 "M2: pairingData startNewSession == false")
+            m2 = tlv_decode(base64.b64decode(inner["data"]))
+        except Exception as e:
+            self._v(False, "M2: khong doc duoc pairingData/TLV: %s" % e)
+            return None
+        _chk(m2.get(TLV_STATE) == b"\x02",
+             "M2: TLV State == 2 (nhan %r)"
+             % (m2.get(TLV_STATE) or b"").hex())
+        _chk(len(m2.get(TLV_SALT, b"")) == 16,
+             "M2: salt 16 byte (nhan %d byte)"
+             % len(m2.get(TLV_SALT, b"")))
+        b_raw = m2.get(TLV_PUBLIC_KEY, b"")
+        _chk(len(b_raw) == 384,
+             "M2: B 384 byte tren day (nhan %d byte)" % len(b_raw))
+        B = int.from_bytes(b_raw, "big") if b_raw else 0
+        _chk(B.bit_length() > 8 * 383,
+             "M2: B day 384 byte DANG TOI THIEU (bit_length=%d)"
+             % B.bit_length())
+        if not all_ok:
+            return None
+        self.salt = m2[TLV_SALT]
+        self.B = B
+        return self.salt, self.B
+
+    # ---------- M3 / M4 ----------
+    def send_m3(self, pin):
+        """Tinh SRP client doc lap voi PIN doc tu noi user thay, gui M3."""
+        self.A, self.a = srp_client_start()
+        self.sess = srp_client_session(self.a, self.A, self.B,
+                                       self.salt, pin)
+        self.proof = srp_client_proof(self.A, self.B, self.sess,
+                                      self.salt)
+        self._send_device_tlv(tlv_encode(
+            [(TLV_STATE, b"\x03"),
+             (TLV_PUBLIC_KEY, self.A.to_bytes(384, "big")),
+             (TLV_PROOF, self.proof)]))
+        log("Mock: da gui M3 (A %d byte, proof %d byte)"
+            % (384, len(self.proof)))
+
+    def recv_validate_m4(self):
+        """Nhan M4, chap nhan proof dang pad-A HOAC toi thieu-A, ghi lai
+        dang nao khop. Tra True neu 1 trong 2 khop."""
+        try:
+            env = _recv_envelope(self.conn, self.msg_timeout)
+            pd = env["event"]["_0"]["pairingData"]
+            inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
+            m4 = tlv_decode(base64.b64decode(inner["data"]))
+        except Exception as e:
+            self._v(False, "M4: khong nhan/doc duoc M4: %s" % e)
+            return False
+        if m4.get(TLV_STATE) != b"\x04":
+            self._v(False, "M4: TLV State != 4 (nhan %r)"
+                     % (m4.get(TLV_STATE) or b"").hex())
+            return False
+        got = m4.get(TLV_PROOF, b"")
+        m_pad = hashlib.sha512(self.A.to_bytes(384, "big") + self.proof
+                               + self.sess).digest()
+        m_min = hashlib.sha512(_min_bytes(self.A) + self.proof
+                               + self.sess).digest()
+        if got == m_pad:
+            self.m4_form = "padded"
+        elif got == m_min:
+            self.m4_form = "minimal"
+        return self._v(self.m4_form is not None,
+                       "M4: proof cua host khop dang %s (pad-A hay "
+                       "toi thieu-A)" % (self.m4_form or "KHONG dang nao"))
+
+    # ---------- M5 / M6 ----------
+    def send_m5(self):
+        dev_seed = secrets.token_bytes(32)
+        _ds, dev_pub = ed25519_keypair_from_seed(dev_seed)
+        sig5 = ed25519_sign(dev_seed, dev_pub + MOCK_DEVICE_IDENT.encode()
+                             + self.A.to_bytes(384, "big"))
+        plain5 = tlv_encode([(TLV_IDENTIFIER, MOCK_DEVICE_IDENT),
+                             (TLV_PUBLIC_KEY, dev_pub),
+                             (TLV_SIGNATURE, sig5),
+                             (TLV_INFO, _mock_m5_info_opack(
+                                 bytes(range(16))))])
+        enc_key = _setup_cipher_key(self.sess)
+        enc5 = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg05"),
+                                         plain5)
+        self._send_device_tlv(tlv_encode(
+            [(TLV_STATE, b"\x05"), (TLV_ENCRYPTED_DATA, enc5)]))
+        log("Mock: da gui M5 (Info OPACK co back-reference name==model)")
+
+    def recv_validate_m6(self):
+        """Nhan M6, giai ma, kiem tra identifier + chu ky + Info (altIRK
+        + back-reference name==model da giai dung)."""
+        try:
+            env = _recv_envelope(self.conn, self.msg_timeout)
+            pd = env["event"]["_0"]["pairingData"]
+            inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
+            m6 = tlv_decode(base64.b64decode(inner["data"]))
+            enc_key = _setup_cipher_key(self.sess)
+            plain6 = chacha20_poly1305_decrypt(
+                enc_key, _pad_nonce("PS-Msg06"), m6[TLV_ENCRYPTED_DATA])
+            tlv6 = tlv_decode(plain6)
+        except Exception as e:
+            self._v(False, "M6: khong nhan/giai duoc M6: %s" % e)
+            return False
+        all_ok = True
+
+        def _chk(cond, text):
+            nonlocal all_ok
+            if not self._v(cond, text):
+                all_ok = False
+
+        _chk(m6.get(TLV_STATE) == b"\x06", "M6: TLV State == 6")
+        _chk(tlv6.get(TLV_IDENTIFIER, b"").decode(errors="replace")
+             == self.expected_identifier,
+             "M6: identifier == %r" % self.expected_identifier)
+        host_pub = tlv6.get(TLV_PUBLIC_KEY, b"")
+        acc_x = _accessory_x(self.sess)
+        _chk(len(host_pub) == 32 and ed25519_verify(
+            host_pub, acc_x + self.expected_identifier.encode() + host_pub,
+            tlv6.get(TLV_SIGNATURE, b"")),
+            "M6: chu ky Ed25519 dung (accessory_x || identifier || host pub)")
+        try:
+            info6 = opack_decode(tlv6.get(TLV_INFO, b""))
+        except Exception as e:
+            info6 = {}
+            self._v(False, "M6: khong giai duoc Info OPACK: %s" % e)
+            all_ok = False
+        _chk(info6.get("altIRK") == self.expected_alt_irk,
+             "M6: Info altIRK == altIRK host da quang ba")
+        _chk(info6.get("name") == self.host_name
+             and info6.get("model") == self.host_model,
+             "M6: Info name == %r, model == %r"
+             % (self.host_name, self.host_model))
+        return all_ok
+
+    # ---------- Luong chay ----------
+    def run_handshake_m1_m2(self):
+        """Chi handshake + M1 + M2 (dung cho --diag). Tra True neu moi
+        buoc dat. Dong ket noi khi xong (host se loi o M3 — bo qua)."""
+        try:
+            self.send_handshake()
+            if not self.recv_validate_handshake():
+                return False
+            self.send_m1()
+            m2 = self.recv_validate_m2()
+            if m2 is None:
+                return False
+            # PIN hien (web/pin.json) phai == PIN host dung SRP: doc
+            # trong 2 giay (host dang PIN o M1, truoc khi gui M2).
+            pin = None
+            for _ in range(20):
+                pin = self.pin_reader()
+                if pin:
+                    break
+                time.sleep(0.1)
+            self._v(pin is not None,
+                    "PIN: doc duoc PIN o noi user thay (web/pin.json)")
+            return all(p for p, _t in self.verdicts)
+        finally:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def run_full(self, pin):
+        """Full M1-M6. Tra True neu moi buoc dat."""
+        try:
+            self.send_handshake()
+            if not self.recv_validate_handshake():
+                return False
+            self.send_m1()
+            if self.recv_validate_m2() is None:
+                return False
+            self.send_m3(pin)
+            if not self.recv_validate_m4():
+                return False
+            self.send_m5()
+            return self.recv_validate_m6()
+        finally:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+
+def run_diag(sink=None):
+    """Chan doan: host that (_try_session) vs mock nghiem ngat, chi
+    handshake + M1 + M2, qua socketpair. sink: ham nhan tung dong
+    (mac dinh print). Tra 0 neu moi buoc dat, 1 neu co buoc loi."""
+    def _emit(line):
+        if sink is not None:
+            sink(line)
+        else:
+            print(line)
+
+    from sb_pairsetup import _make_session_ctx, _try_session
+    pin = "123456"
+    ctx = _make_session_ctx(pin)
+    host_side, mock_side = socket.socketpair()
+    mock = StrictMockDevice(mock_side, ctx["identifier"], ctx["alt_irk"])
+    stats = {"connections": 0, "last_step": "cho ket noi",
+             "last_error": "", "probes": 0}
+    host_res = {}
+
+    def _host():
+        try:
+            host_res["res"] = _try_session(
+                host_side, ("127.0.0.1", 0), ctx, stats=stats,
+                msg_timeout=5, save=False)
+        except Exception as e:
+            host_res["err"] = e
+
+    t = threading.Thread(target=_host, daemon=True)
+    t.start()
+    passed = mock.run_handshake_m1_m2()
+    t.join(timeout=10)
+    _emit("=== SignBoot --diag (mock iPhone nghiem ngat: handshake+M1+M2) ===")
+    for ok_flag, text in mock.verdicts:
+        _emit("  [%s] %s" % ("DAT" if ok_flag else "LOI", text))
+    _emit("Ket qua: %s (%d/%d buoc dat)"
+          % ("DAT" if passed else "LOI",
+             sum(1 for p, _t in mock.verdicts if p), len(mock.verdicts)))
+    _emit("Ghi chu: neu may that loi o buoc ma mock nay DAT, loi nam o "
+          "phia may that / mang / a-Shell bi tam dung — khong phai o "
+          "dang tin host gui.")
+    return 0 if passed else 1
+
+
+def _self_test():
+    """Full M1-M6 giua host that (_try_session) va mock nghiem ngat +
+    2 test am (host sai dang v8.5, host cham 6 giay)."""
+    from sb_pairsetup import _make_session_ctx, _try_session
+
+    # (1) Full M1-M6: PIN doc tu noi user thay (web STATE.pin) — chung
+    # minh PIN hien == PIN dung SRP.
+    pin = "123456"
+    ctx = _make_session_ctx(pin)
+    host_side, mock_side = socket.socketpair()
+    mock = StrictMockDevice(mock_side, ctx["identifier"], ctx["alt_irk"])
+    stats = {"connections": 0, "last_step": "cho ket noi",
+             "last_error": "", "probes": 0}
+    host_res = {}
+
+    def _host():
+        host_res["res"] = _try_session(
+            host_side, ("127.0.0.1", 0), ctx, stats=stats,
+            msg_timeout=10, save=False)
+
+    t = threading.Thread(target=_host, daemon=True)
+    t.start()
+    passed = mock.run_full(pin)
+    t.join(timeout=15)
+    assert passed, [t2 for p, t2 in mock.verdicts if not p]
+    assert mock.m4_form in ("padded", "minimal"), mock.m4_form
+    log("Mock full M1-M6: M4 dung dang %s" % mock.m4_form)
+    pairing = host_res.get("res")
+    assert isinstance(pairing, dict), host_res
+    assert pairing["device_identifier"] == MOCK_DEVICE_IDENT, pairing
+    assert pairing["identifier"] == ctx["identifier"], pairing
+    # M5 Info back-reference: host phai giai duoc name==model (D6) —
+    # altIRK cua may nam trong Info, host luu vao pairing record.
+    assert pairing.get("device_alt_irk_b64") is not None, pairing
+    import base64 as _b64
+    assert _b64.b64decode(pairing["device_alt_irk_b64"]) == bytes(range(16)), pairing
+    # PIN hien (web/pin.json) phai == PIN SRP: host dang PIN o M1 (truoc
+    # M2), nen doc sau khi chay xong van thay — chung minh PIN hien ==
+    # PIN dung SRP (khong doc ctx cua host).
+    shown_pin = default_pin_reader()
+    assert shown_pin == pin, "PIN hien (web/pin.json) phai == PIN SRP"
+    print("PASS: mock nghiem ngat full M1-M6 (handshake tung truong + "
+          "M2 B 384 toi thieu + M3 proof toi thieu + M4 dang %s + M5 "
+          "back-reference + M6 chu ky/altIRK + PIN hien == PIN SRP) OK"
+          % mock.m4_form)
+
+    # (2) Test am: host sai dang v8.5 (forRequestIdentifier chuoi +
+    # correlationIdentifier) — mock KHONG gui M1.
+    h1, m1s = socket.socketpair()
+    bad_mock = StrictMockDevice(m1s, "IDENT-X", bytes(16))
+    bad = {"m1_seen": False}
+
+    def _bad_host():
+        try:
+            req = _recv_envelope(h1)
+            assert req["message"]["plain"]["_0"]["request"]["_0"]["handshake"]
+            resp = {"message": {"plain": {"_0": {"response": {
+                "forRequestIdentifier": "nVnsUG",
+                "correlationIdentifier": {"value": "nVnsUG"},
+                "_1": {"handshake": {"_0": {
+                    "wireProtocolVersion": 26}}}}}}},
+                "originatedBy": "device", "sequenceNumber": 0}
+            data = json.dumps(resp).encode()
+            h1.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+            h1.settimeout(2)
+            try:
+                _recv_envelope(h1, timeout=2)
+                bad["m1_seen"] = True
+            except Exception:
+                pass
+        except Exception as e:
+            bad["err"] = e
+
+    bt = threading.Thread(target=_bad_host, daemon=True)
+    bt.start()
+    assert bad_mock.run_handshake_m1_m2() is False, "mock phai tu choi dang v8.5"
+    assert not bad_mock.m1_sent, "mock KHONG duoc gui M1 khi handshake sai"
+    bt.join(timeout=5)
+    assert not bad.get("m1_seen"), "host gia thay M1 — test am vo nghia"
+    assert "err" not in bad, bad.get("err")
+    h1.close()
+    print("PASS: test am host sai dang v8.5 — mock tu choi, khong gui M1 OK")
+
+    # (3) Test am: host cham 6 giay moi tra handshake — mock dong truoc
+    # M1 (qua han 5 giay), ghi verdict "qua 5 giay".
+    h2, m2s = socket.socketpair()
+    slow_mock = StrictMockDevice(m2s, "IDENT-Y", bytes(16))
+
+    def _slow_host():
+        try:
+            time.sleep(6)
+            from sb_pairsetup import _handshake
+            _handshake(h2, ("IDENT-Y", "SignBoot", "Mac17,7", ""),
+                       timeout=10)
+        except Exception:
+            pass
+
+    st = threading.Thread(target=_slow_host, daemon=True)
+    st.start()
+    assert slow_mock.run_handshake_m1_m2() is False, "mock phai dong khi host cham"
+    assert not slow_mock.m1_sent, "mock KHONG duoc gui M1 khi host cham"
+    assert any("5 giay" in t2 for _p, t2 in slow_mock.verdicts), slow_mock.verdicts
+    st.join(timeout=8)
+    h2.close()
+    print("PASS: test am host cham 6 giay — mock dong truoc M1 (han 5 giay) OK")
+
+    # (4) --diag: handshake+M1+M2 dat het, tra 0.
+    assert run_diag(sink=lambda _l: None) == 0, "run_diag phai tra 0"
+    print("PASS: run_diag (handshake+M1+M2) tra 0 OK")
+    print("sb_mockdevice self-test: 4/4 passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())

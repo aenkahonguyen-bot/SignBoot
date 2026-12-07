@@ -17,12 +17,20 @@
 #   0x61 string u8 len | 0x62 u16 LE | 0x63 u32 LE | 0x64 u64 LE
 #   0x70-0x8F short data, len = marker - 0x70
 #   0x91 data u8 len | 0x92 u16 LE | 0x93 u32 LE | 0x94 u64 LE
+#   0xA0-0xC0 pointer (back-reference): index = marker - 0xA0
+#   0xC1-0xC4 pointer: index doc o 1/2/4/8 byte LE tiep theo
 #   0xD0-0xDE short array, count = marker - 0xD0
 #   0xDF long array, ket thuc bang 0x03
 #   0xE0-0xEE short dict, count = marker - 0xE0
 #   0xEF long dict, ket thuc bang 0x03
 # Dict: key luon la string, roi den value. Date (0x06) KHONG ho tro
 # o day — neu gap se bao loi ro rang thay vi doan sai.
+# v8.7 — POINTER (back-reference, pyatv "Pointers" + idevice
+#   "fix(rppairing): decode OPACK back-references"): may gui 1 con tro
+#   thay cho gia tri da xuat hien truoc do (vd info M5: name == model
+#   thi name la con tro tro ve model). Bang index gom MOI object da
+#   giai ma, TRU loai 1 byte (bool, int nho, null) va TRU list/dict;
+#   con tro khong tu them minh vao bang.
 import struct
 
 __all__ = ["opack_encode", "opack_decode", "OPackError"]
@@ -104,6 +112,8 @@ class _Reader:
     def __init__(self, data):
         self.data = data
         self.pos = 0
+        # v8.7: bang index cho pointer (back-reference).
+        self.refs = []
 
     def byte(self):
         if self.pos >= len(self.data):
@@ -139,59 +149,85 @@ def opack_decode(data):
     return value
 
 
+def _ref(r, idx):
+    """Giai 1 pointer: tra object da giai ma o vi tri idx trong bang."""
+    if idx < 0 or idx >= len(r.refs):
+        raise OPackError(
+            "OPack: pointer tro toi index %d nhung chi co %d object "
+            "da giai ma" % (idx, len(r.refs)))
+    return r.refs[idx], False
+
+
 def _decode_one(r):
+    """Giai 1 object, them vao bang index neu no khong phai loai
+    1 byte (bool/int nho) va khong phai list/dict (v8.7)."""
+    value, indexable = _decode_value(r)
+    if indexable:
+        r.refs.append(value)
+    return value
+
+
+def _decode_value(r):
+    """Tra (gia_tri, co_them_vao_bang_index_khong)."""
     m = r.byte()
     if m == 0x01:
-        return True
+        return True, False
     if m == 0x02:
-        return False
+        return False, False
     if m == 0x03:
         raise OPackError("OPack: gap terminator 0x03 o cho khong co collection")
     if 0x08 <= m <= 0x27:
-        return m - 8
+        return m - 8, False
     if m == 0x30:
-        return r.byte()
+        return r.byte(), True
     if m == 0x32:
-        return struct.unpack("<I", r.take(4))[0]
+        return struct.unpack("<I", r.take(4))[0], True
     if m == 0x33:
-        return struct.unpack("<Q", r.take(8))[0]
+        return struct.unpack("<Q", r.take(8))[0], True
     if m == 0x35:
-        return struct.unpack(">f", r.take(4))[0]
+        return struct.unpack(">f", r.take(4))[0], True
     if m == 0x36:
-        return struct.unpack(">d", r.take(8))[0]
+        return struct.unpack(">d", r.take(8))[0], True
     if 0x40 <= m <= 0x5F:
-        return r.take(m - 0x40).decode("utf-8")
+        return r.take(m - 0x40).decode("utf-8"), True
     if m in (0x61, 0x62, 0x63, 0x64):
         n = {0x61: 1, 0x62: 2, 0x63: 4, 0x64: 8}[m]
         ln = int.from_bytes(r.take(n), "little")
-        return r.take(ln).decode("utf-8")
+        return r.take(ln).decode("utf-8"), True
     if 0x70 <= m <= 0x8F:
-        return r.take(m - 0x70)
+        return r.take(m - 0x70), True
     if m in (0x91, 0x92, 0x93, 0x94):
         n = {0x91: 1, 0x92: 2, 0x93: 4, 0x94: 8}[m]
         ln = int.from_bytes(r.take(n), "little")
-        return r.take(ln)
+        return r.take(ln), True
+    # v8.7: pointer (back-reference) — 0xA0-0xC0: index = marker-0xA0;
+    # 0xC1-0xC4: index doc o 1/2/3/4 byte LE tiep theo.
+    if 0xA0 <= m <= 0xC0:
+        return _ref(r, m - 0xA0)
+    if m in (0xC1, 0xC2, 0xC3, 0xC4):
+        n = {0xC1: 1, 0xC2: 2, 0xC3: 3, 0xC4: 4}[m]
+        return _ref(r, int.from_bytes(r.take(n), "little"))
     if 0xD0 <= m <= 0xDE:
-        return [_decode_one(r) for _ in range(m - 0xD0)]
+        return [_decode_one(r) for _ in range(m - 0xD0)], False
     if m == 0xDF:
         out = []
         while True:
             if r.pos < len(r.data) and r.data[r.pos] == 0x03:
                 r.pos += 1
-                return out
+                return out, False
             out.append(_decode_one(r))
     if 0xE0 <= m <= 0xEE:
         out = {}
         for _ in range(m - 0xE0):
             k = _decode_one(r)
             out[k] = _decode_one(r)
-        return out
+        return out, False
     if m == 0xEF:
         out = {}
         while True:
             if r.pos < len(r.data) and r.data[r.pos] == 0x03:
                 r.pos += 1
-                return out
+                return out, False
             k = _decode_one(r)
             out[k] = _decode_one(r)
     raise OPackError("OPack: marker khong biet 0x%02x" % m)
@@ -220,6 +256,47 @@ def _self_test():
             "name": "signboot", "serial": "X" * 12}
     assert opack_decode(opack_encode(blob)) == blob
     ok.append("device-info blob (altIRK/model/name) round-trip OK")
+    # v8.7 — pointer (back-reference), vector pyatv "Pointers":
+    # E3 41 61 02 41 62 44 test 41 63 A2 -> {"a": False, "b": "test",
+    # "c": "test"} (bang index [a, b, test, c], A2 = index 2).
+    v3 = bytes.fromhex("E3416102416244746573744163A2")
+    assert opack_decode(v3) == {"a": False, "b": "test", "c": "test"}, \
+        opack_decode(v3)
+    ok.append("pointer pyatv: dict co gia tri lap (A2 -> 'test') OK")
+    # ["foo", "bar", "foo", "bar"] — A0/A1 tro ve 2 chuoi dau.
+    v4 = bytes.fromhex("D443666F6F43626172A0A1")
+    assert opack_decode(v4) == ["foo", "bar", "foo", "bar"], opack_decode(v4)
+    ok.append("pointer pyatv: array lap chuoi (A0/A1) OK")
+    # Pointer dang dai 0xC1 (index >32): 33 chuoi khac nhau trong
+    # long array, phan tu cuoi la C1 20 (= index 32).
+    parts = [b"\xdf"]
+    strs = []
+    for i in range(33):
+        s = ("s%02d" % i).encode()
+        strs.append("s%02d" % i)
+        parts.append(bytes([0x40 + len(s)]) + s)
+    parts.append(b"\xc1\x20\x03")
+    assert opack_decode(b"".join(parts)) == strs + ["s32"], \
+        opack_decode(b"".join(parts))
+    ok.append("pointer dang dai 0xC1 (index 32) OK")
+    # Pointer tro toi index chua co -> loi ro rang, khong crash la.
+    try:
+        opack_decode(b"\xd1\xa5")
+        raise AssertionError("pointer vuot bang phai bao loi")
+    except OPackError:
+        pass
+    ok.append("pointer vuot bang bao loi ro rang OK")
+    # M5 info dang may that gui khi name == model: name la pointer
+    # tro ve model (BariStore muc 6 buoc 7).
+    info = (b"\xe5" + b"\x46altIRK" + b"\x80" + bytes(range(16))
+            + b"\x45model" + b"\x4aiPhone18,2"
+            + b"\x44name" + b"\xa3"
+            + b"\x49accountID" + b"\x4cMOCK-ACCOUNT"
+            + b"\x52remotepairing_udid" + b"\x4eMOCK-UDID-1234")
+    dec = opack_decode(info)
+    assert dec["name"] == dec["model"] == "iPhone18,2", dec
+    assert dec["altIRK"] == bytes(range(16)) and dec["accountID"] == "MOCK-ACCOUNT", dec
+    ok.append("M5 info co back-reference name==model giai dung OK")
     for line in ok:
         print("PASS:", line)
     print("sb_opack self-test: %d/%d passed" % (len(ok), len(ok)))
