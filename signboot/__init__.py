@@ -1,2 +1,2 @@
 # signboot package — xem signboot.py (entry point) va README-HUONG-DAN.md.
-__version__ = "9.6.0"
+__version__ = "9.7.0"

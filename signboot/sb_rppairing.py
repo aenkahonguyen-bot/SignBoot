@@ -153,19 +153,26 @@ _SRP_N_HEX = ("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC740
 SRP_N = int(_SRP_N_HEX, 16)
 SRP_G = 5
 
-def _srp_k():
+def _srp_k(g_form="g1"):
     """Hang so SRP k = SHA512(N || g). v9.2: cache ket qua — N/g la hang
     so, tinh 1 lan duy nhat cho ca lan chay (moi M1 truoc day deu tinh
     lai SHA512 tren 384+1 byte — re nhung vo ich; quan trong hon la
-    _srp_server_start o M1 khong con phai cho buoc nay)."""
+    _srp_server_start o M1 khong con phai cho buoc nay).
+    v9.7 — g_form: dang byte cua g trong k — "g1" = 1 byte (dang cu,
+    theo RFC 5054), "g384" = pad 384 byte (dang HAP-spec: moi gia tri
+    SRP deu co dinh 384 byte). k anh huong B gui o M2 nen KHONG the
+    thu o M3 — phai chon dung dang o M2 (xem _srp_candidates o
+    sb_pairsetup.py). Cache theo tung dang."""
     global _SRP_K_CACHE
-    if _SRP_K_CACHE is None:
-        _SRP_K_CACHE = int.from_bytes(hashlib.sha512(
-            SRP_N.to_bytes(384, "big") + SRP_G.to_bytes(1, "big")).digest(), "big")
-    return _SRP_K_CACHE
+    if g_form not in _SRP_K_CACHE:
+        _g_b = SRP_G.to_bytes(384, "big") if g_form == "g384" \
+            else SRP_G.to_bytes(1, "big")
+        _SRP_K_CACHE[g_form] = int.from_bytes(hashlib.sha512(
+            SRP_N.to_bytes(384, "big") + _g_b).digest(), "big")
+    return _SRP_K_CACHE[g_form]
 
 
-_SRP_K_CACHE = None
+_SRP_K_CACHE = {}
 
 def srp_client_start():
     """Tra (A, a) — A gui cho may, a giu lai. Salt lay tu may o M2.
