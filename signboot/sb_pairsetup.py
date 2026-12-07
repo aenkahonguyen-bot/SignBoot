@@ -1,4 +1,46 @@
-# sb_pairsetup.py — signboot v9.4: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v9.5: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v9.5 (2026-12-07) — O NHAP PIN DA HIEN, NHAP PIN XONG BAO "Connection
+#   was invalidated" (test that v9.4, IMG_6128, 20:01): PiP hien PIN
+#   643056 (M1->M2 dung, M2 long v9.4 da duoc chung minh), may HIEN o
+#   nhap PIN 6 so, user nhap PIN xong iOS bao "Khong the ghep doi voi
+#   'SignBoot' — Internal logic error: Connection was invalidated".
+#   Tuc la M3 da toi (hoac sap toi) thi ket noi bi vo hieu — 3 loi o
+#   duong M3 cua v9.4:
+#   (1) M3 CHI DUOC NHAN TREN DUNG KET NOI GUI M2. May that da chung
+#       minh no mo ket noi moi giua chung (log v9.2: dong #1 sau
+#       handshake, mo #2; v9.4: sau khi nhap PIN thi ket noi bi vo
+#       hieu). Neu may gui M3 tren ket noi MOI, _try_session cua ket
+#       noi do thay frame khong phai handshake -> bao "may khong gui
+#       handshake" -> DONG ket noi -> iOS bao "Connection was
+#       invalidated". v9.5: M3 (State=3) va M5 (State=5) duoc chap
+#       nhan tren BAT KY ket noi nao trong cung lan chay khi ctx dang
+#       doi buoc do (stage "awaiting_m3"/"awaiting_m5", SRP ctx dung
+#       chung, claim nguyen tu duoi lock) — giong cach M1 thang da
+#       duoc chap nhan tu v9.2. M4/M6 gui ngay tren CHINH ket noi M3/M5
+#       toi (seq rieng cua ket noi do, dem tu 0).
+#   (2) GUI LAI M2 SAU 5 GIAY — BO HAN: user doc PIN tren PiP roi nhap
+#       vao may LUON mat hon 5 giay, nen lan gui lai nay chay o GAN
+#       MOI lan test that. No an 1 so sequence (M2 gui lai = seq 2,
+#       M4 sau do = seq 3 — mock doi M4 o seq 2) va dua may vao trang
+#       thai sai (may doi M3 thi nhan them 1 M2) — co the la ly do may
+#       vo hieu ket noi. v9.5: KHONG gui lai M2 nua; cho M3 tron 120
+#       giay ke tu M2. M1 lap lai trong luc doi M3 thi gui lai M2 CU
+#       (cung salt/B/PIN, khong tao moi) thay vi tao SRP moi.
+#   (3) PROOF M3 SAI THI DONG IM LANG: v9.4 raise SignBootError ->
+#       dong ket noi, khong gui gi — may chi thay ket noi chet nen bao
+#       "Connection was invalidated". v9.5: proof sai thi gui M4 dang
+#       loi (State=4 + TLV_ERROR 0x02 auth), ghi 1 dong ly do, danh
+#       dau pin_wrong, dua stage ve "awaiting_m1" — user bam Pair lai
+#       thi M1 ke cap PIN MOI, thu lai ma KHONG can chay lai tool.
+#   THANH THAT: v9.5 CHUA TEST tren iPhone that — chi kiem tra offline
+#   (mock nghiem ngat + --diag + frame that "AAEABgEB"/"czrEP8").
+#   Toan hoc SRP (u = H(A pad384 || B pad384), K = SHA512(S toi thieu),
+#   M = H(H(N) xor H(g), H(I), salt, A toi thieu, B toi thieu, K))
+#   GIU NGUYEN theo BariStore muc 6 — mock dung chung code nen khong
+#   the tu chung minh duoc phia may that; neu M3 van bao proof sai
+#   tren may that (log ghi ro), nghi pham tiep theo la dang u/K cua
+#   may khac (pad thay vi toi thieu) — se sua khi co bang chung log.
 #
 # v9.4 (2026-12-07) — M2 GUI SAI KHUNG + THIEU QUYEN MANG CUC BO:
 #   Test that v9.3 (IMG_6125): bam Pair xong PIN DA HIEN tren PiP (M1
@@ -1167,11 +1209,237 @@ def _make_session_ctx(pin=None):
     # khop). "hs_conn_no"/"hs_time" ghi lai handshake gan nhat o ket
     # noi nao (de log M1 ghi ro "M1 o ket noi #N (handshake o ket
     # noi #M)").
+    # v9.5: may gui M3/M5 tren ket noi MOI — ctx phai nho BUOC dang doi
+    # ("stage") + SRP da tinh ("session_key"/"m_server"/"A") + ket qua
+    # ("pairing") de ket noi nao cung tiep tuc duoc. "m3_event"/
+    # "m5_event"/"done_event": luong dang cho o ket noi cu thoat ngay
+    # khi ket noi khac xu ly xong buoc do (khong cho het 120 giay).
+    # "stage": awaiting_m1 -> awaiting_m3 (da gui M2) -> awaiting_m5
+    # (da gui M4) -> done; ve lai awaiting_m1 khi M3 sai proof (thu lai).
     return {"pin": pin, "pin_wrong": False, "pin_published": False,
             "identifier": identifier, "alt_irk": alt_irk,
             "host_seed": host_seed, "host_pub": host_pub,
             "salt": salt, "v": v, "b": b, "B": B,
+            "stage": "awaiting_m1", "session_key": None, "m_server": None,
+            "A": None, "pairing": None, "m3_error": None,
+            "m3_event": threading.Event(),
+            "m5_event": threading.Event(),
+            "done_event": threading.Event(),
             "lock": threading.RLock(), "hs_conn_no": None, "hs_time": None}
+
+
+def _claim_stage(ctx, want, new):
+    """Chiem buoc `want` (doi thanh `new`) neu ctx dang o dung buoc do.
+    Nguyen tu duoi ctx["lock"] — 2 ket noi cung gui M3 thi chi 1 duoc
+    xu ly, ket noi kia thay stage da doi thi rut lui im lang."""
+    _lk = ctx.get("lock")
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        if ctx.get("stage") == want:
+            ctx["stage"] = new
+            return True
+        return False
+    finally:
+        if _lk is not None:
+            _lk.release()
+
+
+def _recv_pairing_tlv_until(conn, deadline, stop_event, label="tin"):
+    """Nhan 1 TLV pairingData, cho toi `deadline` (epoch) hoac khi
+    `stop_event` duoc set (ket noi khac da xu ly xong buoc do). Doc
+    theo lan 5 giay: het 5 giay ma chua co tin thi kiem tra event/
+    deadline roi doc tiep — khong bao gio cho 1 lan dai. Tra TLV bytes,
+    hoac None neu stop_event duoc set truoc khi tin toi. _PeerClosed /
+    SignBootError (tin sai dang) van nem ra nhu cu."""
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return None
+        _left = deadline - time.time()
+        if _left <= 0:
+            raise _MsgTimeout(
+                "Het thoi gian cho %s (toi %s) — may khong gui tin nay"
+                % (label, time.strftime("%H:%M:%S", time.localtime(deadline))))
+        try:
+            return _recv_pairing_tlv(conn, min(5.0, _left))
+        except _MsgTimeout:
+            continue
+
+
+def _continue_from_m3(conn, ctx, m3_tlv, conn_no, stats=None):
+    """Xu ly M3 da nhan (tren BAT KY ket noi nao): kiem tra proof,
+    gui M4, doi M5, gui M6, luu pairing. Tra pairing dict neu xong,
+    None neu loi (da gui M4 loi / ghi log, khong dong ca luong).
+    ctx phai co salt/v/b/B/pin (da co tu M2) — doc 1 lan duoi lock."""
+    _lk = ctx.get("lock")
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        salt, v, b, B = ctx["salt"], ctx["v"], ctx["b"], ctx["B"]
+        pin = ctx["pin"]
+    finally:
+        if _lk is not None:
+            _lk.release()
+    if salt is None or B is None or not pin:
+        raise SignBootError("Pair-Setup M3: chua co salt/B/PIN tu M2 — "
+                            "khong the kiem tra proof (may gui M3 truoc M2?)")
+    m3 = m3_tlv if isinstance(m3_tlv, dict) else tlv_decode(m3_tlv)
+    _expect_state(m3, 0x03, "M3")
+    if TLV_PUBLIC_KEY not in m3 or TLV_PROOF not in m3:
+        raise SignBootError("Pair-Setup M3: thieu PublicKey A hoac Proof "
+                            "(khoa TLV: %s)" % sorted(m3.keys()))
+    A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
+    proof_client = m3[TLV_PROOF]
+    session_key, _u = _srp_server_session(b, A, B, salt, pin, v)
+    m_client, m_server = _srp_server_proof(A, B, session_key, salt)
+    if proof_client != m_client:
+        # v9.5: proof sai KHONG dong im lang nua (may chi thay ket noi
+        # chet -> bao "Connection was invalidated"). Gui M4 dang loi
+        # (State=4 + TLV_ERROR 0x02) dung khung long nhu M4 thuong, ghi
+        # 1 dong ly do (so byte A/proof + 4 byte dau cua proof tinh
+        # duoc/nhan duoc de phan biet "PIN sai" voi "toan hoc SRP lech"),
+        # danh dau pin_wrong, dua stage ve awaiting_m1 — user bam Pair
+        # lai thi M1 ke cap PIN MOI, thu lai khong can chay lai tool.
+        # Proof la hash, khong phai PIN — ghi 4 byte dau khong lo mat khau.
+        warn("Pair-Setup M3: proof cua may khong khop (A %d byte, proof "
+             "nhan %d byte, proof tinh %s... / nhan %s...) — PIN nhap sai "
+             "hoac toan hoc SRP lech phia may; gui M4 loi, cho M1 moi "
+             "cap PIN moi"
+             % (len(m3[TLV_PUBLIC_KEY]), len(proof_client),
+                m_client[:4].hex(), proof_client[:4].hex()))
+        try:
+            _send_pairing_tlv(conn, tlv_encode(
+                [(TLV_STATE, b"\x04"), (TLV_ERROR, b"\x02")]))
+        except _PeerClosed:
+            pass
+        if _lk is not None:
+            _lk.acquire()
+        try:
+            ctx["pin_wrong"] = True
+            ctx["m3_error"] = "proof M3 khong khop"
+            ctx["stage"] = "awaiting_m1"
+            ctx["m3_event"].set()
+        finally:
+            if _lk is not None:
+                _lk.release()
+        if stats is not None:
+            stats["last_error"] = "M3 proof sai — da gui M4 loi, cho M1 moi"
+        return None
+    ok("SRP M3 dung — PIN dung (A %d byte, proof %d byte)"
+       % (len(m3[TLV_PUBLIC_KEY]), len(proof_client)))
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        ctx["session_key"] = session_key
+        ctx["m_server"] = m_server
+        ctx["A"] = A
+    finally:
+        if _lk is not None:
+            _lk.release()
+    # M4: State=4, Proof cua host — gui ngay tren CHINH ket noi M3 toi.
+    if stats is not None:
+        stats["last_step"] = "M4 (gui Proof cua host)"
+    _send_pairing_tlv(conn, tlv_encode(
+        [(TLV_STATE, b"\x04"), (TLV_PROOF, m_server)]))
+    ok("Pair-Setup M4 da gui tren ket noi #%d — may se gui M5"
+       % conn_no)
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        ctx["stage"] = "awaiting_m5"
+    finally:
+        if _lk is not None:
+            _lk.release()
+    # M5: cho tren ket noi nay 60 giay; ket noi khac co the nhan M5
+    # thay (m5_event) — luc do thoat im lang, khong bao loi.
+    m5_tlv = _recv_pairing_tlv_until(
+        conn, time.time() + 60, ctx.get("m5_event"), "M5")
+    if m5_tlv is None:
+        log("Pair-Setup M5: ket noi khac da nhan M5 thay ket noi #%d — "
+            "rut lui" % conn_no)
+        return ctx.get("pairing")
+    return _continue_from_m5(conn, ctx, m5_tlv, conn_no, stats)
+
+
+def _continue_from_m5(conn, ctx, m5_tlv, conn_no, stats=None):
+    """Xu ly M5 da nhan (tren BAT KY ket noi nao): giai ma ChaCha, gui
+    M6, luu pairing. Tra pairing dict neu xong."""
+    _lk = ctx.get("lock")
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        session_key = ctx["session_key"]
+        identifier = ctx["identifier"]
+        alt_irk = ctx["alt_irk"]
+        host_seed = ctx["host_seed"]
+        host_pub = ctx["host_pub"]
+        A = ctx["A"]
+    finally:
+        if _lk is not None:
+            _lk.release()
+    if session_key is None or A is None:
+        raise SignBootError("Pair-Setup M5: chua co session_key/A tu M3 — "
+                            "khong the giai ma (may gui M5 truoc M3?)")
+    m5 = m5_tlv if isinstance(m5_tlv, dict) else tlv_decode(m5_tlv)
+    _expect_state(m5, 0x05, "M5")
+    if TLV_ENCRYPTED_DATA not in m5:
+        raise SignBootError("Pair-Setup M5: thieu EncryptedData")
+    enc_key = _setup_cipher_key(session_key)
+    plain5 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PS-Msg05"),
+                                       m5[TLV_ENCRYPTED_DATA])
+    tlv5 = tlv_decode(plain5)
+    dev_ident = tlv5.get(TLV_IDENTIFIER, b"").decode(errors="replace")
+    dev_pub = tlv5.get(TLV_PUBLIC_KEY)
+    dev_sig = tlv5.get(TLV_SIGNATURE)
+    dev_info = _parse_device_info_opack(tlv5.get(TLV_INFO, b""))
+    dev_alt_irk = dev_info.get("altIRK")
+    if not dev_pub or not dev_sig:
+        raise SignBootError("Pair-Setup M5: thieu khoa cong khai / chu ky cua may")
+    material = dev_pub + dev_ident.encode() + A.to_bytes(384, "big")
+    if ed25519_verify(dev_pub, material, dev_sig):
+        ok("Chu ky M5 cua may dung — may: %s" % dev_ident)
+    else:
+        warn("Chu ky M5 cua may KHONG khop material gia dinh — van tiep tuc, se biet o Pair-Verify sau neu sai")
+    # M6: State=6, EncryptedData: Identifier + PublicKey host +
+    # Signature (ky tren accessory_x || identifier || host_ltpk) + Info.
+    if stats is not None:
+        stats["last_step"] = "M6 (gui Identifier + PublicKey host + Signature)"
+    acc_x = _accessory_x(session_key)
+    material_h = acc_x + identifier.encode() + host_pub
+    sig_h = ed25519_sign(host_seed, material_h)
+    m6_plain = tlv_encode([(TLV_IDENTIFIER, identifier),
+                           (TLV_PUBLIC_KEY, host_pub),
+                           (TLV_SIGNATURE, sig_h),
+                           (TLV_INFO, _host_info_opack(
+                               alt_irk, identifier, HOST_NAME, HOST_MODEL))])
+    m6_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg06"), m6_plain)
+    _send_pairing_tlv(conn, tlv_encode(
+        [(TLV_STATE, b"\x06"), (TLV_ENCRYPTED_DATA, m6_enc)]))
+    pairing = {"identifier": identifier,
+               "device_identifier": dev_ident,
+               "device_ed_public_b64": base64.b64encode(dev_pub).decode(),
+               "device_alt_irk_b64": (base64.b64encode(dev_alt_irk).decode()
+                                      if isinstance(dev_alt_irk, (bytes, bytearray)) else None),
+               "ed_private_seed_b64": base64.b64encode(host_seed).decode(),
+               "ed_public_b64": base64.b64encode(host_pub).decode(),
+               "ed_private_pem_b64": None,
+               "alt_irk_b64": base64.b64encode(alt_irk).decode(),
+               "psk_b64": None, "shared_secret_b64": None,
+               "source": "signboot-pair-setup-host-v9.5"}
+    if _lk is not None:
+        _lk.acquire()
+    try:
+        ctx["pairing"] = pairing
+        ctx["stage"] = "done"
+        ctx["done_event"].set()
+    finally:
+        if _lk is not None:
+            _lk.release()
+    ok("Pair-Setup xong tren ket noi #%d — file ghep noi se luu vao rppairing.json (100%% do signboot tao, mode 0600)"
+       % conn_no)
+    if stats is not None:
+        stats["last_step"] = "xong"
+    return pairing
 
 
 def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
@@ -1234,21 +1502,55 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                 if _lk is not None:
                     _lk.release()
         else:
-            _m1tlv = None
+            # v9.5: frame dau khong phai handshake — co the la M1/M3/M5
+            # THANG tren ket noi moi (may dong ket noi cu roi mo ket noi
+            # moi giua chung, khong handshake lai). Giai TLV 1 lan roi
+            # di theo State: 1 = M1 (chi khi da handshake), 3 = M3 (chi
+            # khi dang doi M3 sau M2), 5 = M5 (chi khi dang doi M5 sau
+            # M4). Moi buoc duoc CHIEM nguyen tu (claim stage) — 2 ket
+            # noi cung gui M3 thi chi 1 duoc xu ly.
+            _early_raw = None
+            _early_tlv = None
             try:
-                _m1tlv = tlv_decode(
-                    _pairing_tlv_from_envelope(_first_env) or b"")
+                _early_raw = _pairing_tlv_from_envelope(_first_env)
+                _early_tlv = tlv_decode(_early_raw or b"")
             except Exception:
-                _m1tlv = None
-            if (_m1tlv is not None and _m1tlv.get(TLV_STATE) == b"\x01"
-                    and _m1tlv.get(TLV_METHOD, b"\x00") == b"\x00"
+                _early_tlv = None
+            _early_state = (_early_tlv.get(TLV_STATE)
+                            if isinstance(_early_tlv, dict) else None)
+            if (_early_tlv is not None and _early_state == b"\x01"
+                    and _early_tlv.get(TLV_METHOD, b"\x00") == b"\x00"
                     and ctx.get("hs_conn_no") is not None):
-                _m1_early = _m1tlv
+                _m1_early = _early_tlv
                 _t_hs_sent = ctx.get("hs_time")
                 got_any = True
                 ok("Pair-Setup [ket noi #%d]: may gui M1 THANG ma khong "
                    "handshake lai (handshake o ket noi #%s)"
                    % (_conn_no, ctx.get("hs_conn_no")))
+            elif (_early_tlv is not None and _early_state == b"\x03"
+                    and _claim_stage(ctx, "awaiting_m3", "m3_claimed")):
+                # M3 tren ket noi MOI — may dong ket noi gui M2 roi mo
+                # ket noi moi gui M3 (dung mau may that: dong ket noi
+                # cu giua chung). Xu ly ngay tren ket noi nay, gui M4
+                # tren chinh no (seq rieng dem tu 0).
+                got_any = True
+                ok("Pair-Setup [ket noi #%d]: may gui M3 THANG tren ket "
+                   "noi moi (M2 o ket noi truoc) — xu ly ngay tren ket "
+                   "noi nay" % _conn_no)
+                _res = _continue_from_m3(conn, ctx, _early_raw, _conn_no, stats)
+                if isinstance(_res, dict) and save:
+                    save_rppairing_file(_res)
+                return _res
+            elif (_early_tlv is not None and _early_state == b"\x05"
+                    and _claim_stage(ctx, "awaiting_m5", "m5_claimed")):
+                got_any = True
+                ok("Pair-Setup [ket noi #%d]: may gui M5 THANG tren ket "
+                   "noi moi — xu ly ngay tren ket noi nay" % _conn_no)
+                ctx["m5_event"].set()  # danh thuc luong doi M5 o ket noi gui M4
+                _res = _continue_from_m5(conn, ctx, _early_raw, _conn_no, stats)
+                if isinstance(_res, dict) and save:
+                    save_rppairing_file(_res)
+                return _res
             else:
                 raise SignBootError(
                     "Pair-Setup handshake: may khong gui handshake "
@@ -1268,18 +1570,26 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         # cung luc tren 2 ket noi khong duoc cap 2 PIN hay ghi de salt/B
         # cua nhau). Neu tao/gui loi thi thu lai 1 lan voi salt/B moi
         # (cung PIN) — M1 hop le LUON phai co 1 lan gui M2.
+        # v9.5: M1 LAP LAI trong luc dang doi M3 (may gui lai M1 thay
+        # vi M3) thi GUI LAI M2 CU (cung salt/B/PIN) — khong tao SRP
+        # moi lam hong M2 may da nhan.
         _mark("M2 (gui Salt + PublicKey B)")
         _m2_sent = False
         _m2_err = None
-        _m2_tlv = None  # v9.4: giu lai dung byte M2 da gui de gui lai neu can
         for _m2_try in (1, 2):
             try:
                 if _lk is not None:
                     _lk.acquire()
                 try:
-                    pin = _issue_pin_at_m1(ctx)
-                    salt, v, b, B = _srp_server_start(pin, USERNAME)[:4]
-                    ctx.update({"salt": salt, "v": v, "b": b, "B": B})
+                    if ctx.get("stage") == "awaiting_m3" and ctx.get("salt") is not None and ctx.get("B") is not None:
+                        # M1 lap lai trong luc doi M3 — dung lai SRP cu.
+                        pin = ctx["pin"]
+                        salt, v, b, B = ctx["salt"], ctx["v"], ctx["b"], ctx["B"]
+                        log("Pair-Setup M1 lap lai trong luc doi M3 — gui lai M2 CU (cung salt/B/PIN %s)" % pin)
+                    else:
+                        pin = _issue_pin_at_m1(ctx)
+                        salt, v, b, B = _srp_server_start(pin, USERNAME)[:4]
+                        ctx.update({"salt": salt, "v": v, "b": b, "B": B})
                 finally:
                     if _lk is not None:
                         _lk.release()
@@ -1298,92 +1608,68 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         if not _m2_sent:
             raise SignBootError("Pair-Setup M2: khong gui duoc M2 sau 2 lan "
                                 "thu: %r" % (_m2_err,))
+        if _lk is not None:
+            _lk.acquire()
+        try:
+            ctx["stage"] = "awaiting_m3"
+            ctx["m3_event"].clear()
+        finally:
+            if _lk is not None:
+                _lk.release()
         ok("Pair-Setup M2 da gui (Salt %d byte, B %d byte) — may se hien "
            "o nhap ma PIN 6 so" % (len(salt), 384))
-        # M3: State=3, PublicKey A + Proof. Kiem tra proof — neu sai thi
-        # PIN nhap sai, danh dau de M1 ke cap PIN moi.
-        # v9.4: user can thoi gian doc PIN tren PiP/web roi nhap vao may
-        # nen M3 cho toi 120 giay (truoc day chi msg_timeout=30 giay).
-        # Neu 5 giay dau khong thay M3 (may co the chua doc duoc M2),
-        # gui LAI M2 CU 1 lan (cung salt/B/PIN, khong tao moi) roi cho tiep.
+        # M3: State=3, PublicKey A + Proof. Cho tron 120 giay ke tu M2
+        # — user can thoi gian doc PIN tren PiP/web roi nhap vao may.
+        # v9.5: BO gui lai M2 sau 5 giay (v9.4) — lan gui lai nay chay o
+        # gan moi lan test that (user luon nhap PIN cham hon 5 giay),
+        # an 1 so sequence (M4 sau do thanh seq 3 thay vi 2) va dua may
+        # vao trang thai sai (may doi M3 thi nhan them 1 M2).
+        # M3 co the toi tren ket noi KHAC (may dong ket noi nay roi mo
+        # ket noi moi gui M3 — dung mau may that): luong nay cho bang
+        # _recv_pairing_tlv_until, neu m3_event duoc set (ket noi khac
+        # da xu ly M3) thi rut lui im lang; neu ket noi nay chet thi
+        # tra "closed-after-m2" (khong phai loi — van cho M3 tren ket
+        # noi moi, xem _wait_for_session).
         _mark("M3 (doi may gui PublicKey A + Proof — sau khi user nhap PIN)")
+        _m3_deadline = time.time() + max(msg_timeout, 120)
         try:
-            m3 = tlv_decode(_recv_pairing_tlv(conn, 5))
-        except _MsgTimeout:
-            warn("Pair-Setup M3: 5 giay chua thay M3 — gui lai M2 cu 1 lan "
-                 "(cung salt/B/PIN) roi cho tiep toi 120 giay")
-            _send_pairing_tlv(conn, _m2_tlv)
-            m3 = tlv_decode(_recv_pairing_tlv(
-                conn, max(msg_timeout, 120) - 5))
-        _expect_state(m3, 0x03, "M3")
-        A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
-        proof_client = m3[TLV_PROOF]
-        session_key, _u = _srp_server_session(b, A, B, salt, pin, v)
-        m_client, m_server = _srp_server_proof(A, B, session_key, salt)
-        if proof_client != m_client:
-            ctx["pin_wrong"] = True
-            raise SignBootError("Pair-Setup M3: proof cua may khong dung — PIN nhap sai hoac may khong phai may nay")
-        ok("SRP M3 dung — PIN dung")
-        # M4: State=4, Proof cua host.
-        _mark("M4 (gui Proof cua host)")
-        _send_pairing_tlv(conn, tlv_encode(
-            [(TLV_STATE, b"\x04"), (TLV_PROOF, m_server)]))
-        # M5: State=5, EncryptedData (ChaCha, key=HKDF(session_key)).
-        _mark("M5 (doi may gui EncryptedData)")
-        m5 = tlv_decode(_recv_pairing_tlv(conn, msg_timeout))
-        _expect_state(m5, 0x05, "M5")
-        enc_key = _setup_cipher_key(session_key)
-        plain5 = chacha20_poly1305_decrypt(enc_key, _pad_nonce("PS-Msg05"),
-                                           m5[TLV_ENCRYPTED_DATA])
-        tlv5 = tlv_decode(plain5)
-        dev_ident = tlv5.get(TLV_IDENTIFIER, b"").decode(errors="replace")
-        dev_pub = tlv5.get(TLV_PUBLIC_KEY)
-        dev_sig = tlv5.get(TLV_SIGNATURE)
-        dev_info = _parse_device_info_opack(tlv5.get(TLV_INFO, b""))
-        dev_alt_irk = dev_info.get("altIRK")
-        if not dev_pub or not dev_sig:
-            raise SignBootError("Pair-Setup M5: thieu khoa cong khai / chu ky cua may")
-        # Chu ky M5: material gia dinh (dev_pub || dev_ident || A) chua
-        # duoc kiem chung tren may that — neu khong khop chi canh bao
-        # va tiep tuc, khong dung ca qua trinh vi 1 gia dinh.
-        material = dev_pub + dev_ident.encode() + A.to_bytes(384, "big")
-        if ed25519_verify(dev_pub, material, dev_sig):
-            ok("Chu ky M5 cua may dung — may: %s" % dev_ident)
-        else:
-            warn("Chu ky M5 cua may KHONG khop material gia dinh — van tiep tuc, se biet o Pair-Verify sau neu sai")
-        # M6: State=6, EncryptedData: Identifier + PublicKey host +
-        # Signature (ky tren accessory_x || identifier || host_ltpk) + Info.
-        _mark("M6 (gui Identifier + PublicKey host + Signature)")
-        acc_x = _accessory_x(session_key)
-        material_h = acc_x + identifier.encode() + host_pub
-        sig_h = ed25519_sign(host_seed, material_h)
-        m6_plain = tlv_encode([(TLV_IDENTIFIER, identifier),
-                               (TLV_PUBLIC_KEY, host_pub),
-                               (TLV_SIGNATURE, sig_h),
-                               (TLV_INFO, _host_info_opack(
-                                   alt_irk, identifier, HOST_NAME, HOST_MODEL))])
-        m6_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PS-Msg06"), m6_plain)
-        _send_pairing_tlv(conn, tlv_encode(
-            [(TLV_STATE, b"\x06"), (TLV_ENCRYPTED_DATA, m6_enc)]))
-        # Luu pairing record — 100% do minh tao, khong dung file cua ai.
-        pairing = {"identifier": identifier,
-                   "device_identifier": dev_ident,
-                   "device_ed_public_b64": base64.b64encode(dev_pub).decode(),
-                   "device_alt_irk_b64": (base64.b64encode(dev_alt_irk).decode()
-                                          if isinstance(dev_alt_irk, (bytes, bytearray)) else None),
-                   "ed_private_seed_b64": base64.b64encode(host_seed).decode(),
-                   "ed_public_b64": base64.b64encode(host_pub).decode(),
-                   "ed_private_pem_b64": None,
-                   "alt_irk_b64": base64.b64encode(alt_irk).decode(),
-                   "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v9.3"}
-        if save:
-            save_rppairing_file(pairing)
+            m3_tlv = _recv_pairing_tlv_until(
+                conn, _m3_deadline, ctx.get("m3_event"), "M3")
+        except _PeerClosed:
+            if ctx.get("stage") in ("awaiting_m3", "m3_claimed"):
+                warn("Pair-Setup [ket noi #%d]: may dong ket noi SAU M2 "
+                     "(dang doi M3) — may co the gui M3 tren ket noi "
+                     "moi, van cho tiep" % _conn_no)
+                if stats is not None:
+                    stats["last_error"] = "dong sau M2 (cho M3 tren ket noi moi?)"
+                return "closed-after-m2"
+            raise
+        if m3_tlv is None:
+            # Ket noi khac da xu ly M3 (m3_event set) — rut lui.
+            if isinstance(ctx.get("pairing"), dict):
+                return ctx["pairing"]
+            if ctx.get("stage") == "awaiting_m1":
+                # M3 sai proof tren ket noi khac — da gui M4 loi, dang
+                # cho M1 moi cap PIN moi. Ket noi nay het viec.
+                log("Pair-Setup M3: ket noi khac bao proof sai, da gui M4 loi — cho M1 moi")
+                return None
+            log("Pair-Setup M3: ket noi khac da xu ly M3 thay ket noi #%d — rut lui"
+                % _conn_no)
+            return "m3-elsewhere"
+        if not _claim_stage(ctx, "awaiting_m3", "m3_claimed"):
+            if isinstance(ctx.get("pairing"), dict):
+                return ctx["pairing"]
+            log("Pair-Setup M3: ket noi khac da chiem M3 truoc ket noi #%d — rut lui"
+                % _conn_no)
+            return "m3-elsewhere"
+        _res = _continue_from_m3(conn, ctx, m3_tlv, _conn_no, stats)
+        if isinstance(_res, dict) and save:
+            save_rppairing_file(_res)
             ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
-        else:
+        elif isinstance(_res, dict):
             ok("Pair-Setup xong (test: khong ghi file)")
         _mark("xong")
-        return pairing
+        return _res
     except _PairVerifyAsked as e:
         warn("Pair-Setup: may hoi pair-verify (%s) — dung luong, hay "
              "chay lai de tao identity + ten host moi" % e)
@@ -1481,6 +1767,21 @@ def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
             # v8.5: ket noi tham do — khong phai lan thu loi, cho tiep.
             log("Van dang cho ket noi ghep noi that (con %.0f giay) — ket noi tham do vua roi khong tinh la lan thu loi."
                 % max(0.0, deadline - time.time()))
+        elif res == "closed-after-m2":
+            # v9.5: may dong ket noi SAU M2 (dang doi M3) — may co the
+            # gui M3 tren ket noi moi. Khong phai loi, cho tiep; quang
+            # ba gap de muc Pair luon tuoi cho lan noi lai.
+            if adv is not None:
+                try:
+                    adv.burst(3)
+                except Exception:
+                    pass
+            log("Van dang cho M3 tren ket noi moi (con %.0f giay) — ket noi vua roi dong sau M2, KHONG phai loi. Neu may khong noi lai trong 1-2 phut, hay tat trang Che do nha phat trien roi mo lai, bam 'Pair with signboot' lan nua."
+                % max(0.0, deadline - time.time()))
+        elif res == "m3-elsewhere":
+            # v9.5: M3 da duoc ket noi khac xu ly — ket noi nay het viec.
+            log("M3 da duoc xu ly tren ket noi khac (con %.0f giay) — van dang cho ket qua ghep noi."
+                % max(0.0, deadline - time.time()))
         elif res == "closed-after-handshake":
             # v9.0: may dong SAU handshake — dung mau user dang nhap
             # passcode, may se noi lai sau khi nhap xong. Quang ba gap
@@ -1577,7 +1878,7 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
     log("Log goi tin Pair-Setup ghi vao file: %s — tai ve o web UI nut "
         "'Tai log ghep noi' (file song ca khi tool tat, khong can copy "
         "log tren man hinh)" % pairing_log_path())
-    log("Pair-Setup host mode v9.4 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v9.5 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI se hien tren PiP/web SAU KHI may gui M1")
     print("  (PiP luc dau chi hien 'DANG CHO...' — dung nhu siboot.)")
     # v8.8: dang PIN cho "------" de web/PiP hien trang thai cho, khong
@@ -2295,15 +2596,17 @@ def _self_test():
     _l1.close()
     _lt.join(timeout=5)
     _l2.close()
-    # v9.4 (d) — GUI LAI M2 CU: sau M2, 5 giay khong thay M3 thi host
-    # PHAI gui lai M2 CU 1 lan (cung salt/B/PIN, byte giong het) roi
-    # moi cho tiep toi 120 giay. Fake device: handshake + M1 long
-    # trong plain, doc M2 lan 1, doi 7 giay khong gui M3, doc M2 lan 2
-    # (phai giong het lan 1), roi dong ket noi.
+    # v9.5 (d) — KHONG GUI LAI M2 NUA: sau M2, 8 giay khong thay M3 thi
+    # host KHONG duoc gui them bat ky frame nao (v9.4 gui lai M2 cu sau
+    # 5 giay — an 1 so sequence va dua may vao trang thai sai, co the
+    # la ly do may that bao "Connection was invalidated"). Fake device:
+    # handshake + M1 long trong plain, doc M2 lan 1, doi 8 giay (khong
+    # co frame thu 2), roi gui M3 muon — host phai tra M4 o seq 2 (khong
+    # bi lech sequence vi khong co M2 gui lai).
     _r1, _r2 = socket.socketpair()
     _resend = {}
     def _resend_host():
-        _resend["res"] = _try_session(_r2, ("127.0.0.1", 9994), _make_session_ctx(None),
+        _resend["res"] = _try_session(_r2, ("127.0.0.1", 9994), _make_session_ctx("123456"),
                                       stats={"connections": 0, "last_step": "cho ket noi",
                                              "last_error": "", "probes": 0},
                                       msg_timeout=5, save=False)
@@ -2311,7 +2614,7 @@ def _self_test():
     _rt.start()
     _send_envelope(_r1, {"message": {"plain": {"_0": {
         "request": {"_0": {"handshake": {"_0": {
-            "correlationIdentifier": {"value": "ReSnd1"},
+            "correlationIdentifier": {"value": "NoRsnd"},
             "hostOptions": {"attemptPairVerify": False},
             "wireProtocolVersion": 26}}}}}}},
         "originatedBy": "host", "sequenceNumber": 0})
@@ -2326,19 +2629,35 @@ def _self_test():
     _raw_m2_first = _recv_envelope(_r1, timeout=10)
     _d1 = _raw_m2_first["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]["_0"]["data"]
     assert _d1, _raw_m2_first
-    _t_resend = time.time()
-    _raw_m2_second = _recv_envelope(_r1, timeout=15)
-    _dt_resend = time.time() - _t_resend
-    _d2 = _raw_m2_second["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]["_0"]["data"]
-    # M2 gui lai phai GIONG HET M2 lan 1 o phan TLV (cung salt/B/PIN);
-    # envelope thi sequenceNumber tang 1 -> 2 (dung, moi frame 1 seq).
-    assert _d2 == _d1, "M2 gui lai phai GIONG HET M2 lan 1 o phan TLV (cung salt/B/PIN)"
-    assert _raw_m2_second.get("sequenceNumber") == 2, _raw_m2_second
-    assert 4.0 <= _dt_resend <= 8.0, "M2 gui lai phai sau ~5 giay, nhan sau %.1f giay" % _dt_resend
+    # 8 giay khong gui M3 — host KHONG duoc gui them frame nao (het
+    # timeout la DAT, co frame toi la LOI).
+    _r1.settimeout(8)
+    try:
+        _extra = _recv_envelope(_r1, timeout=8)
+        raise AssertionError("v9.5: host KHONG duoc gui lai M2 sau 5 giay, nhan them frame: %s" % str(_extra)[:200])
+    except _MsgTimeout:
+        pass
+    # Gui M3 muon (sau 8 giay) — host phai tra M4 o seq 2 (khong lech).
+    _m2r = tlv_decode(base64.b64decode(_d1))
+    _Br = int.from_bytes(_m2r[TLV_PUBLIC_KEY], "big")
+    _Ar, _ar = srp_client_start()
+    _sessr = srp_client_session(_ar, _Ar, _Br, _m2r[TLV_SALT], "123456")
+    _proofr = srp_client_proof(_Ar, _Br, _sessr, _m2r[TLV_SALT])
+    _m3r = tlv_encode([(TLV_STATE, b"\x03"),
+                       (TLV_PUBLIC_KEY, _Ar.to_bytes(384, "big")),
+                       (TLV_PROOF, _proofr)])
+    _send_pairing_tlv(_r1, _m3r)
+    _raw_m4r = _recv_envelope(_r1, timeout=15)
+    assert _raw_m4r.get("sequenceNumber") == 2, \
+        "M4 phai o seq 2 (khong co M2 gui lai an seq), nhan %r" % _raw_m4r.get("sequenceNumber")
+    _pd4r = _raw_m4r["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
+    _in4r = _pd4r.get("_0", _pd4r) if isinstance(_pd4r, dict) else _pd4r
+    _m4r = tlv_decode(base64.b64decode(_in4r["data"]))
+    assert _m4r[TLV_STATE] == b"\x04", _m4r
     _r1.close()
     _rt.join(timeout=8)
     _r2.close()
-    print("PASS: v9.4 gui lai M2 cu — giong het M2 lan 1, sau %.1f giay" % _dt_resend)
+    print("PASS: v9.5 KHONG gui lai M2 sau 5 giay + M3 muon 8 giay van duoc M4 o seq 2")
     # v9.2 (c) — LOG GOI TIN RA FILE: moi frame Pair-Setup (ca 2 chieu)
     # duoc ghi vao pairing.log voi timestamp + huong SEND/RECV + ket
     # noi #N + hex; file song ca khi tool tat (kiem tra sau test (a):

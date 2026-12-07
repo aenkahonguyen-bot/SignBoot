@@ -50,8 +50,8 @@ from sb_pairsetup import (MAGIC, _accessory_x, _pad_nonce,
 from sb_rppairing import (SRP_G, SRP_N, _min_bytes, _srp_k, hkdf_sha512,
                           srp_client_proof, srp_client_session,
                           srp_client_start, tlv_decode, tlv_encode,
-                          TLV_ENCRYPTED_DATA, TLV_IDENTIFIER, TLV_INFO,
-                          TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
+                          TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_IDENTIFIER,
+                          TLV_INFO, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
                           TLV_SALT, TLV_SIGNATURE, TLV_STATE)
 
 HANDSHAKE_DEADLINE = 5.0
@@ -334,16 +334,18 @@ class StrictMockDevice:
         log("Mock: da gui M3 (A %d byte, proof %d byte)"
             % (384, len(self.proof)))
 
-    def recv_validate_m4(self):
+    def recv_validate_m4(self, seq=2):
         """Nhan M4, chap nhan proof dang pad-A HOAC toi thieu-A, ghi lai
-        dang nao khop. Tra True neu 1 trong 2 khop."""
+        dang nao khop. Tra True neu 1 trong 2 khop. seq: so sequence
+        mong doi (2 khi M4 tren cung ket noi M2, 0 khi M4 tren ket noi
+        moi gui M3 — moi ket noi dem seq rieng tu 0, v9.5)."""
         try:
             env = _recv_envelope(self.conn, self.msg_timeout)
             # v9.4: M4 cung phai long trong message.plain._0.event
-            # (nhu M2) + sequenceNumber == 2.
-            if env.get("sequenceNumber") != 2:
-                self._v(False, "M4: sequenceNumber == 2 (nhan %r)"
-                         % env.get("sequenceNumber"))
+            # (nhu M2) + sequenceNumber == seq.
+            if env.get("sequenceNumber") != seq:
+                self._v(False, "M4: sequenceNumber == %d (nhan %r)"
+                         % (seq, env.get("sequenceNumber")))
                 return False
             if "event" in env:
                 self._v(False, "M4: KHONG phai event o muc goc (phai long "
@@ -372,6 +374,33 @@ class StrictMockDevice:
                        "M4: proof cua host khop dang %s (pad-A hay "
                        "toi thieu-A)" % (self.m4_form or "KHONG dang nao"))
 
+    def recv_m4_error(self, seq=2):
+        """Nhan M4 LOI sau khi gui M3 sai PIN (v9.5): State=4 +
+        TLV_ERROR 0x02, long trong message.plain._0.event. Tra True neu
+        dung dang loi — host KHONG duoc dong im lang nua."""
+        try:
+            env = _recv_envelope(self.conn, self.msg_timeout)
+            if env.get("sequenceNumber") != seq:
+                self._v(False, "M4-loi: sequenceNumber == %d (nhan %r)"
+                         % (seq, env.get("sequenceNumber")))
+                return False
+            if "event" in env:
+                self._v(False, "M4-loi: KHONG phai event o muc goc")
+                return False
+            pd = env["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
+            inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
+            m4 = tlv_decode(base64.b64decode(inner["data"]))
+        except Exception as e:
+            self._v(False, "M4-loi: khong nhan/doc duoc M4 loi: %s" % e)
+            return False
+        if m4.get(TLV_STATE) != b"\x04":
+            self._v(False, "M4-loi: TLV State != 4 (nhan %r)"
+                     % (m4.get(TLV_STATE) or b"").hex())
+            return False
+        return self._v(m4.get(TLV_ERROR) == b"\x02",
+                       "M4-loi: TLV_ERROR == 0x02 (auth) sau M3 sai PIN "
+                       "(nhan %r)" % (m4.get(TLV_ERROR) or b"").hex())
+
     # ---------- M5 / M6 ----------
     def send_m5(self):
         dev_seed = secrets.token_bytes(32)
@@ -390,16 +419,18 @@ class StrictMockDevice:
             [(TLV_STATE, b"\x05"), (TLV_ENCRYPTED_DATA, enc5)]))
         log("Mock: da gui M5 (Info OPACK co back-reference name==model)")
 
-    def recv_validate_m6(self):
+    def recv_validate_m6(self, seq=3):
         """Nhan M6, giai ma, kiem tra identifier + chu ky + Info (altIRK
-        + back-reference name==model da giai dung)."""
+        + back-reference name==model da giai dung). seq: so sequence
+        mong doi (3 khi M6 tren cung ket noi M2, 1 khi M6 tren ket noi
+        moi gui M3 — M4=0, M6=1 tren ket noi do, v9.5)."""
         try:
             env = _recv_envelope(self.conn, self.msg_timeout)
             # v9.4: M6 cung phai long trong message.plain._0.event
-            # (nhu M2) + sequenceNumber == 3.
-            if env.get("sequenceNumber") != 3:
-                self._v(False, "M6: sequenceNumber == 3 (nhan %r)"
-                         % env.get("sequenceNumber"))
+            # (nhu M2) + sequenceNumber == seq.
+            if env.get("sequenceNumber") != seq:
+                self._v(False, "M6: sequenceNumber == %d (nhan %r)"
+                         % (seq, env.get("sequenceNumber")))
                 return False
             if "event" in env:
                 self._v(False, "M6: KHONG phai event o muc goc (phai long "
@@ -850,7 +881,118 @@ def _self_test():
     assert isinstance(host7.get("res"), dict), host7
     assert _elapsed7 >= 20, "M1 phai den sau >=20 giay (mo phong nhap passcode), thuc te %.1f giay" % _elapsed7
     print("PASS: M1 cham 20 giay tren CUNG ket noi (mo phong nhap passcode) — host toi duoc M2, full M1-M6 OK")
-    print("sb_mockdevice self-test: 7/7 passed")
+    # (8) v9.5 — M3 TREN KET NOI KHAC (dung loi test that v9.4, IMG_6128):
+    # may dong ket noi gui M2 roi mo ket noi moi gui M3 (khong handshake
+    # lai) — host PHAI xac minh M3 tren ket noi moi, gui M4 (seq 0 tren
+    # ket noi do), roi M5/M6. Chay qua _wait_for_session that.
+    from sb_webui import STATE as _STATE8
+    _STATE8.pin = "------"
+    ctx8 = _make_session_ctx("123456")
+    srv8 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv8.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv8.bind(("127.0.0.1", 0))
+    srv8.listen(8)
+    port8 = srv8.getsockname()[1]
+    stats8 = {"connections": 0, "last_step": "cho ket noi",
+              "last_error": "", "probes": 0}
+    host8 = {}
+
+    def _host8():
+        try:
+            host8["res"] = _wfs(srv8, ctx8, time.time() + 60,
+                                msg_timeout=30, stats=stats8, save=False,
+                                port=port8)
+        except Exception as e:
+            host8["err"] = e
+
+    t8 = threading.Thread(target=_host8, daemon=True)
+    t8.start()
+    # Ket noi #1: handshake + M1 -> M2, roi DONG (mo phong may dong
+    # ket noi sau M2 nhu may that hay lam).
+    c8a = socket.create_connection(("127.0.0.1", port8), timeout=5)
+    mock8a = StrictMockDevice(c8a, ctx8["identifier"], ctx8["alt_irk"])
+    mock8a.send_handshake()
+    assert mock8a.recv_validate_handshake(), "ket noi #1: handshake phai dat"
+    mock8a.send_m1()
+    assert mock8a.recv_validate_m2() is not None, "M2 phai dat tren ket noi #1"
+    c8a.close()
+    time.sleep(0.5)
+    # Ket noi #2: GUI THANG M3 (khong handshake), dung salt/B cua M2.
+    c8b = socket.create_connection(("127.0.0.1", port8), timeout=5)
+    mock8b = StrictMockDevice(c8b, ctx8["identifier"], ctx8["alt_irk"])
+    mock8b.salt = mock8a.salt
+    mock8b.B = mock8a.B
+    mock8b.send_m3("123456")
+    assert mock8b.recv_validate_m4(seq=0), "M4 tren ket noi moi phai dat (seq 0)"
+    mock8b.send_m5()
+    assert mock8b.recv_validate_m6(seq=1), "M6 tren ket noi moi phai dat (seq 1)"
+    t8.join(timeout=30)
+    assert isinstance(host8.get("res"), dict), host8
+    assert host8["res"]["identifier"] == ctx8["identifier"], host8
+    srv8.close()
+    print("PASS: M3 tren ket noi KHAC (dong sau M2, M3 thang khong handshake) — host xac minh + M4 seq 0 + M5/M6 OK")
+
+    # (9) v9.5 — M3 SAI PIN: host phai gui M4 LOI (State=4 + Error 0x02)
+    # thay vi dong im lang, roi M1 ke cap PIN MOI va ghep noi lai tron
+    # ven ma KHONG can chay lai tool.
+    from sb_webui import STATE as _STATE9
+    _STATE9.pin = "------"
+    ctx9 = _make_session_ctx("123456")
+    srv9 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv9.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv9.bind(("127.0.0.1", 0))
+    srv9.listen(8)
+    port9 = srv9.getsockname()[1]
+    stats9 = {"connections": 0, "last_step": "cho ket noi",
+              "last_error": "", "probes": 0}
+    host9 = {}
+
+    def _host9():
+        try:
+            host9["res"] = _wfs(srv9, ctx9, time.time() + 90,
+                                msg_timeout=30, stats=stats9, save=False,
+                                port=port9)
+        except Exception as e:
+            host9["err"] = e
+
+    t9 = threading.Thread(target=_host9, daemon=True)
+    t9.start()
+    # Ket noi #1: handshake + M1 -> M2 -> M3 SAI PIN -> M4 loi.
+    c9a = socket.create_connection(("127.0.0.1", port9), timeout=5)
+    mock9a = StrictMockDevice(c9a, ctx9["identifier"], ctx9["alt_irk"])
+    mock9a.send_handshake()
+    assert mock9a.recv_validate_handshake(), "ket noi #1: handshake phai dat"
+    mock9a.send_m1()
+    assert mock9a.recv_validate_m2() is not None, "M2 phai dat"
+    mock9a.send_m3("000000")  # PIN SAI
+    assert mock9a.recv_m4_error(), "M3 sai PIN: host phai gui M4 loi (State=4 + Error 0x02), khong dong im lang"
+    c9a.close()
+    time.sleep(0.5)
+    # Ket noi #2: handshake + M1 moi -> M2 moi + PIN MOI -> M3 dung -> M4/M5/M6.
+    c9b = socket.create_connection(("127.0.0.1", port9), timeout=5)
+    mock9b = StrictMockDevice(c9b, ctx9["identifier"], ctx9["alt_irk"])
+    mock9b.send_handshake()
+    assert mock9b.recv_validate_handshake(), "ket noi #2: handshake phai dat"
+    mock9b.send_m1()
+    assert mock9b.recv_validate_m2() is not None, "M2 moi phai dat"
+    pin9 = None
+    for _ in range(20):
+        pin9 = default_pin_reader()
+        if pin9 and pin9 != "------":
+            break
+        pin9 = None
+        time.sleep(0.1)
+    assert pin9 and pin9 != "123456", "M1 ke phai cap PIN MOI (khac 123456), nhan %r" % pin9
+    mock9b.send_m3(pin9)
+    assert mock9b.recv_validate_m4(), "M4 voi PIN moi phai dat"
+    mock9b.send_m5()
+    assert mock9b.recv_validate_m6(), "M6 voi PIN moi phai dat"
+    t9.join(timeout=30)
+    assert isinstance(host9.get("res"), dict), host9
+    assert host9["res"]["identifier"] == ctx9["identifier"], host9
+    srv9.close()
+    print("PASS: M3 sai PIN — host gui M4 loi + M1 ke cap PIN MOI + ghep noi lai tron ven khong can chay lai tool OK")
+    print("sb_mockdevice self-test: 9/9 passed")
     return 0
 
 

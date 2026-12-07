@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 9.4.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 9.5.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -100,7 +100,7 @@ def check_localdev(host="10.7.0.1", rppairing_port=49152, lockdown_port=62078):
 
 
 def _trigger_local_network_prompt():
-    """v9.4: kich hoat popup quyen Mang cuc bo cho a-Shell.
+    """v9.5: kich hoat popup quyen Mang cuc bo cho a-Shell.
     iOS chi hien popup "Cho phep 'a-Shell mini' tim cac thiet bi tren
     mang cuc bo?" khi app THAT SU truy cap mang cuc bo. signboot
     truoc day chi dung loopback (127.0.0.1, iOS mien quyen) + mDNS
@@ -237,7 +237,7 @@ def selftest():
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
     assert sb_webui._self_test() == 0
-    print("  ✓ Web UI v9.4: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo + /api/lan-url + /api/ping (CORS) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau OK")
+    print("  ✓ Web UI v9.5: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo + /api/lan-url + /api/ping (CORS) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau OK")
     assert sb_cryptolib._self_test() == 0
     print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
@@ -245,14 +245,14 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v9.4: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay + gui lai M2 cu 1 lan + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
+    print("  ✓ Pair-Setup host v9.5: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 sai proof gui M4 loi + PIN moi o M1 ke + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP-3072 (N safe prime)/OPack OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     import sb_mockdevice
     assert sb_mockdevice._self_test() == 0
-    print("  ✓ Mock iPhone nghiem ngat v9.4: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + --diag OK")
+    print("  ✓ Mock iPhone nghiem ngat v9.5: full M1-M6 + PIN-o-M1 + test am + M1 thang tren ket noi khac + M1 cham 20 giay cung ket noi + M3 tren ket noi KHAC + M3 sai PIN (M4 loi + PIN moi + ghep lai) + M2/M4/M6 CHI chap nhan dang long trong message.plain._0.event + --diag OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="signboot-selftest-")
@@ -450,7 +450,7 @@ def main():
     check_only = "--check" in args
 
     if "--cli" in args:
-        # v9.4: kich hoat popup quyen Mang cuc bo + doi xac nhan truoc
+        # v9.5: kich hoat popup quyen Mang cuc bo + doi xac nhan truoc
         # khi ghep noi (luong terminal khong co trang web de bam nut).
         _trigger_local_network_prompt()
         print("Neu thay popup 'Cho phep a-Shell mini tim cac thiet bi tren")
@@ -483,7 +483,7 @@ def main():
     else:
         print("Khong tu mo duoc trang web — mo bang tay: %s" % _url)
         print("  (trong a-Shell: internalbrowser %s)" % _url)
-    # v9.4: BUOC 0 — kich hoat popup quyen Mang cuc bo + doi user bam
+    # v9.5: BUOC 0 — kich hoat popup quyen Mang cuc bo + doi user bam
     # "Da cho phep" tren trang web (toi da 300 giay) TRUOC KHI ghep
     # noi. Het gio thi canh bao roi chay tiep (quyen co the da duoc cap
     # tu truoc; neu Pair that bai thi kiem tra Cai dat > Mang cuc bo).

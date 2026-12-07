@@ -1,3 +1,13 @@
+# signboot 9.5 — M3 đã tới nhưng kết nối bị vô hiệu sau khi nhập PIN
+
+## Có gì mới trong v9.5 (2026-12-07) — Ô nhập PIN đã hiện, nhập PIN xong báo "Connection was invalidated"
+
+- **Tiến bộ ở v9.4 (test thật, IMG_6128, 20:01):** PiP hiện PIN 643056, máy HIỆN ô nhập PIN 6 số, user nhập PIN xong iOS báo "Không thể ghép đôi với 'SignBoot' — Internal logic error: Connection was invalidated". Tức là đã tới M3 rồi kết nối mới chết — lỗi nằm ở đường M3, không phải M1/M2 nữa.
+- **Lỗi gốc 1 — M3 chỉ được nhận trên ĐÚNG kết nối gửi M2:** máy thật đã chứng minh nó mở kết nối mới giữa chừng (log v9.2: đóng #1 sau handshake, mở #2). Nếu máy gửi M3 trên kết nối MỚI, code cũ thấy frame không phải handshake thì báo "máy không gửi handshake" rồi ĐÓNG kết nối — iOS báo "Connection was invalidated". **v9.5: M3 (State=3) và M5 (State=5) được nhận trên BẤT KỲ kết nối nào trong cùng lần chạy** khi đang đợi bước đó (SRP ctx dùng chung, chiếm bước nguyên tử dưới lock), M4/M6 gửi ngay trên chính kết nối M3/M5 tới (seq riêng đếm từ 0).
+- **Lỗi gốc 2 — Gửi lại M2 sau 5 giây (BỎ HẲN):** user đọc PIN trên PiP rồi nhập vào máy LUÔN mất hơn 5 giây, nên lần gửi lại này chạy ở gần MỌI lần test thật. Nó ăn 1 số sequence (M4 sau đó thành seq 3 thay vì 2) và đưa máy vào trạng thái sai (máy đợi M3 thì nhận thêm 1 M2). **v9.5: KHÔNG gửi lại M2 nữa; chờ M3 trọn 120 giây kể từ M2.** M1 lặp lại trong lúc đợi M3 thì gửi lại M2 CŨ (cùng salt/B/PIN).
+- **Lỗi gốc 3 — Proof M3 sai thì đóng im lặng:** code cũ raise lỗi rồi đóng kết nối, không gửi gì — máy chỉ thấy kết nối chết nên báo "Connection was invalidated". **v9.5: proof sai thì gửi M4 dạng lỗi (State=4 + TLV_ERROR 0x02), ghi 1 dòng lý do, đánh dấu PIN sai, đưa về đợi M1 mới — bấm Pair lại thì M1 kế cấp PIN MỚI, thử lại mà KHÔNG cần chạy lại tool.**
+- **Chưa làm được:** chưa test end-to-end trên iPhone thật. Toán học SRP (u, K, proof M) giữ nguyên theo BariStore mục 6 — mock dùng chung code nên không tự chứng minh được phía máy thật; nếu M3 vẫn báo proof sai trên máy thật (log ghi rõ 4 byte đầu của proof tính được/nhận được), nghi phạm tiếp theo là dạng u/K của máy khác (pad thay vì tối thiểu) — sẽ sửa khi có bằng chứng log.
+
 # signboot 9.4 — M2 đúng khung + xin quyền Mạng cục bộ trước khi Pair
 
 ## Có gì mới trong v9.4 (2026-12-07) — PIN đã hiện trên PiP nhưng ô nhập PIN không hiện
