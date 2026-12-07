@@ -147,6 +147,13 @@ class WebUIState:
         self.url = ""
         self.wifi_ip = ""  # v9.4: IP Wi-Fi cua may (de trang fetch toi, kich hoat popup quyen Mang cuc bo)
         self.port = WEBUI_PORT
+        # v11.2: cong + gio bat dau cua server dang chay — trang hien
+        # len de user biet minh dang coi dung server nao (loi that
+        # IMG_6159/6162: cong 18080 co the bi 1 ban SignBoot cu giu,
+        # user coi nham tab web cu thi thay mai buoc 2 du ban moi da
+        # ghep xong o cong khac).
+        self.server_port = 0
+        self.server_started_at = ""
         # v9.4: the xin quyen Mang cuc bo — hien toi khi user bam
         # "Da cho phep" tren trang (hoac het 300 giay cho).
         self.need_permission = True
@@ -199,10 +206,18 @@ class WebUIState:
         tuong tool dung lai nhu v9.7: PiP/trang van hien PIN cu +
         "SignBoot dang cho...") va danh dau da ghep noi. Trang JS da
         tu an the PIN khi pin rong: show('pincard', !!j.pin).
-        PiP thi doi qua pin.json rieng (write_pin_json("XONG"))."""
+        PiP thi doi qua pin.json rieng (write_pin_json("XONG")).
+        v11.2 (loi that IMG_6162, 06:03): set_paired truoc day KHONG
+        doi step — step van o 2 cho toi khi _rppairing_lockdown_once
+        chay toi _set_step(3). Neu Pair-Verify cham, hoac trang web
+        khong fetch kip (WKWebView ngung timer luc user sang Cai dat),
+        user thay trang dung yen o buoc 2 mai du ghep da xong. Day
+        step len 3 NGAY tai M6, truoc khi Pair-Verify bat dau."""
         with self._lock:
             self.pin = ""
             self.paired = True
+            self.step = 3
+            self.step_title = STEP_TITLES[3]
         self.add_log("✓ Đã ghép nối xong — đang mở Pair-Verify (không cần bấm thêm gì)")
 
     def set_error(self, msg):
@@ -292,6 +307,8 @@ class WebUIState:
                 "m3_failures": self.m3_failures,  # v10.0: tong so lan M3 that bai
                 "m3_combo": self.m3_combo,  # v10.0: to hop SRP dang dung
                 "setup_attempts": self.setup_attempts,  # v10.0: so lan Pair-Setup da thu
+                "server_port": self.server_port,  # v11.2: cong server dang chay (de phat hien tab web cu)
+                "server_started_at": self.server_started_at,  # v11.2: gio server bat dau
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
             }
@@ -481,6 +498,10 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="bar"><i id="bar" style="width:0%"></i></div>
 <div class="stepnow" id="stepnow">Đang chuẩn bị…</div>
 <div class="steps" id="steps"></div>
+<div class="note" id="srvinfo" style="text-align:center;margin-top:6px"></div>
+<div class="note" id="updated" style="text-align:center;margin-top:2px"></div>
+<div class="err hidden" id="connwarn" style="margin-top:8px">Trang mất kết nối với tool — bấm “Làm mới”.</div>
+<button id="refreshbtn" type="button" class="ghost" style="font-size:15px;padding:10px">Làm mới</button>
 <div class="note" id="device" style="text-align:center;margin-top:8px"></div>
 </div>
 
@@ -708,15 +729,29 @@ document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answe
 document.getElementById('nobtn').onclick=function(){post('/api/continue',{answer:false},null,this);};
 var stepsEl=document.getElementById('steps');
 for(var i=1;i<=7;i++){var s=document.createElement('span');s.textContent='Bước '+i;stepsEl.appendChild(s);}
+// v11.2 (loi that IMG_6162, 06:03): trang dung yen o buoc 2 du ghep
+// da xong — WKWebView ngung timer/fetch luc user sang Cai dat, va
+// fetch loi cu duoc nuot im lang (.catch(function(){})) nen trang cu
+// mai. Gio: dem loi fetch lien tiep, >=3 thi bao ro mat ket noi;
+// fetch lai NGAY khi quay lai trang (visibilitychange/pageshow/focus)
+// thay vi doi tick 1 giay; hien "cap nhat lan cuoi" + cong server de
+// biet trang co cu khong; nut "Lam moi" de fetch ngay.
+var _fails=0;
+function _pad2(n){return ('0'+n).slice(-2);}
 function tick(){
-fetch('/api/status').then(function(r){return r.json();}).then(function(j){
+fetch('/api/status').then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);}return r.json();}).then(function(j){
+_fails=0;
+document.getElementById('connwarn').classList.add('hidden');
+var _now=new Date();
+document.getElementById('updated').textContent='Cập nhật lần cuối '+_pad2(_now.getHours())+':'+_pad2(_now.getMinutes())+':'+_pad2(_now.getSeconds());
+document.getElementById('srvinfo').textContent=j.server_port?('Máy chủ cổng '+j.server_port+' • chạy từ '+(j.server_started_at||'?')):'';
 document.getElementById('bar').style.width=Math.round(j.step/7*100)+'%';
 document.getElementById('stepnow').textContent=j.step>0?('Bước '+j.step+'/7: '+j.step_title):j.step_title;
 var spans=stepsEl.children;
 for(var i=0;i<7;i++){spans[i].className=i+1<j.step?'done':(i+1===j.step?'on':'');}
 document.getElementById('device').textContent=j.device_info||'';
 if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
-show('pincard',!!j.pin);
+show('pincard',!!j.pin&&!j.paired);
 // v10.0 — goi y khi quang ba mai ma khong thay may noi toi (thay vi
 // de PiP xoay "------" im lang): 30 giay khong co M1 thi hien 3 buoc
 // kiem tra; da that bai M3 >= 3 lan va 60 giay khong co M1 thi co the
@@ -741,8 +776,12 @@ show('donecard',!!j.done);
 show('errcard',!!j.error);
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
-}).catch(function(){});}
+}).catch(function(){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}});
 setInterval(tick,1000);tick();
+document.addEventListener('visibilitychange',function(){if(!document.hidden){tick();}});
+document.addEventListener('pageshow',function(){tick();});
+window.addEventListener('focus',function(){tick();});
+document.getElementById('refreshbtn').onclick=function(){tick();};
 // v9.4: vua mo trang la fetch ngay toi dia chi Wi-Fi cua may — truy
 // cap mang cuc bo TU TRINH DUYET (WKWebView) la cach iOS hien popup
 // xin quyen Mang cuc bo cho app chu (a-Shell mini), dung nhu siboot
@@ -849,6 +888,11 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # v11.2 (loi that IMG_6159): khong cho trinh duyet cache
+            # trang — tai lai trang ma van thay buoc cu thi user tuong
+            # tool dung, trong khi server da sang buoc moi.
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -1014,10 +1058,21 @@ def start_webui(port=WEBUI_PORT):
             break
         except Exception as e:
             last_err = e
+            if p == int(port):
+                # v11.2 (loi that IMG_6159/6162): cong mac dinh 18080
+                # bi 1 ban SignBoot cu giu (con tab a-Shell cu dang
+                # chay) thi server moi am tham dung cong khac, con
+                # user van coi tab web cu (buoc 2, PIN cu) mai — bao
+                # TO ra terminal de biet ma tat ban cu.
+                _term_log("Web UI: CANH BAO — cong %d dang bi 1 ban SignBoot cu giu (co the con tab a-Shell cu dang chay) — server moi se dung cong khac; neu trang web van dung yen o buoc 2 thi tat tab web cu / chay lai tu dau" % p)
             continue
     else:
         raise OSError("Khong mo duoc cong web UI 18080-18089: %s" % last_err)
     STATE.port = p
+    # v11.2: ghi cong + gio bat dau cua server dang chay vao status
+    # de trang hien len — user biet minh dang coi dung server nao.
+    STATE.server_port = p
+    STATE.server_started_at = time.strftime("%H:%M:%S")
     STATE.url = "http://127.0.0.1:%d/" % p
     # v9.4: lay IP Wi-Fi de trang fetch toi kich hoat popup quyen Mang
     # cuc bo (xem /api/lan-url). Khong co IP thi the quyen van hien
@@ -1218,6 +1273,35 @@ def _self_test():
         print("sb_webui self-test: the quyen Mang cuc bo + canh bao iOS chi "
               "hoi 1 lan + /api/lan-url + /api/ping (CORS, dem lan_pings) + "
               "/api/permission-ok OK")
+        # v11.2 (loi that IMG_6162, 06:03): ghep xong roi trang van
+        # dung yen o buoc 2 — set_paired() phai day step len 3 NGAY
+        # tai M6 (khong doi _rppairing_lockdown_once), the PIN phai an,
+        # va /api/status phai co cong + gio bat dau cua server de biet
+        # dang coi dung server nao (cong 18080 co the bi ban cu giu).
+        STATE.set_pin("364426")
+        STATE.set_step(2, "Ghép nối iPhone (Pair-Setup)")
+        STATE.set_paired()
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            st4 = json.loads(r.read().decode("utf-8"))
+        assert st4["step"] == 3, "set_paired phai day buoc len 3 ngay, nhan %r" % st4["step"]
+        assert st4["paired"] is True and st4["pin"] == "", st4
+        assert st4.get("server_port") == port, "status phai co server_port, nhan %r" % st4
+        assert st4.get("server_started_at"), "status phai co server_started_at"
+        # Trang phai co nut Lam moi + dong cap nhat lan cuoi + banner
+        # mat ket noi + fetch lai khi quay lai trang + an the PIN khi
+        # da paired; HTML khong duoc cache.
+        assert 'id="refreshbtn"' in html and 'id="updated"' in html
+        assert 'id="connwarn"' in html and 'id="srvinfo"' in html
+        assert "visibilitychange" in html and "pageshow" in html
+        assert "addEventListener('focus'" in html
+        assert "show('pincard',!!j.pin&&!j.paired)" in html
+        with urllib.request.urlopen(url, timeout=5) as r:
+            assert "no-store" in (r.headers.get("Cache-Control") or ""), \
+                "trang phai co Cache-Control: no-store"
+        print("sb_webui self-test: set_paired day buoc len 3 ngay + the PIN "
+              "an khi paired + status co cong/gio server + nut Lam moi + "
+              "cap nhat lan cuoi + banner mat ket noi + fetch lai khi quay "
+              "lai trang + HTML no-store OK")
         # auto_open: tat ca that bai -> None, khong raise.
         assert auto_open_url(
             url,

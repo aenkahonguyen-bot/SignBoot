@@ -2514,6 +2514,15 @@ def _self_test():
             _final20 = json.load(_f20)
         assert _final20.get("identifier") == _id20b, "20: file cuoi phai la file cua lan 2"
         assert _final20.get("identifier") != _id20a, "20: file cuoi khong duoc la file cua lan 1"
+        # v11.2 (loi that IMG_6162, 06:03): ghep xong roi trang web van
+        # dung yen o buoc 2 — set_paired() (goi o cuoi
+        # run_pair_setup_host, ngay sau M6) phai day chi so buoc len 3
+        # NGAY (khong doi _rppairing_lockdown_once) va xoa PIN khoi
+        # trang — the PIN phai an khi paired.
+        assert _STATE20.step == 3, "23: set_paired phai day buoc len 3 ngay, nhan %r" % _STATE20.step
+        assert _STATE20.paired is True, "23: paired phai True sau khi M6 xong"
+        assert _STATE20.pin == "", "23: PIN phai duoc xoa sau khi ghep xong, nhan %r" % _STATE20.pin
+        print("PASS: WEB STEP SAU GHEP NOI v11.2 — sau run_pair_setup_host tron M1-M6, /api/status buoc=3 + paired=true + pin='' ngay lap tuc (the PIN an)")
         print("PASS: GHEP LAI SAU KHI HUY v10.0 — 2 lan run_pair_setup_host lien tiep deu tron M1-M6; lan 2 dung identifier + ten host mDNS + PIN MOI (khac lan 1), file ghep noi duoc ghi de bang file moi")
     finally:
         _sbrp20.PAIRING_FILE = _old_pf20

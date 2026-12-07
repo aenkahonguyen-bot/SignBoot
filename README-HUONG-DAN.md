@@ -1,3 +1,21 @@
+# v11.2 — Sửa trang web kẹt ở bước 2 sau khi ghép nối xong (06:03–06:10, 2026-12-08)
+
+## Có gì mới trong v11.2 (2026-12-08) — Ghép nối THÀNH CÔNG nhưng trang web vẫn đứng yên bước 2
+
+- **BẰNG CHỨNG MÁY THẬT (IMG_6159 + IMG_6162):** Pair-Setup ghép **thành công ngay lần 1** với dạng SRP duy nhất v11.0/v11.1 — log terminal 06:03:21–22 ghi rõ gửi M6 (TLV 361 byte, envelope 670 byte, seq 3), lưu `rppairing.json` (mode 0600), "✓ Đã ghép nối xong — đang mở Pair-Verify", gửi goodbye mDNS, "RPPairing: cổng chuẩn 49152 mở...". Nhưng trang web trong a-Shell vẫn hiện bước 2 (mã PIN 6 gạch) dù user đã làm mới trang.
+- **NGUYÊN NHÂN GỐC (2 lớp):**
+  1. **Server:** `set_paired()` (sb_webui.py) chỉ xóa PIN + đặt `paired=True`, KHÔNG đổi `step` — step vẫn ở 2 cho tới khi `_rppairing_lockdown_once()` chạy tới `_set_step(3)`. Nếu Pair-Verify chậm hoặc trang không fetch kịp thì user thấy trang đứng yên bước 2 mãi dù ghép đã xong (đúng lỗi v9.8 từng sửa nhưng chỉ sửa nửa chừng).
+  2. **Trang web / tab cũ:** `start_webui()` âm thầm nhảy sang cổng 18081–18089 khi 18080 bị 1 bản SignBoot cũ giữ — user có thể đang coi tab web CŨ (state cũ: bước 2, PIN gạch — đúng log 05:57:49 trong IMG_6159 chỉ có kết nối thăm dò 127.0.0.1 của chính tool) trong khi bản mới ghép xong ở cổng khác; không có gì cho user biết mình đang coi đúng server nào. Thêm nữa `tick()` nuốt im mọi lỗi fetch (`.catch(function(){})`), không có chỉ báo trang cũ/mất kết nối, và HTML không có `Cache-Control` nên tải lại vẫn có thể ra trang cache.
+- **SỬA:**
+  - `sb_webui.py` (`set_paired()`): đẩy `step` lên **3 ngay tại M6**, trước khi Pair-Verify bắt đầu.
+  - `sb_webui.py` (`status()` + `start_webui()`): `/api/status` trả thêm `server_port` + `server_started_at`; trang hiện "Máy chủ cổng XXXX • chạy từ HH:MM:SS" để biết đang coi đúng server không; nếu cổng 18080 bị bản cũ giữ thì terminal báo TO cảnh báo tắt bản cũ.
+  - `sb_webui.py` (`_send_html`): thêm `Cache-Control: no-store, no-cache, must-revalidate` + `Pragma: no-cache` — tải lại trang không bao giờ ra bản cache.
+  - Trang web: thêm nút **"Làm mới"** (fetch ngay), dòng **"Cập nhật lần cuối HH:MM:SS"**, banner **"Trang mất kết nối với tool — bấm Làm mới"** khi fetch lỗi 3 lần liên tiếp, fetch lại NGAY khi quay lại trang (`visibilitychange` / `pageshow` / `focus` — WKWebView ngừng timer/fetch lúc user sang Cài đặt), và thẻ PIN ẩn khi `paired=true` (không chỉ khi PIN rỗng).
+- **GIỮ NGUYÊN từ v11.1:** SRP 1 dạng duy nhất, kích hoạt popup Mạng cục bộ bằng gói hỏi mDNS, quảng bá mù, khôi phục sau ngủ, M5 chỉ cảnh báo, identity mới mỗi lần, tự khôi phục file cũ, PiP nét 1280×720, web gọn; mock vẫn chỉ ở repo để CI chạy test (đẩy đủ 23 file gồm `sb_mockdevice.py` lên git như v11.1).
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock 22/22 + `--diag` 25/25 + `--selftest` exit 0 + test mới: sau `run_pair_setup_host` trọn M1–M6 thì `/api/status` bước=3 + paired=true + pin='' ngay lập tức; test web UI: set_paired đẩy bước lên 3 + status có cổng/giờ server + nút Làm mới + banner mất kết nối + HTML no-store). Lần test tới trên máy thật: xóa `Documents/.signboot`, chạy lệnh 1 dòng, bấm 1 nút "Bắt đầu ghép nối", sang Cài đặt bấm Pair, nhập mật khẩu máy rồi nhập PIN trên PiP — lần này sau khi ghép xong trang PHẢI nhảy lên bước 3 ngay (kèm dòng "Cập nhật lần cuối" + cổng server để đối chiếu); nếu vẫn đứng bước 2 thì chụp trang (kèm dòng cập nhật/cổng server) gửi lại.
+
+---
+
 # v11.1 — Sửa lỗi CI: repo thiếu sb_mockdevice.py nên build fail (05:18, 2026-12-08)
 
 ## Có gì mới trong v11.1 (2026-12-08) — Build GitHub Actions fail vì repo LỆCH PHIÊN BẢN mock/host
