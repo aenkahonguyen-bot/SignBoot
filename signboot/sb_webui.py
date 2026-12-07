@@ -404,9 +404,25 @@ cx.fillStyle='#2D82B5';cx.fillRect(20,162,280*((Date.now()/1000%5)/5),8);}
 function draw(){drawPin();requestAnimationFrame(draw);}
 requestAnimationFrame(draw);
 try{v.srcObject=cv.captureStream(30);v.play();}catch(e){}
+var actx=null;
+function startSilentAudio(){
+// v8.5: am thanh im lang lap — giu a-Shell song khi user sang Cai dat
+// (BariStore: am thanh im lang lap + PiP moi giu duoc a-Shell chay nen;
+// afplay tren Python thi a-Shell khong co). Bat trong gesture bam nut
+// PiP nen trinh duyet cho chay. Am luong 0.0001: khong nghe duoc nhung
+// phien am thanh van mo, iOS kho tam dung app hon.
+try{
+if(!actx){actx=new (window.AudioContext||window.webkitAudioContext)();}
+if(actx.state==='suspended'){actx.resume();}
+var len=actx.sampleRate;
+var buf=actx.createBuffer(1,len,actx.sampleRate);
+var g=actx.createGain();g.gain.value=0.0001;g.connect(actx.destination);
+var src=actx.createBufferSource();src.buffer=buf;src.loop=true;src.connect(g);src.start();
+return true;}catch(e){return false;}}
 document.getElementById('pip').onclick=async function(){
+var au=startSilentAudio();
 try{await v.requestPictureInPicture();
-document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.';}
+document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+(au?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');}
 catch(e){document.getElementById('pipmsg').textContent='Không bật được PiP trên trình duyệt này: '+e;}};
 function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
 function post(path,data,msgEl,btn){

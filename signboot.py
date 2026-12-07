@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 8.4.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 8.5.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v8: giao dien web tieng Viet chay tren chinh may (127.0.0.1:18080) —
 # chay 1 lenh, trang web tu mo, hien PIN + tien do + form Apple ID/2FA.
 # Them --cli de chay lai luong terminal cu (debug).
@@ -203,7 +203,7 @@ def selftest():
     assert sb_keepalive._self_test() == 0
     print("  ✓ keepalive: PiP HTML + watchdog + burst OK")
     assert sb_pairsetup._self_test() == 0
-    print("  ✓ Pair-Setup host v8.4: SRP + handshake + M1-M6 tron qua TCP that (M1 plain) + ket noi rac/timeout OK")
+    print("  ✓ Pair-Setup host v8.5: SRP + handshake + M1-M6 tron qua TCP that (M1 plain) + ket noi rac/timeout OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing: X25519/HKDF/SRP/OPack OK")
     # 5) Ky Mach-O that (CodeDirectory + CMS + superblob) tren Mach-O test

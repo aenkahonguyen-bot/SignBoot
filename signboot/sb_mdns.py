@@ -1,4 +1,4 @@
-# sb_mdns.py — signboot v8.4: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v8.5: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
 #
 # v8.4 (2026-12-07) — sua theo BANG CHUNG LOG THAT (IMG_6100, 15:14:18):
 #   goi query 631 byte tu 192.168.1.4:5353 "giai khong duoc — tra loi bang
