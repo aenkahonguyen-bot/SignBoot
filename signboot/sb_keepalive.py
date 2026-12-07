@@ -36,7 +36,7 @@ PIP_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SignBoot keepalive</title>
 <style>body{font-family:-apple-system,sans-serif;text-align:center;padding:24px}
-video{width:100%;max-width:320px;background:#015C92;border-radius:12px}
+video{position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0}
 button#pip{font-size:22px;font-weight:bold;padding:16px 24px;margin:12px 0;
   background:#015C92;color:#fff;border:none;border-radius:14px;width:100%;max-width:320px}
 p.note{font-size:17px;font-weight:bold}</style></head>
@@ -54,18 +54,25 @@ luon tren cua so PiP noi tren man hinh.</p>
 var PIN = "__PIN__";  // Python chen ma PIN 6 so vao day truoc khi ghi file.
 var cv = document.getElementById('c'), cx = cv.getContext('2d');
 var v = document.getElementById('v');
+var _frame = 0;
 function drawPin(){
+  _frame++;
   cx.fillStyle = '#015C92'; cx.fillRect(0,0,320,180);
+  // v8.8 (theo siboot/BariStore muc 9): 1 pixel doi mau moi lan ve
+  // de stream luon gui frame moi.
+  cx.fillStyle = (_frame % 2 ? '#010203' : '#020103'); cx.fillRect(0,0,1,1);
   cx.fillStyle = '#BCE6FF'; cx.font = 'bold 20px sans-serif';
   cx.textAlign = 'center';
-  cx.fillText('MA PIN GHEP NOI', 160, 38);
+  cx.fillText(PIN === '------' ? 'DANG CHO GHEP NOI' : 'MA PIN GHEP NOI', 160, 38);
   cx.fillStyle = '#fff'; cx.font = 'bold 64px sans-serif';
   cx.fillText(PIN, 160, 110);   // MA PIN la nhan vat chinh cua cua so PiP.
   cx.fillStyle = '#88CDF6'; cx.font = '16px sans-serif';
-  cx.fillText('SignBoot dang cho...', 160, 150);
+  cx.fillText(PIN === '------' ? 'Mo Cai dat de Pair...' : 'SignBoot dang cho...', 160, 150);
   cx.fillStyle = '#2D82B5';
   cx.fillRect(20, 162, 280 * ((Date.now()/1000 % 5)/5), 8); }
-function draw(){ drawPin(); requestAnimationFrame(draw); }
+// v8.8 (theo siboot): ve bang setInterval 250ms, khong dung
+// requestAnimationFrame (rAF dung khi trang xuong nen).
+setInterval(drawPin, 250); drawPin();
 // Cap nhat PIN neu Python viet lai pin.json (PIN tao lai): fetch file
 // local co the bi trinh duyet chan — PIN chen san trong HTML moi la
 // duong chinh, phan nay chi la them. Neu fetch loi thi giu PIN cu.
@@ -74,15 +81,31 @@ setInterval(function(){
     if (j && j.pin && j.pin !== PIN) { PIN = j.pin; }
   }).catch(function(){});
 }, 1000);
-requestAnimationFrame(draw);
-try { v.srcObject = cv.captureStream(30); v.play(); }
-catch(e){ document.getElementById('msg').textContent = 'Khong lay duoc stream: ' + e; }
-document.getElementById('pip').onclick = async function(){
-  try { await v.requestPictureInPicture();
-    document.getElementById('msg').textContent = 'Da bat PiP — gio sang Cai dat de Pair.';
-  } catch(e){ document.getElementById('msg').textContent =
-    'Khong bat duoc PiP tren trinh duyet nay: ' + e +
-    '. Cu quay ve a-Shell that nhanh roi bam Enter de quang ba lai.'; }
+try { v.srcObject = cv.captureStream(8); } catch(e){}
+// v8.8 (theo siboot): phat lai khi bi pause, khi trang an/hien, va
+// moi 1 giay trong luc o PiP — WebKit tam dung video khi a-Shell
+// roi khoi man hinh truoc.
+function keepPlaying(){ try { if (v.paused) { v.play(); } } catch(e){} }
+v.addEventListener('pause', function(){ setTimeout(keepPlaying, 100); });
+document.addEventListener('visibilitychange', function(){ keepPlaying(); });
+setInterval(function(){ if (document.pictureInPictureElement) { keepPlaying(); } }, 1000);
+document.getElementById('pip').onclick = function(){
+  // v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
+  // lai se mo fullscreen tren iPhone. Ca 2 phai goi NGAY trong gesture
+  // bam nut (khong await truoc).
+  function _enterPip(){
+    try {
+      if (v.webkitSetPresentationMode) { v.webkitSetPresentationMode('picture-in-picture'); }
+      else if (v.requestPictureInPicture) { v.requestPictureInPicture(); }
+    } catch(e){
+      try { if (v.requestPictureInPicture) { v.requestPictureInPicture(); } } catch(e2){}
+    }
+  }
+  _enterPip(); keepPlaying();
+  v.addEventListener('webkitpresentationmodechanged', function(){
+    try { if (v.webkitPresentationMode === 'fullscreen') { _enterPip(); } } catch(e){}
+  });
+  document.getElementById('msg').textContent = 'Da bat PiP — gio sang Cai dat de Pair.';
 };
 </script></body></html>
 """
@@ -232,10 +255,15 @@ class KeepAlive:
     v8.2: ghi log neu watchdog bi tre >3.5 giay giua 2 lan kiem tra — do la
     bang chung a-Shell bi iOS tam dung (suspend) trong luc user o Cai dat;
     PiP mot minh khong du thi log nay se cho thay."""
-    def __init__(self, advertiser, restart_fn=None, interval=3.0):
+    def __init__(self, advertiser, restart_fn=None, interval=3.0, probe_fn=None):
         self.advertiser = advertiser
         self.restart_fn = restart_fn
         self.interval = interval
+        # v8.8 (theo siboot): probe_fn — ham khong tham so, tra True neu
+        # listener Pair-Setup con tra loi (tu hoi dia chi cua chinh minh).
+        # Watchdog goi moi ~30 giay; neu probe loi thi ghi warn ro rang
+        # (a-Shell co the bi tam dung / socket chet), khong gia vo song.
+        self.probe_fn = probe_fn
         self._stop = threading.Event()
         self._thread = None
         self.restarts = 0
@@ -254,6 +282,7 @@ class KeepAlive:
             pass
         def _run():
             last = time.time()
+            checks = 0
             while not self._stop.is_set():
                 self._stop.wait(self.interval)
                 if self._stop.is_set():
@@ -261,11 +290,23 @@ class KeepAlive:
                 now = time.time()
                 gap = now - last
                 last = now
+                checks += 1
                 if gap > 3.5:
                     # v8.2: watchdog bi tre — bang chung a-Shell bi tam dung.
                     warn("keepalive: watchdog bi tre %.1f giay (dang le %.1f giay) — "
                          "a-Shell co the da bi iOS tam dung trong luc user o Cai dat; "
                          "PiP mot minh co the khong du" % (gap, self.interval))
+                # v8.8: probe listener moi ~30 giay (10 lan kiem tra).
+                if self.probe_fn is not None and checks % 10 == 0:
+                    try:
+                        if self.probe_fn():
+                            log("keepalive: probe listener OK (a-Shell van song, socket con tra loi)")
+                        else:
+                            warn("keepalive: probe listener THAT BAI — listener Pair-Setup "
+                                 "khong con tra loi, a-Shell co the bi iOS tam dung hoac "
+                                 "socket da chet; quay ve a-Shell de khoi dong lai")
+                    except Exception as e:
+                        warn("keepalive: probe listener loi: %s" % e)
                 if not self._alive():
                     warn("keepalive: thread quang ba da chet — thu khoi dong lai")
                     try:
@@ -310,9 +351,14 @@ def pip_instructions(pin=None):
     cua so PiP hien luon ma cho user doc khi dang o Cai dat.
     Tra ten cach da mo duoc trang, hoac None neu phai mo bang tay."""
     path = write_pip_html(pin=pin)
-    if pin:
+    if pin and pin != "------":
         write_pin_json(pin)
         print("\n  >>> MA PIN GHEP NOI HIEN LUON TREN CUA SO PiP: %s" % pin)
+    else:
+        # v8.8 (PIN o M1): chua co PIN that — PiP chi hien "DANG CHO...",
+        # PIN that se hien sau khi may gui M1.
+        write_pin_json("------")
+        print("\n  >>> CUA SO PiP SE HIEN 'DANG CHO...' — MA PIN CHI HIEN SAU KHI MAY GUI M1")
     opened = auto_open_pip_page(pin=pin, path=path)
     print("\n  --- GIU a-Shell SONG TRONG LUC O CAI DAT (PiP) ---")
     if opened:

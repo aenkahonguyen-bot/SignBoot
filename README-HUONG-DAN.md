@@ -1,3 +1,17 @@
+# signboot 8.8 — làm theo CÁCH SIBOOT từ đầu đến cuối (nghiên cứu lại toàn bộ)
+
+## Có gì mới trong v8.8 (2026-12-07) — chẩn đoán ĐẠT 24/24 mà máy thật vẫn kẹt ở M1, nên nghiên cứu lại cách siboot làm rồi làm theo
+
+- **Bằng chứng (IMG_6114, 17:17):** chẩn đoán mock ĐẠT 24/24 (M2 salt 16 byte, B 384 byte tối thiểu bit_length 3072, PIN đọc được từ web/pin.json), nhưng máy thật vẫn kẹt ở M1 — log 17:16:45–17:17:15: 1 kết nối, bước xa nhất M1, query mDNS: 1. Tin host gửi đã đúng theo mock, nên chỗ khác phải nằm ở cách chạy trên máy thật: thời gian, giữ sống, mDNS, PiP, hoặc thứ tự thao tác.
+- **Nghiên cứu siboot (chỉ đọc tài liệu công khai, KHÔNG copy code):** BariStore `docs/pairing.md` §1–12 (chạy thật 12 lần, iPhone 14 / iOS 27.2.1) + siboot `ashell/README.md` + Zeus guide. Lưu ý thật: siboot a-Shell 2.0–2.1 mới test trên Mac, phần PiP pairing trong a-Shell trên iPhone của siboot ghi rõ là "chưa chạy thử" — nên phần lớn cách làm lấy từ BariStore, là engine siboot chạy trên.
+- **S1 — PIN chỉ tạo ở M1:** siboot KHÔNG sinh PIN từ đầu; PiP lúc đầu chỉ hiện "WAITING FOR SETTINGS", mã 6 số chỉ hiện sau khi máy gửi M1 (sai mã thì lần thử sau cấp mã mới, tối đa 3 lần). v8.7 đã có hàm cấp PIN ở M1 nhưng hàm chạy chính vẫn sinh PIN sẵn từ đầu. v8.8: ctx PIN=None, PIN thật chỉ được tạo + đăng lên PiP/web ngay khi máy gửi M1, trước khi gửi M2.
+- **S2 — PiP đúng cách siboot (BariStore §9):** vẽ canvas bằng `setInterval` 250ms (không dùng `requestAnimationFrame` — rAF dừng khi trang xuống nền), `captureStream(8)`, video ở hộp 2×2 px opacity 0.02 (KHÔNG BAO GIỜ `display:none` — WebKit dừng frame nếu ẩn hẳn), 1 pixel đổi màu mỗi lần vẽ để stream luôn gửi frame mới, bấm PiP TRƯỚC rồi `play()` SAU (ngược lại mở fullscreen), phát lại khi video bị pause / khi trang ẩn-hiện / mỗi 1 giây trong lúc ở PiP, xin lại PiP nếu lỡ mở fullscreen. Áp dụng cả cho trang web chính và trang `keepalive.html` (luồng terminal).
+- **S3 — mDNS theo nhịp siboot:** quảng bá mỗi 1 giây trong 30 giây đầu, rồi mỗi 3 giây (trước đây 1 giây mãi); goodbye TTL=0 gửi 2 lần lúc dừng.
+- **S4 — Cổng listener luôn ngẫu nhiên 49200–61199** (trước đây thử 49153 cố định trước — 49153 là cổng RPPairing của máy).
+- **S5 — Query kích hoạt Local Network:** gửi 1 query mDNS tới IP Wi-Fi của chính máy trước khi ghép nối lần đầu, để iOS hỏi cấp quyền Mạng cục bộ cho a-Shell lúc a-Shell đang ở trước màn hình; 20 giây không có query nào tới thì cảnh báo quyền có thể bị từ chối.
+- **S6 — Watchdog tự hỏi listener:** mỗi ~30 giây TCP-connect tới 127.0.0.1:cổng-listener, lỗi thì warn rõ (socket chết / a-Shell bị tạm dừng). Kết nối probe này hiện trong log dạng "kết nối THĂM DÒ".
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock nghiêm ngặt full M1–M6 + PIN-o-M1 + `--diag` 24/24). **Nói thật:** đường prefix 128-bit ngẫu nhiên cho web UI của siboot CHƯA làm (chỉ liên quan bảo mật, không ảnh hưởng stall M1); và nếu a-Shell vẫn bị iOS tạm dừng giữa handshake và phản hồi dù đã PiP đúng cách, thì không có code Python nào trong a-Shell sửa được. Chạy thử: bấm nút "Chạy chẩn đoán (mock)" trước — nếu ĐẠT thì chạy ghép nối thật, PiP hiện "ĐANG CHỜ..." rồi mới hiện mã sau khi máy gửi M1.
+
 # signboot 8.7 — sửa lỗi CHUYÊN SÂU: đào lại toàn bộ luồng Pair-Setup từ tài liệu, sửa 10 chỗ lệch
 
 ## Có gì mới trong v8.7 (2026-12-07) — sửa mãi không xong, làm một lần chuyên sâu thay vì đoán từng trường

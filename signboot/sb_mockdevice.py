@@ -423,6 +423,39 @@ class StrictMockDevice:
             except Exception:
                 pass
 
+    def run_full_display_pin(self):
+        """Full M1-M6, PIN doc tu noi user thay (web/pin.json) sau M2 —
+        dung duong PIN-o-M1 that cua v8.8 (host tu tao PIN o M1, khong
+        duoc bao truoc). Tra True neu moi buoc dat."""
+        try:
+            self.send_handshake()
+            if not self.recv_validate_handshake():
+                return False
+            self.send_m1()
+            if self.recv_validate_m2() is None:
+                return False
+            pin = None
+            for _ in range(20):
+                pin = self.pin_reader()
+                if pin and pin != "------":
+                    break
+                pin = None
+                time.sleep(0.1)
+            self._v(pin is not None,
+                    "PIN-o-M1: doc duoc PIN that o noi user thay sau M2")
+            if pin is None:
+                return False
+            self.send_m3(pin)
+            if not self.recv_validate_m4():
+                return False
+            self.send_m5()
+            return self.recv_validate_m6()
+        finally:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
     def run_full(self, pin):
         """Full M1-M6. Tra True neu moi buoc dat."""
         try:
@@ -455,8 +488,14 @@ def run_diag(sink=None):
             print(line)
 
     from sb_pairsetup import _make_session_ctx, _try_session
-    pin = "123456"
-    ctx = _make_session_ctx(pin)
+    # v8.8: PIN-o-M1 that — ctx pin=None, host tu tao PIN o M1.
+    # Xoa PIN cu trong STATE truoc (test truoc co the de lai ma cu).
+    try:
+        from sb_webui import STATE as _STATE_D
+        _STATE_D.pin = "------"
+    except Exception:
+        pass
+    ctx = _make_session_ctx(None)
     host_side, mock_side = socket.socketpair()
     mock = StrictMockDevice(mock_side, ctx["identifier"], ctx["alt_irk"])
     stats = {"connections": 0, "last_step": "cho ket noi",
@@ -596,7 +635,36 @@ def _self_test():
     # (4) --diag: handshake+M1+M2 dat het, tra 0.
     assert run_diag(sink=lambda _l: None) == 0, "run_diag phai tra 0"
     print("PASS: run_diag (handshake+M1+M2) tra 0 OK")
-    print("sb_mockdevice self-test: 4/4 passed")
+
+    # (5) v8.8 — PIN-o-M1 that: ctx pin=None, host tu tao PIN o M1,
+    # mock CHI doc PIN tu noi user thay (web/pin.json) sau M2, roi moi
+    # gui M3 bang PIN do. Xoa PIN cu truoc ("123456" cua test (1)) de
+    # mock khong doc nham ma cu.
+    from sb_webui import STATE as _STATE5
+    _STATE5.pin = "------"
+    ctx5 = _make_session_ctx(None)
+    assert ctx5["pin"] is None, "ctx PIN-o-M1 phai bat dau bang None"
+    h5, m5s = socket.socketpair()
+    mock5 = StrictMockDevice(m5s, ctx5["identifier"], ctx5["alt_irk"])
+    stats5 = {"connections": 0, "last_step": "cho ket noi",
+              "last_error": "", "probes": 0}
+    host5 = {}
+
+    def _host5():
+        host5["res"] = _try_session(
+            h5, ("127.0.0.1", 0), ctx5, stats=stats5,
+            msg_timeout=10, save=False)
+
+    t5 = threading.Thread(target=_host5, daemon=True)
+    t5.start()
+    passed5 = mock5.run_full_display_pin()
+    t5.join(timeout=15)
+    assert passed5, [t2 for p, t2 in mock5.verdicts if not p]
+    assert isinstance(host5.get("res"), dict), host5
+    assert ctx5["pin"] is not None and ctx5["pin"] != "123456", ctx5["pin"]
+    assert default_pin_reader() == ctx5["pin"], "PIN hien phai == PIN host tao o M1"
+    print("PASS: PIN-o-M1 that (host tu tao PIN o M1, mock doc tu web/pin.json, full M1-M6) OK")
+    print("sb_mockdevice self-test: 5/5 passed")
     return 0
 
 

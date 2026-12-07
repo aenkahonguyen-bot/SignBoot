@@ -1,4 +1,34 @@
-# sb_pairsetup.py — signboot v8.7: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8.8: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v8.8 (2026-12-07) — LAM THEO CACH SIBOOT (nghien cuu lai tu dau den
+#   cuoi theo BariStore docs/pairing.md + siboot ashell README):
+#   S1 PIN CHI TAO O M1 — truoc do PiP/web chi hien "DANG CHO...".
+#      v8.7 da co _issue_pin_at_m1 nhung run_pair_setup_host van sinh
+#      PIN san tu dau lan chay roi dang len PiP/web; siboot chi tao
+#      PIN khi may gui M1 (moi lan thu sai la PIN moi). v8.8: ctx
+#      pin=None, _issue_pin_at_m1 tao + dang PIN that truoc khi gui M2.
+#   S2 PiP THEO DUNG CACH SIBOOT (BariStore muc 9): ve canvas bang
+#      setInterval 250ms (khong dung requestAnimationFrame — rAF dung
+#      khi trang xuong nen), captureStream(8), video o hop 2x2 px
+#      opacity 0.02 (KHONG BAO GIO display:none), 1 pixel doi mau moi
+#      lan ve de stream luon gui frame, PiP TRUOC roi play() SAU
+#      (nguoc lai mo fullscreen), phat lai khi pause / an-hien trang /
+#      moi 1 giay trong luc o PiP, xin lai PiP neu mo fullscreen.
+#   S3 mDNS THEO NHIP SIBOOT: 1 giay trong 30 giay dau, roi 3 giay
+#      (truoc day 1 giay mai); goodbye TTL=0 gui 2 lan luc dung.
+#   S4 Cong listener LUON ngau nhien 49200-61199 (truoc day thu 49153
+#      co dinh truoc — 49153 la cong RPPairing cua may).
+#   S5 Query kich hoat Local Network: gui 1 query mDNS toi IP Wi-Fi
+#      cua chinh may truoc khi ghep noi lan dau, de iOS hoi cap quyen
+#      Mang cuc bo cho a-Shell luc a-Shell dang o truoc; 20 giay khong
+#      co query nao thi canh bao quyen co the bi tu choi.
+#   S6 Watchdog tu hoi listener: moi ~30 giay TCP-connect toi
+#      127.0.0.1:cong-listener, loi thi warn ro (socket chet / a-Shell
+#      bi tam dung). Ket noi probe hien trong log dang "ket noi THAM DO".
+#   THANH THAT: v8.8 CHUA TEST tren iPhone that — chi kiem tra offline
+#   (mock iPhone nghiem ngat sb_mockdevice chay full M1-M6 + PIN-o-M1
+#   + --diag). Duong prefix 128-bit ngau nhien cho web UI cua siboot
+#   CHUA lam (chi lien quan bao mat, khong anh huong stall M1).
 #
 # v8.7 (2026-12-07) — SUA LOI CHUYEN SAU (khong doan tung truong nua):
 #   Dao lai TOAN BO luong Pair-Setup host tu cac tai lieu cong khai
@@ -1074,39 +1104,42 @@ def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
 
 def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
     """Chay Pair-Setup host mode. Tra pairing dict da luu vao rppairing.json.
-    Hoi user nhap PIN 6 so HIEN TREN MAN HINH a-Shell (PIN do minh tao).
-    Identity MOI moi lan chay: identifier + alt_irk + khoa Ed25519 moi.
-    v8.1: cho toi 600 giay, chap nhan nhieu ket noi lien tiep — 1 ket
-    noi loi (may dong giua chung, gui sai dang, het thoi gian 1 tin)
-    chi bi dong roi cho tiep, khong chet ca luong."""
-    pin = "%06d" % secrets.randbelow(1000000)
-    ctx = _make_session_ctx(pin)
+    v8.8 (theo siboot/BariStore muc 6 + muc 8): PIN CHI DUOC TAO O M1 —
+    truoc do PiP/web chi hien "DANG CHO..." (khong sinh PIN san tu dau
+    lan chay). Identity MOI moi lan chay: identifier + alt_irk + khoa
+    Ed25519 moi. v8.1: cho toi 600 giay, chap nhan nhieu ket noi lien
+    tiep — 1 ket noi loi chi bi dong roi cho tiep, khong chet ca luong."""
+    ctx = _make_session_ctx(None)  # PIN=None: cap o M1 dau tien
     identifier = ctx["identifier"]
     alt_irk = ctx["alt_irk"]
-    log("Pair-Setup host mode v8.7 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
-    print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
-    # v8: day PIN len trang web (trang web ve PIN to len canvas PiP),
-    # khong can quay ve a-Shell doc ma nua.
+    log("Pair-Setup host mode v8.8 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
+    print("\n  >>> MA PIN GHEP NOI se hien tren PiP/web SAU KHI may gui M1")
+    print("  (PiP luc dau chi hien 'DANG CHO...' — dung nhu siboot.)")
+    # v8.8: dang PIN cho "------" de web/PiP hien trang thai cho, khong
+    # hien ma that truoc M1.
     try:
         from sb_webui import publish_pin as _publish_pin
-        _publish_pin(pin)
+        _publish_pin("------")
     except Exception:
         pass
     print("  Mo Cai dat > Quyen rieng tu & Bao mat > Che do nha phat trien,")
     print("  bam 'Pair with signboot', nhap ma PIN tren khi may hoi.\n")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    # v8.7 (D8): cong 49153 co dinh co the bi 1 lan chay cu chiem — thu
-    # 49153 truoc, neu bi chiem thi lay cong ngau nhien 49200-61199
-    # (BariStore muc 5) va quang ba dung cong that.
-    listen_port = LISTEN_PORT
-    try:
-        srv.bind(("0.0.0.0", listen_port))
-    except OSError:
-        listen_port = random.randint(49200, 61199)
-        srv.bind(("0.0.0.0", listen_port))
-        log("Cong %d bi chiem — doi sang cong ngau nhien %d "
-            "(BariStore muc 5)" % (LISTEN_PORT, listen_port))
+    # v8.8 (BariStore muc 5, theo siboot): cong listener LUON ngau nhien
+    # 49200-61199, khong thu 49153 co dinh truoc nua — 49153 la cong
+    # RPPairing cua may, dung no lam cong host de gay nham lan.
+    listen_port = None
+    for _try in range(10):
+        _cand = random.randint(49200, 61199)
+        try:
+            srv.bind(("0.0.0.0", _cand))
+            listen_port = _cand
+            break
+        except OSError:
+            continue
+    if listen_port is None:
+        raise SignBootError("Khong mo duoc cong listener ngau nhien 49200-61199 sau 10 lan thu")
     srv.listen(LISTEN_BACKLOG)
     wifi_ip = detect_wifi_ip()
     # v8.1: kiem tra + ghi ro 3 gia tri phai khop nhau: cong listener,
@@ -1124,39 +1157,47 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
         listen_port, identifier, alt_irk)
     adv = MDNSAdvertiser(instance, host_name, listen_port, txt, host_ip=wifi_ip)
     keepalive = None
-    # v7.1 — THU TU QUAN TRONG: PIN da duoc tao o dau ham (truoc ca
-    # listener), nen truyen luon vao PiP: keepalive.html chen san PIN va
-    # pin.json duoc ghi ngay, cua so PiP hien ma cho user doc khi dang
-    # o Cai dat, khong can quay ve a-Shell doc ma nua.
-    # v7.5 — pip_instructions() TU MO trang keepalive.html trong trinh
-    # duyet noi bo a-Shell (auto_open_pip_page, chay nen, khong cho),
-    # va duoc goi TRUOC adv.start() o duoi, nen trang da mo san truoc
-    # khi bat dau quang ba mDNS. Neu tu mo that bai thi in huong dan tay.
     try:
         from sb_webui import is_webui_active as _webui_on
         _webui = _webui_on()
     except Exception:
         _webui = False
+    # v8.8 (PIN o M1): chua co PIN that luc nay — chi ghi cho "------"
+    # de PiP/web hien "DANG CHO..."; PIN that se duoc _issue_pin_at_m1
+    # cap va dang lai ngay khi may gui M1 (truoc khi gui M2).
     if _webui:
         # v8: trang web CHINH LA trang PiP (canvas ve PIN to + nut PiP),
         # da mo san tu luc khoi dong — khong mo them keepalive.html nua
         # (mo trang khac se lam mat trang web). Chi ghi pin.json du phong.
         try:
             from sb_keepalive import write_pin_json
-            write_pin_json(pin)
+            write_pin_json("------")
         except Exception as e:
             warn("keepalive: khong ghi duoc pin.json (%s)" % e)
     else:
         try:
             from sb_keepalive import KeepAlive, pip_instructions, write_pin_json
-            pip_instructions(pin)
-            write_pin_json(pin)
+            pip_instructions("------")
+            write_pin_json("------")
         except Exception as e:
             warn("keepalive: khong tao duoc huong dan PiP (%s) — van quang ba binh thuong" % e)
     adv.start()
     try:
         from sb_keepalive import KeepAlive
-        keepalive = KeepAlive(adv)
+        # v8.8 (theo siboot): watchdog tu hoi listener cua chinh minh
+        # moi ~30 giay — ket noi probe nay se hien trong log dang
+        # "ket noi THAM DO" (0 byte, khong tinh la lan thu loi).
+        def _probe_listener():
+            try:
+                import socket as _s
+                _ps = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+                _ps.settimeout(2)
+                _ps.connect(("127.0.0.1", listen_port))
+                _ps.close()
+                return True
+            except Exception:
+                return False
+        keepalive = KeepAlive(adv, probe_fn=_probe_listener)
         keepalive.start()
     except Exception as e:
         warn("keepalive: watchdog khong chay duoc (%s) — van quang ba binh thuong" % e)

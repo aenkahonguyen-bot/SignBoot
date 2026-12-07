@@ -536,6 +536,31 @@ class MDNSAdvertiser:
             warn("mDNS: tra loi unicast cho %s loi: %s" % (addr[0], e))
             return False
 
+    def send_trigger_query(self):
+        """v8.8 (theo siboot/BariStore): gui 1 goi query mDNS toi IP
+        Wi-Fi cua chinh may TRUOC KHI ghep noi lan dau — de iOS hien
+        hop thoai cap quyen Local Network cho a-Shell trong luc a-Shell
+        dang o truoc man hinh. Neu 20 giay sau van khong co query nao
+        toi, kha nang quyen Local Network da bi tu choi. Khong bao gio
+        lam crash: that bai thi chi ghi log."""
+        try:
+            q = struct.pack(">HHHHHH", 0x0000, 0x0000, 1, 0, 0, 0)
+            q += _encode_name(SERVICE_TYPE) + struct.pack(">HH", 12, 1)
+            if self._sock is not None:
+                self._sock.sendto(q, (self.host_ip, MDNS_PORT))
+            else:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    s.sendto(q, (self.host_ip, MDNS_PORT))
+                finally:
+                    s.close()
+            log("mDNS: da gui 1 query kich hoat Local Network toi %s:5353 "
+                "(de iOS hoi cap quyen Mang cuc bo cho a-Shell)" % self.host_ip)
+            return True
+        except Exception as e:
+            warn("mDNS: gui query kich hoat Local Network loi: %s" % e)
+            return False
+
     def burst(self, times=3):
         """Gui gap `times` lan lien nhau (dung khi vua quay ve a-Shell)."""
         for _ in range(times):
@@ -599,20 +624,32 @@ class MDNSAdvertiser:
             if not self.destinations:
                 warn("mDNS: khong tim duoc dich unicast nao (khong co IP Wi-Fi "
                      "lan IPv6) — iPhone se khong thay quang ba")
+            # v8.8 (theo siboot): gui 1 query kich hoat de iOS hoi cap
+            # quyen Local Network cho a-Shell trong luc a-Shell dang
+            # o truoc man hinh — truoc khi quang ba lan dau.
+            self.send_trigger_query()
             # v7.7 — heartbeat 'chua nhan duoc query': query chi toi khi
             # trang Cai dat > Che do nha phat trien DANG MO. Neu 30 giay
             # khong co query nao, log 1 lan de user biet phai mo trang do.
             last_query_at = time.time()
             next_heartbeat = last_query_at + 30.0
+            # v8.8 (theo siboot/BariStore muc 4): quang ba moi 1 giay
+            # trong 30 giay dau, roi moi 3 giay — mDNSResponder chi
+            # chap nhan goi tra loi khong duoc hoi trong luc cau hoi
+            # browse cua no dang mo (trang Developer Mode mo); nhip
+            # 5 giay da thay chi hien muc sau khi ra/vao lai trang.
+            _started_at = time.time()
+            _warned_no_query_20s = False
             while not self._stop.is_set():
                 self._send_once(self.packet)
                 self.send_count += 1
-                # Trong 1 giay cho: nghe query (neu co listener) roi tra loi
-                # unicast thang toi nguoi hoi, TU port 5353.
-                deadline = time.time() + 1.0
+                # Trong 1 chu ky: nghe query (neu co listener) roi tra
+                # loi unicast thang toi nguoi hoi, TU port 5353.
+                _cycle = 1.0 if (time.time() - _started_at) < 30.0 else 3.0
+                deadline = time.time() + _cycle
                 while time.time() < deadline and not self._stop.is_set():
                     if listener is None:
-                        self._stop.wait(1.0)
+                        self._stop.wait(_cycle)
                         break
                     try:
                         data, addr = listener.recvfrom(4096)
@@ -626,6 +663,15 @@ class MDNSAdvertiser:
                     last_query_at = time.time()
                     next_heartbeat = last_query_at + 30.0
                     self._reply_to_query(data, addr)
+                if (self.queries_received == 0
+                        and not _warned_no_query_20s
+                        and time.time() - _started_at >= 20.0):
+                    # v8.8 (theo siboot): 20 giay khong co gi gui toi
+                    # thi quyen Local Network co the da bi tu choi.
+                    warn("mDNS: 20 giay khong co query nao toi — quyen "
+                         "Mang cuc bo cho a-Shell co the bi tu choi "
+                         "(Cai dat > Quyen rieng tu > Mang cuc bo > bat a-Shell)")
+                    _warned_no_query_20s = True
                 if (self.queries_received == 0
                         and time.time() >= next_heartbeat):
                     log("mDNS: chua nhan duoc query nao trong 30 giay — hay mo "
@@ -648,11 +694,13 @@ class MDNSAdvertiser:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
-        # Goodbye (TTL=0) toi tung dich de rut quang ba.
+        # Goodbye (TTL=0) toi tung dich de rut quang ba — v8.8 (theo
+        # siboot/BariStore muc 4): gui 2 lan.
         if self.destinations:
             try:
-                self._send_once(self.goodbye_packet)
-                log("mDNS: da gui goodbye (TTL=0) toi %d dich" % len(self.destinations))
+                for _i in range(2):
+                    self._send_once(self.goodbye_packet)
+                log("mDNS: da gui goodbye (TTL=0) 2 lan toi %d dich" % len(self.destinations))
             except Exception as e:
                 warn("mDNS: gui goodbye loi: %s" % e)
 

@@ -339,7 +339,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="num" id="pin">------</div>
 <div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
-<video id="v" muted loop playsinline autoplay></video><br>
+<video id="v" muted loop playsinline autoplay style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
 <button id="pip" type="button">Bật Picture-in-Picture</button>
 <p class="hint" id="pipmsg">Bấm nút này 1 lần để cửa sổ PiP hiện mã PIN nổi trên Cài đặt.</p>
 </div>
@@ -408,15 +408,30 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 var PIN="------";
 var cv=document.getElementById('c'),cx=cv.getContext('2d');
 var v=document.getElementById('v');
-function drawPin(){cx.fillStyle='#015C92';cx.fillRect(0,0,320,180);
+var _frame=0;
+function drawPin(){_frame++;
+cx.fillStyle='#015C92';cx.fillRect(0,0,320,180);
+// v8.8 (theo siboot/BariStore muc 9): 1 pixel doi mau giua 2 gia tri
+// gan den o moi lan ve — de stream luon gui frame moi, WebKit khong
+// dung video lai khi a-Shell xuong nen.
+cx.fillStyle=(_frame%2?'#010203':'#020103');cx.fillRect(0,0,1,1);
 cx.fillStyle='#BCE6FF';cx.font='bold 20px sans-serif';cx.textAlign='center';
-cx.fillText('MÃ PIN GHÉP NỐI',160,38);
+cx.fillText(PIN==='------'?'ĐANG CHỜ GHÉP NỐI':'MÃ PIN GHÉP NỐI',160,38);
 cx.fillStyle='#fff';cx.font='bold 64px sans-serif';cx.fillText(PIN,160,110);
-cx.fillStyle='#88CDF6';cx.font='16px sans-serif';cx.fillText('SignBoot đang chờ…',160,150);
+cx.fillStyle='#88CDF6';cx.font='16px sans-serif';cx.fillText(PIN==='------'?'Mở Cài đặt để Pair…':'SignBoot đang chờ…',160,150);
 cx.fillStyle='#2D82B5';cx.fillRect(20,162,280*((Date.now()/1000%5)/5),8);}
-function draw(){drawPin();requestAnimationFrame(draw);}
-requestAnimationFrame(draw);
-try{v.srcObject=cv.captureStream(30);v.play();}catch(e){}
+// v8.8 (theo siboot): ve bang setInterval 250ms, KHONG dung
+// requestAnimationFrame — rAF dung khi trang xuong nen, timer thi van
+// chay trong luc media dang phat.
+setInterval(drawPin,250);drawPin();
+try{v.srcObject=cv.captureStream(8);}catch(e){}
+// v8.8 (theo siboot): video KHONG BAO GIO display:none — de o hop
+// 2x2 px, opacity 0.02 (WebKit dung frame neu an han). Phat lai khi
+// bi pause, khi trang an/hien, va moi 1 giay trong luc o PiP.
+function keepPlaying(){try{if(v.paused){v.play();}}catch(e){}}
+v.addEventListener('pause',function(){setTimeout(keepPlaying,100);});
+document.addEventListener('visibilitychange',function(){keepPlaying();});
+setInterval(function(){if(document.pictureInPictureElement){keepPlaying();}},1000);
 var actx=null;
 function startSilentAudio(){
 // v8.5: am thanh im lang lap — giu a-Shell song khi user sang Cai dat
@@ -432,11 +447,22 @@ var buf=actx.createBuffer(1,len,actx.sampleRate);
 var g=actx.createGain();g.gain.value=0.0001;g.connect(actx.destination);
 var src=actx.createBufferSource();src.buffer=buf;src.loop=true;src.connect(g);src.start();
 return true;}catch(e){return false;}}
-document.getElementById('pip').onclick=async function(){
+document.getElementById('pip').onclick=function(){
 var au=startSilentAudio();
-try{await v.requestPictureInPicture();
-document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+(au?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');}
-catch(e){document.getElementById('pipmsg').textContent='Không bật được PiP trên trình duyệt này: '+e;}};
+// v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
+// lai se mo fullscreen tren iPhone. Ca 2 phai goi NGAY trong gesture
+// bam nut (khong await truoc), neu van mo fullscreen thi xin lai PiP
+// khi webkitpresentationmodechanged.
+function _enterPip(){
+try{
+if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
+else if(v.requestPictureInPicture){v.requestPictureInPicture();}
+}catch(e){
+try{if(v.requestPictureInPicture){v.requestPictureInPicture();}}catch(e2){}}}
+_enterPip();keepPlaying();
+v.addEventListener('webkitpresentationmodechanged',function(){
+try{if(v.webkitPresentationMode==='fullscreen'){_enterPip();}}catch(e){}});
+document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+(au?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');};
 function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
 function post(path,data,msgEl,btn){
 if(btn){btn.disabled=true;}
