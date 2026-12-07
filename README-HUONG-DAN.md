@@ -1,4 +1,4 @@
-# signboot v3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot v4 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -14,6 +14,22 @@ Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v4 (best-effort, CHƯA TEST trên máy thật)
+
+- **Module mới `sb_rppairing.py`:** RPPairing trên `10.7.0.1:49152` — framing
+  magic `RPPairing` + độ dài BE 16-bit + JSON, TLV8, HKDF-SHA512 (stdlib),
+  SRP-3072 thuần Python, Ed25519/X25519 qua `openssl` CLI nếu có.
+- **Pair dùng chứng chỉ thật:** `_host_cert()` tạo RSA 2048 + self-signed
+  bằng openssl, lưu `host_cert.pem`/`host_key.pem`, không gửi chuỗi rỗng nữa;
+  không có openssl thì báo lỗi thật.
+- **`install.sh`:** không ghi được `~/.signboot` thì tự đổi sang
+  `~/Documents/.signboot`.
+- **GIỚI HẠN THẬT — đọc kỹ:** ChaCha20-Poly1305 không có trong stdlib,
+  TLS-PSK không làm được bằng Python `ssl`, CDTunnel (IPv6) + userspace
+  TCP tới RSD chưa làm được ở v4. Nên v4 sẽ **dừng và báo rõ đúng bước
+  đó**, không giả vờ thành công. Cách chắc nhất hôm nay vẫn là dùng
+  **siboot** cài SignDev lần đầu (đã làm được 1 lần).
 
 ## Có gì mới trong v3 (sửa lỗi v2 gặp trên máy thật)
 
@@ -138,4 +154,4 @@ SignBoot/
 Tạo repo mới tên `SignBoot`, up toàn bộ file trong thư mục này lên,
 tạo file `.github/workflows/build-signboot.yml` bằng file workflow riêng,
 Commit + Push, vào Actions bấm Run workflow. Workflow sẽ kiểm tra cú pháp,
-tạo `SHA256SUMS` và `signboot-v3.zip` trong Artifacts.
+tạo `SHA256SUMS` và `signboot-v4.zip` trong Artifacts.

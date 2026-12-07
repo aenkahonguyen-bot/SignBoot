@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "3.0.0"
+SIGNBOOT_VERSION = "4.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -30,7 +30,8 @@ TARGET_APP_NAME = "SignDev"
 #     tren iPhone khong co usbmuxd chay san, nen v3 thu usbmuxd truoc,
 #     khong duoc thi noi thang lockdownd 10.7.0.1:62078 (xem sb_pairing.py).
 DEVICE_HOST = "10.7.0.1"
-RPPAIRING_PORT = 49152          # chi de ghi nho: KHONG noi vao day
+RPPAIRING_HOST = "10.7.0.1"
+RPPAIRING_PORT = 49152          # RPPairing (remotepairingd) — v4 dung sb_rppairing.py
 LOCKDOWN_HOST = "10.7.0.1"
 LOCKDOWN_PORT = 62078           # lockdownd
 USBMUXD_PORT = 27015            # cong chuan cua usbmuxd

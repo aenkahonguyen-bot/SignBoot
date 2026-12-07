@@ -1,4 +1,4 @@
-# sb_pairing.py — signboot v3: tu ghep noi iPhone voi chinh no qua LocalDevVPN.
+# sb_pairing.py — signboot v4: tu ghep noi iPhone voi chinh no qua LocalDevVPN.
 #
 # Kien truc (theo libimobiledevice / SideStore minimuxer, mo ta cong khai):
 #   LocalDevVPN chi phan xa goi tin: noi toi 10.7.0.1:<cong> se toi chinh
@@ -43,6 +43,7 @@ import uuid
 from sb_common import (DEVICE_HOST, LOCKDOWN_HOST, LOCKDOWN_PORT,
                        USBMUXD_HOSTS, HOME, SignBootError, ask, ask_yes,
                        log, ok, warn)
+import base64, subprocess
 
 PAIRING_PATH = os.path.join(HOME, "pairing.plist")
 HOST_ID_PATH = os.path.join(HOME, "host.json")
@@ -59,6 +60,30 @@ def _host_ids():
         json.dump(ids, f)
     os.chmod(HOST_ID_PATH, 0o600)
     return ids
+
+
+def _host_cert():
+    """Tao khoa + chung chi host that bang openssl (neu co), tra (cert_b64, key_b64).
+    v2/v3 gui chuoi rong — lockdownd co the tu choi. Khong co openssl thi
+    BAO LOI THAT, khong gui rong nua."""
+    cert_path = os.path.join(HOME, "host_cert.pem")
+    key_path = os.path.join(HOME, "host_key.pem")
+    if os.path.exists(cert_path) and os.path.exists(key_path):
+        with open(cert_path, "rb") as f: cert = f.read()
+        with open(key_path, "rb") as f: key = f.read()
+        return base64.b64encode(cert).decode(), base64.b64encode(key).decode()
+    try:
+        subprocess.run(["openssl", "version"], capture_output=True, timeout=10, check=True)
+    except Exception:
+        raise SignBootError("Can openssl de tao chung chi host cho Pair, nhung a-Shell khong co openssl — khong the gui Pair that (khong gui chuoi rong nua)")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key_path,
+                    "-out", cert_path, "-days", "3650", "-nodes", "-subj", "/CN=signboot"],
+                   capture_output=True, timeout=60, check=True)
+    os.chmod(key_path, 0o600)
+    with open(cert_path, "rb") as f: cert = f.read()
+    with open(key_path, "rb") as f: key = f.read()
+    ok("Da tao chung chi host that bang openssl (luu o %s)" % cert_path)
+    return base64.b64encode(cert).decode(), base64.b64encode(key).decode()
 
 
 def _recv_exact(sock, n):
@@ -167,6 +192,13 @@ def connect_lockdown():
     Duong nao duoc thi dung duong do, ghi log ro rang. Ca 2 deu loi thi
     bao loi that kem loi goc cua tung duong, khong gia vo thanh cong."""
     errors = []
+    # Duong 0 (v4): RPPairing + TLS toi RSD — duong dung tren iOS 27.
+    try:
+        from sb_rppairing import rppairing_lockdown
+        return rppairing_lockdown()
+    except Exception as e:
+        errors.append('RPPairing: %s' % e)
+        warn('RPPairing chua duoc: %s' % e)
     # Duong 1: qua usbmuxd.
     try:
         mux = connect_usbmuxd()
@@ -248,13 +280,14 @@ def pair(udid_hint=None):
         print("  Keo xuong cuoi > bam 'Pair with signboot'")
         print("  Nhap mat khau may, roi nhap ma 6 so hien tren man hinh.\n")
         input("  Bam Enter o a-Shell SAU KHI da bam 'Pair' trong Cai Dat... ")
+        host_cert, host_key = _host_cert()
         pair_req = {"MessageType": "Pair",
                     "PairRecord": {"HostID": ids["HostID"],
                                    "SystemBUID": ids["SystemBUID"],
-                                   "HostCertificate": "",
-                                   "HostPrivateKey": "",
-                                   "RootPrivateKey": "",
-                                   "RootCertificate": ""},
+                                   "HostCertificate": host_cert,
+                                   "HostPrivateKey": host_key,
+                                   "RootPrivateKey": host_key,
+                                   "RootCertificate": host_cert},
                     "ProtocolVersion": "2",
                     "Label": "signboot"}
         resp = _lockdown_send_recv(sock, pair_req)
