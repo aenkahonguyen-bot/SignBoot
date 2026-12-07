@@ -156,7 +156,8 @@ def srp_client_session(a, A, B, salt, pin, username="Pair-Setup"):
     u = int.from_bytes(hashlib.sha512(
         A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
     S = pow((B - k * pow(SRP_G, x, SRP_N)) % SRP_N, a + u * x, SRP_N)
-    return hashlib.sha512(S.to_bytes(384, "big")).digest()
+    # v8.2: K = SHA512(S dang byte TOI THIEU, khong pad 384 byte).
+    return hashlib.sha512(S.to_bytes(max(1, (S.bit_length() + 7) // 8), "big")).digest()
 
 def srp_client_proof(A, B, session_key, salt, username="Pair-Setup"):
     """M (SRP-6a proof) = H(H(N) xor H(g) || H(username) || salt || A || B || K)."""

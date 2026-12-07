@@ -1,3 +1,17 @@
+# signboot 8.2 — sửa lỗi khung handshake Pair-Setup (envelope + pairingData + K + mDNS nghe)
+
+## Có gì mới trong v8.2 (2026-12-07) — nghiên cứu sâu BariStore docs/pairing.md §6 + jkcoxson RPPairing spec
+
+- **Bằng chứng trên iPhone thật (IMG_6093, chạy v7.7; và IMG_6095, chạy v8.1):** iPhone kết nối được tới listener, handshake xong (wireProtocolVersion 26), rồi **máy đóng kết nối giữa chừng khi bắt đầu Pair-Setup** — trong Cài đặt cứ xoay mãi sau khi nhập mật khẩu máy, không bao giờ tới bước nhập mã PIN 6 số. v8.1 ghi log: 4 kết nối tới, bước xa nhất chỉ tới M1, query mDNS: 0 (trang Cài đặt chưa mở lúc đó).
+- **Sửa ở `signboot/sb_pairsetup.py` (nghi ngờ #1 — khung envelope):** MỌI frame host gửi giờ mang `originatedBy: "device"` + `sequenceNumber` đếm từ 0 theo từng kết nối (sửa 1 chỗ duy nhất `_send_envelope`, mọi đường gửi đều đi qua đó). Trước đây frame không có 2 trường này nên máy có thể bỏ qua hoàn toàn phản hồi handshake.
+- **Sửa ở `signboot/sb_pairsetup.py` (nghi ngờ #2 — dạng pairingData):** `pairingData` giờ là `{"_0": {"data": "<b64 TLV8>", "startNewSession": false, "kind": "setupManualPairing"}}` thay vì chuỗi base64 trần. Khi đọc vẫn chấp nhận cả dạng cũ (tương thích ngược).
+- **Sửa ở `signboot/sb_pairsetup.py` (nghi ngờ #3 — udid):** handshake `peerDeviceInfo.udid` giờ là `""` (v7.6 để udid = identifier là sai định dạng).
+- **Sửa SRP:** K = SHA512(S dạng byte tối thiểu, không pad 384 byte) — cả phía server (`sb_pairsetup`) lẫn client (`sb_rppairing`); salt/B được tạo lại mới ở MỖI M1 mới (PIN giữ nguyên vì đã hiện trên PiP/web UI).
+- **Sửa ở `signboot/sb_mdns.py`:** JOIN nhóm multicast `224.0.0.251` CHỈ ĐỂ NGHE query (gửi multicast vẫn bị chặn, gửi vẫn CHỈ unicast tới IP Wi-Fi của chính máy). Ghi log rõ join được hay không.
+- **Sửa ở `signboot/sb_keepalive.py`:** watchdog ghi log nếu bị trễ >3,5 giây giữa 2 lần kiểm tra (bằng chứng a-Shell bị iOS tạm dừng); thêm thử phát âm thanh im lặng lặp lại bằng `afplay -v 0` (best-effort — nếu a-Shell không có afplay thì ghi log rồi bỏ, không crash; PiP + watchdog vẫn là đường giữ sống chính).
+- **Giữ nguyên:** giao diện web v8 (tiếng Việt, màu xanh SignDev), mDNS unicast gửi, fallback cryptography 3.4.8, chờ 600 giây với log trạng thái mỗi 30 giây, thử lại khi kết nối rác/im lặng.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline; các bước sau Pair-Setup vẫn là phần chưa qua trên máy thật như các bản trước. Nếu chạy v8.2 mà vẫn lỗi, gửi ảnh log có dòng `Pair-Setup: gui envelope ... seq=...` + `Pair-Setup: nhan TLV ...` để sửa tiếp.
+
 # signboot 8.1 — giao diện web tiếng Việt, chạy 1 lệnh là xong
 
 ## Có gì mới trong v8.1 (2026-12-07) — sửa hết lỗi sâu, từ Pair-Setup tới lúc cài xong

@@ -1,4 +1,15 @@
-# sb_pairsetup.py — signboot v8.1: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8.2: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v8.2 (2026-12-07) — sua loi khung handshake theo BariStore docs/pairing.md
+#   muc 6 + jkcoxson RPPairing spec (chi doc de hieu, KHONG copy code):
+#   (1) MOI frame host gui phai co originatedBy="device" + sequenceNumber
+#       dem tu 0; (2) pairingData phai la {"_0":{"data":b64,"startNewSession":
+#       false,"kind":"setupManualPairing"}} chu khong phai base64 tran;
+#   (3) handshake peerDeviceInfo.udid = "" (v7.6 de udid = identifier la
+#       sai); (4) K = SHA512(S dang byte toi thieu, khong pad 384 byte);
+#   (5) salt/B moi duoc tao lai o MOI M1 moi (khong dung lai SRP cu).
+#   Nhung loi nay giai thich IMG_6093: handshake xong roi may dong ket
+#   noi giua chung, khong bao gio toi buoc nhap ma PIN.
 # Viet lai tu HAP Pair-Setup (RFC 5054 SRP-3072 + TLV8), tai lieu cong khai
 # ve RPPairing host/responder mode (jkcoxson RPPairing spec, idevice
 # responder.rs — chi doc de hieu giao thuc, KHONG copy code). KHONG dung
@@ -124,7 +135,10 @@ def _srp_server_session(b, A, B, salt, pin, v, username=USERNAME):
     u = int.from_bytes(hashlib.sha512(
         A.to_bytes(384, "big") + B.to_bytes(384, "big")).digest(), "big")
     S = pow((A * pow(v, u, SRP_N)) % SRP_N, b, SRP_N)
-    return hashlib.sha512(S.to_bytes(384, "big")).digest(), u
+    # v8.2: K = SHA512(S dang byte TOI THIEU, khong pad 384 byte) — pad
+    # 384 byte lam K sai, may tinh K khac nen M3/M4 khong bao gio khop.
+    s_min = S.to_bytes(max(1, (S.bit_length() + 7) // 8), "big")
+    return hashlib.sha512(s_min).digest(), u
 
 
 def _srp_server_proof(A, B, session_key, salt, username=USERNAME):
@@ -196,11 +210,30 @@ def _recv_envelope(conn, timeout=MSG_TIMEOUT):
     return obj
 
 
+# v8.2: moi frame host gui phai mang originatedBy="device" + sequenceNumber
+# dem tu 0 theo tung ket noi (BariStore docs/pairing.md muc 6). May dung
+# sequenceNumber de biet thu tu tin; thieu 2 truong nay may co the bo qua
+# hoan toan phan hoi handshake — dung hien tuong IMG_6093.
+_SEQ_COUNTERS = {}
+
+
+def _next_seq(conn):
+    key = id(conn)
+    n = _SEQ_COUNTERS.get(key, 0)
+    _SEQ_COUNTERS[key] = n + 1
+    return n
+
+
 def _send_envelope(conn, obj):
+    if isinstance(obj, dict) and ("message" in obj or "event" in obj):
+        obj = dict(obj)
+        obj["originatedBy"] = "device"
+        obj["sequenceNumber"] = _next_seq(conn)
     data = json.dumps(obj).encode()
     conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
-    log("Pair-Setup: gui envelope %d byte (khoa: %s)"
-        % (11 + len(data), ", ".join(obj.keys()) if isinstance(obj, dict) else "?"))
+    log("Pair-Setup: gui envelope %d byte (khoa: %s, seq=%s)"
+        % (11 + len(data), ", ".join(obj.keys()) if isinstance(obj, dict) else "?",
+           obj.get("sequenceNumber") if isinstance(obj, dict) else "?"))
 
 
 def _send_plain(conn, obj):
@@ -208,12 +241,18 @@ def _send_plain(conn, obj):
 
 
 def _send_pairing_tlv(conn, tlv_bytes):
-    """Gui TLV trong pairingData event (base64) — dang dung o client v5."""
+    """Gui TLV trong pairingData event — v8.2: pairingData PHAI la dict
+    {"_0": {"data": "<b64 TLV8>", "startNewSession": false,
+            "kind": "setupManualPairing"}} (BariStore muc 6), KHONG phai
+    base64 tran nhu v8.1. May co the bo qua event neu pairingData khong
+    dung dang nay — dung hien tuong IMG_6093."""
     st = tlv_decode(tlv_bytes).get(TLV_STATE)
     log("Pair-Setup: gui TLV %d byte (State=%s)"
         % (len(tlv_bytes), st.hex() if st else "?"))
-    _send_envelope(conn, {"event": {"_0": {"pairingData":
-                                           base64.b64encode(tlv_bytes).decode()}}})
+    _send_envelope(conn, {"event": {"_0": {"pairingData": {"_0": {
+        "data": base64.b64encode(tlv_bytes).decode(),
+        "startNewSession": False,
+        "kind": "setupManualPairing"}}}}})
 
 
 def _recv_pairing_tlv(conn, timeout=MSG_TIMEOUT):
@@ -258,6 +297,8 @@ def _recv_pairing_tlv(conn, timeout=MSG_TIMEOUT):
     if isinstance(inner, dict):
         inner = inner.get("_0", inner)
     if isinstance(inner, dict):
+        # v8.2: dang moi {"data": b64, "startNewSession": false,
+        # "kind": "setupManualPairing"} — doc data, bo qua 2 truong kia.
         data = inner.get("data", "")
     else:
         data = inner
@@ -413,10 +454,9 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         _mark("handshake")
         log("Pair-Setup: bat dau phien voi %s:%d" % (addr[0], addr[1]))
         # Handshake truoc M1 (may chu dong gui handshake request).
-        # v7.6 — udid = chinh identifier cua host, KHONG de "" nua: theo
-        # idevice (pairable_host_prepare) host khong co identity thi may
-        # giu no ra khoi danh sach may da ghep noi, nen de trong la sai.
-        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, identifier),
+        # v8.2 — udid = "" (BariStore muc 6): host chua co UDID that,
+        # de udid = identifier (v7.6) la sai dinh dang peerDeviceInfo.
+        _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, ""),
                    timeout=msg_timeout)
         # M1: may gui Method=0, State=1 (pairingData event HOAC plain).
         _mark("M1 (doi may gui Method=0, State=1)")
@@ -424,6 +464,11 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         _expect_state(m1, 0x01, "M1")
         ok("Pair-Setup M1 nhan duoc (Method=%s, State=1)"
            % m1.get(TLV_METHOD, b"?").hex())
+        # v8.2: tao lai salt/verifier/B MOI o MOI M1 moi — khong dung lai
+        # SRP context cua ket noi truoc trong cung 1 lan chay (PIN thi
+        # giu nguyen, vi PIN da hien tren PiP/web UI cho user doc).
+        salt, v, b, B = _srp_server_start(pin, USERNAME)[:4]
+        log("Pair-Setup: da tao lai salt/B moi cho M1 nay (PIN khong doi)")
         # M2: State=2, Salt, PublicKey B.
         _mark("M2 (gui Salt + PublicKey B)")
         _send_pairing_tlv(conn, tlv_encode(
@@ -504,7 +549,7 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v8.1"}
+                   "source": "signboot-pair-setup-host-v8.2"}
         if save:
             save_rppairing_file(pairing)
             ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
@@ -695,6 +740,11 @@ def _self_test():
     sess_c = srp_client_session(a, A, B, salt, pin)
     sess_s, _u = _srp_server_session(b, A, B, salt, pin, v)
     assert sess_c == sess_s, "SRP session key server/client khac nhau"
+    # v8.2 (d): K phai = SHA512(S dang byte toi thieu, khong pad 384).
+    _S = pow((A * pow(v, _u, SRP_N)) % SRP_N, b, SRP_N)
+    _smin = _S.to_bytes(max(1, (_S.bit_length() + 7) // 8), "big")
+    assert sess_s == hashlib.sha512(_smin).digest(), "K khong phai SHA512(S toi thieu)"
+    assert len(_smin) < 384 or _S.bit_length() > 8 * 383, "S toi thieu phai ngan hon 384 byte tru khi S that lon"
     m_c, m_s = _srp_server_proof(A, B, sess_s, salt)
     assert srp_client_proof(A, B, sess_c, salt) == m_c
     # M5/M6 ChaCha (khoa HKDF) + Ed25519 (cryptography) round-trip.
@@ -735,8 +785,15 @@ def _self_test():
     assert not errs, errs
     s1.close()
     s2.close()
+    # v8.2: _recv_pairing_tlv van chap nhan dang PLAIN cu (tuong thich
+    # nguoc) — gui 1 tin plain qua socketpair, phai doc duoc TLV.
+    _p1, _p2 = socket.socketpair()
+    _send_envelope(_p1, {"message": {"plain": {"_0": {
+        "pairingData": base64.b64encode(tlv_encode([(TLV_STATE, b"\x01")])).decode()}}}})
+    assert tlv_decode(_recv_pairing_tlv(_p2))[TLV_STATE] == b"\x01"
+    _p1.close(); _p2.close()
     # v8.1 — fake client lam TRON M1-M6 qua TCP that (127.0.0.1), M1 gui
-    # dang PLAIN (khong phai event) nhu may that co the gui; truoc do
+    # dang EVENT dung chuan v8.2; truoc do
     # 1 ket noi rac (noi roi dong ngay khong gui gi) phai bi bo qua ma
     # khong giet vong cho — dung la loi IMG_6093.
     pin_test = "123456"
@@ -767,18 +824,38 @@ def _self_test():
                 "wireProtocolVersion": 26}}}},
                 "requestIdentifier": 7}
             _send_envelope(c, {"message": {"plain": {"_0": hs_req}}})
-            resp = _recv_plain(c)
+            # v8.2 (a): mock NGHIEM — phan hoi handshake PHAI co
+            # originatedBy="device" + sequenceNumber=0, neu khong thi
+            # khong gui M1 (giong may that bo qua phan hoi sai dinh dang).
+            raw_resp = _recv_envelope(c)
+            assert raw_resp.get("originatedBy") == "device", raw_resp
+            assert raw_resp.get("sequenceNumber") == 0, raw_resp
+            resp = raw_resp["message"]["plain"]["_0"]
             assert resp["response"]["forRequestIdentifier"] == 7, \
                 "host phai echo requestIdentifier (nhan %r)" % resp["response"].get("forRequestIdentifier")
             assert resp["response"]["_1"]["handshake"]["_0"]["wireProtocolVersion"] == 26
             assert resp["response"]["_1"]["handshake"]["_0"]["deviceOptions"]["allowsPairSetup"] is True
-            # M1 dang PLAIN (v8.1 phai chap nhan).
+            # v8.2 (b): M1 dang EVENT dung chuan {"_0": {"data": b64,
+            # "startNewSession": false, "kind": "setupManualPairing"}}.
             m1 = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
-            _send_envelope(c, {"message": {"plain": {"_0": {
-                "pairingData": base64.b64encode(m1).decode()}}}})
-            m2 = tlv_decode(_recv_pairing_tlv(c))
-            assert m2[TLV_STATE] == b"\x02" and m2[TLV_SALT] == ctx["salt"]
+            _send_envelope(c, {"event": {"_0": {"pairingData": {"_0": {
+                "data": base64.b64encode(m1).decode(),
+                "startNewSession": False,
+                "kind": "setupManualPairing"}}}}})
+            # v8.2 (c): M2 PHAI ve dang event dung chuan, neu khong thi
+            # mock khong gui M3 — doc envelope tho de kiem tra.
+            raw_m2 = _recv_envelope(c)
+            assert raw_m2.get("originatedBy") == "device", raw_m2
+            assert raw_m2.get("sequenceNumber") == 1, raw_m2
+            pd2 = raw_m2["event"]["_0"]["pairingData"]
+            inner2 = pd2.get("_0", pd2) if isinstance(pd2, dict) else pd2
+            assert isinstance(inner2, dict) and inner2.get("kind") == "setupManualPairing", inner2
+            assert inner2.get("startNewSession") is False, inner2
+            m2 = tlv_decode(base64.b64decode(inner2["data"]))
+            assert m2[TLV_STATE] == b"\x02" and len(m2[TLV_SALT]) == 16
+            # v8.2: salt da tao lai o M1, dung salt MOI nay cho SRP client.
             B = int.from_bytes(m2[TLV_PUBLIC_KEY], "big")
+            ctx["salt"] = m2[TLV_SALT]
             A, a = srp_client_start()
             sess = srp_client_session(a, A, B, ctx["salt"], pin_test)
             proof = srp_client_proof(A, B, sess, ctx["salt"])
@@ -845,7 +922,7 @@ def _self_test():
     assert time.time() - t0 < 10, "het thoi gian 1 tin phai nhanh, khong treo"
     assert "2 giay" in (stats.get("last_error") or ""), stats
     s4.close()
-    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.1 (M1 plain + M1-M6 tron qua TCP that + ket noi rac bi bo qua + ket noi im lang het thoi gian theo tin nhan) OK")
+    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) OK")
     return 0
 
 

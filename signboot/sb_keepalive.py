@@ -172,10 +172,66 @@ def auto_open_pip_page(pin=None, path=PIP_HTML_PATH, popen=None,
     return None
 
 
+def _silent_wav_bytes():
+    """1 giay am thanh im lang (8kHz, 8-bit, gia tri 128 = im lang).
+    Dung cho che do giu a-Shell song bang am thanh (BariStore muc 9)."""
+    import struct as _st
+    data = bytes([128]) * 8000
+    hdr = (b"RIFF" + _st.pack("<I", 36 + len(data)) + b"WAVE"
+           + b"fmt " + _st.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
+           + b"data" + _st.pack("<I", len(data)))
+    return hdr + data
+
+
+def start_silent_audio(stop_event, path=None):
+    """THU giu a-Shell song bang am thanh im lang lap lai (BariStore muc 9).
+    Viet file WAV im lang roi chay `afplay -v 0` lap lai o thread rieng.
+    CHI LA THU — neu a-Shell khong co afplay thi ghi log 1 lan roi bo,
+    khong bao gio lam crash tool. Tra True neu dang phat, False neu khong.
+    Honest: Python trong a-Shell KHONG chac co afplay; PiP + watchdog van
+    la duong giu song chinh, am thanh chi la them."""
+    import tempfile
+    try:
+        if path is None:
+            fd, path = tempfile.mkstemp(suffix=".wav", prefix="signboot-silent-")
+            with os.fdopen(fd, "wb") as f:
+                f.write(_silent_wav_bytes())
+        def _loop():
+            fails = 0
+            while not stop_event.is_set():
+                try:
+                    proc = subprocess.Popen(
+                        ["afplay", "-v", "0", path],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e:
+                    warn("keepalive: khong chay duoc afplay de phat am thanh im lang (%s) — bo qua, PiP + watchdog van giu song" % e)
+                    return
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                if stop_event.is_set():
+                    return
+                if proc.returncode not in (0, None):
+                    fails += 1
+                    if fails >= 2:
+                        warn("keepalive: afplay thoat loi %d lan — tat am thanh im lang, PiP + watchdog van giu song" % fails)
+                        return
+        threading.Thread(target=_loop, daemon=True).start()
+        log("keepalive: da thu bat am thanh im lang lap lai (afplay -v 0) — neu a-Shell khong co afplay thi se ghi log va bo qua")
+        return True
+    except Exception as e:
+        warn("keepalive: khong bat duoc am thanh im lang (%s) — bo qua" % e)
+        return False
+
+
 class KeepAlive:
     """Watchdog moi 3 giay: neu advertiser chet thi goi ham khoi dong lai.
     restart_fn: ham khong tham so, tu tao lai advertiser + listener.
-    alive_fn: ham tra True neu moi thu con chay (mac dinh: advertiser.is_alive)."""
+    alive_fn: ham tra True neu moi thu con chay (mac dinh: advertiser.is_alive).
+    v8.2: ghi log neu watchdog bi tre >3.5 giay giua 2 lan kiem tra — do la
+    bang chung a-Shell bi iOS tam dung (suspend) trong luc user o Cai dat;
+    PiP mot minh khong du thi log nay se cho thay."""
     def __init__(self, advertiser, restart_fn=None, interval=3.0):
         self.advertiser = advertiser
         self.restart_fn = restart_fn
@@ -191,11 +247,25 @@ class KeepAlive:
             return False
 
     def start(self):
+        # v8.2: thu am thanh im lang lap lai (best-effort, khong crash).
+        try:
+            start_silent_audio(self._stop)
+        except Exception:
+            pass
         def _run():
+            last = time.time()
             while not self._stop.is_set():
                 self._stop.wait(self.interval)
                 if self._stop.is_set():
                     break
+                now = time.time()
+                gap = now - last
+                last = now
+                if gap > 3.5:
+                    # v8.2: watchdog bi tre — bang chung a-Shell bi tam dung.
+                    warn("keepalive: watchdog bi tre %.1f giay (dang le %.1f giay) — "
+                         "a-Shell co the da bi iOS tam dung trong luc user o Cai dat; "
+                         "PiP mot minh co the khong du" % (gap, self.interval))
                 if not self._alive():
                     warn("keepalive: thread quang ba da chet — thu khoi dong lai")
                     try:
@@ -346,7 +416,12 @@ def _self_test():
     ka2 = KeepAlive(fake2, interval=60)
     ka2.notify_returned()
     assert fake2.starts >= 10, "notify_returned khong burst"
-    print("sb_keepalive self-test: PiP HTML (PIN 64px, nut to o dau) + pin.json + auto-open (3 cach, khong raise) + watchdog 3s + burst khi quay ve OK")
+    # v8.2: am thanh im lang — chi kiem tra khong raise (afplay co the
+    # khong co o may nay, ham tu ghi log roi bo qua).
+    _stop_ev = threading.Event()
+    assert start_silent_audio(_stop_ev) in (True, False)
+    _stop_ev.set()
+    print("sb_keepalive self-test: PiP HTML (PIN 64px, nut to o dau) + pin.json + auto-open (3 cach, khong raise) + watchdog 3s + burst khi quay ve + v8.2 (watchdog gap log + am thanh im lang best-effort) OK")
     return 0
 
 

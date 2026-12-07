@@ -1,4 +1,8 @@
-# sb_mdns.py — signboot v7.7: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+# sb_mdns.py — signboot v8.2: quang ba Bonjour/mDNS PURE PYTHON, 100% code cua SignDev.
+#
+# v8.2 (2026-12-07): JOIN nhom multicast 224.0.0.251 CHI DE NGHE query
+#   (gui multicast van bi chan, nhung join de nhan thi duoc va can thiet
+#   de nghe query). Gui van CHI unicast toi IP Wi-Fi cua chinh may.
 #
 # v7.7 (2026-12-07) — XOA broadcast subnet (IMG_6088): gui toi 192.168.0.255:5353
 #   bi iOS chan '[Errno 13] Permission denied' moi giay, chi la nhieu vo ich
@@ -444,6 +448,19 @@ class MDNSAdvertiser:
                     pass
                 listener.bind(("0.0.0.0", MDNS_PORT))
                 listener.settimeout(0.2)
+                # v8.2: JOIN nhom multicast 224.0.0.251 CHI DE NGHE query.
+                # Gui multicast bi iOS chan, nhung join de nhan thi duoc
+                # phep va can thiet de nghe query (BariStore muc 6). Gui
+                # van CHI unicast toi IP Wi-Fi cua chinh may (khong doi).
+                try:
+                    listener.setsockopt(
+                        socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                        struct.pack("4s4s", socket.inet_aton("224.0.0.251"),
+                                    socket.inet_aton("0.0.0.0")))
+                    log("mDNS: da join nhom multicast 224.0.0.251 de NGHE query (chi nhan, khong gui multicast)")
+                except Exception as _je:
+                    warn("mDNS: khong join duoc nhom 224.0.0.251 (%s) — van nghe "
+                         "unicast o 0.0.0.0:5353, quang ba unicast van chay" % _je)
                 self._sock = listener
                 log("mDNS: dang nghe + gui query unicast o 0.0.0.0:5353 (chung 1 socket, nguon port 5353)")
             except Exception as e:
@@ -580,10 +597,13 @@ def _self_test():
     src = open(_self_mod.__file__).read().split("def _self_test")[0]
     code = "\n".join(ln for ln in src.splitlines()
                      if not ln.lstrip().startswith("#"))
-    assert "IP_ADD_MEMBERSHIP" not in code
+    # v8.2: join nhom multicast CHI DE NGHE (IP_ADD_MEMBERSHIP) — duoc
+    # phep; van CAM gui multicast (IP_MULTICAST_IF / ff02::fb).
+    assert "IP_ADD_MEMBERSHIP" in code, "v8.2 phai join 224.0.0.251 de nghe query"
     assert "IP_MULTICAST_IF" not in code
-    assert "224.0.0.251" not in code
     assert "ff02::fb" not in code
+    # Gui van chi unicast: khong co dich nao la multicast/broadcast.
+    assert not any(d[0] not in ("v4", "v6") for d in adv.destinations)
     # v7.6 — giai nguoc goi tin: 5 ban ghi answer (gom PTR _services),
     # SRV port == port listener, ban ghi A == IP Wi-Fi.
     _id, _fl, _qd, an, _ns, ar = struct.unpack(">HHHHHH", pkt[:12])
@@ -650,7 +670,7 @@ def _self_test():
                                  % (adv3.queries_received, adv3.responses_sent))
     finally:
         adv3.stop()
-    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) OK")
+    print("sb_mdns self-test: goi tin + 7 TXT + authTag base64 + dich unicast + v7.6 (port 5353 chung, echo question, PTR _services) + v7.7 (khong broadcast, listener nhan query) + v8.2 (join multicast CHI DE NGHE) OK")
     return 0
 
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 8.1.0
+# install.sh — signboot 8.2.0
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
@@ -26,7 +26,7 @@ fi
 rm -f "$DEST/.write-test" 2>/dev/null || true
 BIN="$DEST/bin"
 
-echo "signboot 8.1.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 8.2.0 — cai dat (chi tai code Python cua SignDev)"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
