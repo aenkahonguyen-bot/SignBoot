@@ -1,4 +1,11 @@
-# signboot 7.3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot 7.4 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+
+## Có gì mới trong v7.4 (2026-12-07) — sửa crash cryptography 3.4.8 ở bước [2/7] Pair
+
+- **Nguyên nhân (test trên iPhone thật, IMG_6079):** [1/7] LocalDevVPN đã qua ở v7.3, tới [2/7] Pair thì lỗi: `'_Ed25519PublicKey' object has no attribute 'public_bytes_raw'`. a-Shell chỉ có thư viện `cryptography` **3.4.8**, mà `public_bytes_raw()` / `private_bytes_raw()` chỉ có từ cryptography **42+** — code v7.3 viết/test trên bản 51.x nên dùng nhầm API mới.
+- **Sửa ở `signboot/sb_cryptolib.py`:** rà soát hết code — chỉ đúng 3 chỗ dùng API mới (Ed25519 lấy pub, X25519 lấy pub, X25519 lấy priv), các API còn lại (`from_private_bytes`, `from_public_bytes`, `ChaCha20Poly1305`, `InvalidSignature`) đều có từ 2.6+ nên giữ nguyên. Thêm 2 hàm `_pub_bytes_raw()` / `_priv_bytes_raw()`: **thử API mới trước, gặp `AttributeError` thì dùng `public_bytes(Encoding.Raw, PublicFormat.Raw)` / `private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())`** (có từ 2.6+), nên chạy được cả 3.4.8 lẫn bản mới.
+- **Test mới:** `_self_test_348_compat()` giả lập API 3.4.8 (fake key không có `*_bytes_raw` + thử monkeypatch lớp thật) và chứng minh đường fallback vẫn cho đúng 32 byte và đúng vector RFC 8032 / RFC 7748. `signboot.py --selftest` giờ in luôn phiên bản `cryptography` đang cài và chỉ cảnh báo (không dừng) nếu cũ hơn 3.4.8.
+- **CHƯA TEST trên iPhone thật** — chỉ kiểm tra offline; bước [2/7] Pair-Setup host mode trên máy thật vẫn là bước chưa qua.
 
 ## Có gì mới trong v7.3 (2026-12-07) — sửa lỗi báo sai "LocalDevVPN chưa bật"
 

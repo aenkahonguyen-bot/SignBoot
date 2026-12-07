@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 7.3.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 7.4.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
@@ -178,9 +178,21 @@ def selftest():
     # kiem tra cu gui QueryType tran nen iOS 27 reset, bao sai la VPN chua bat
     # du user da bat LocalDevVPN).
     assert _self_test_check_localdev() == 0
+    # 4d) v7.4: in phien ban cryptography, canh bao neu cu hon 3.4.8
+    # (muc tieu tuong thich), nhung KHONG dung lai o 3.4.8 — loi v7.3
+    # la code dung public_bytes_raw() (chi co tu 42+) trong khi a-Shell
+    # chi co 3.4.8. Ban test o day la ban moi, code phai chay ca 2 ban.
+    try:
+        import cryptography as _cg
+        print("  - cryptography %s (muc tieu tuong thich: 3.4.8 cua a-Shell tro len)" % _cg.__version__)
+        _maj, _min = (int(x) for x in str(_cg.__version__).split(".")[:2])
+        if (_maj, _min) < (3, 4):
+            print("  ! CANH BAO: cryptography cu hon 3.4.8 — mot so API co the thieu, van thu chay tiep")
+    except Exception as _e:
+        print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
     import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing
     assert sb_cryptolib._self_test() == 0
-    print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) OK")
+    print("  ✓ cryptography: Ed25519/X25519/ChaCha (vector RFC) + fallback 3.4.8 OK")
     assert sb_mdns._self_test() == 0
     print("  ✓ mDNS unicast v7: goi tin + 7 TXT + authTag base64 OK")
     assert sb_keepalive._self_test() == 0

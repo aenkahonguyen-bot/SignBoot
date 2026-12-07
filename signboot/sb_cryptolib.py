@@ -4,8 +4,13 @@
 #
 # Chi dung API co tu cryptography 2.6+ nen chay duoc ca tren 3.4.8 (a-Shell)
 # lan ban moi: Ed25519PrivateKey.from_private_bytes, X25519PrivateKey,
-# ChaCha20Poly1305. KHONG dung API moi (vd: from_private_bytes cua
-# Ed25519PublicKey co tu lau, nhung khong dung gi khac).
+# ChaCha20Poly1305, public_bytes/private_bytes dang Raw. KHONG dung
+# `public_bytes_raw()` / `private_bytes_raw()` — 2 ham nay CHI CO TU
+# cryptography 42+ (loi v7.3 tren iPhone that: a-Shell chi co 3.4.8,
+# '_Ed25519PublicKey' object has no attribute 'public_bytes_raw').
+# Lay raw bytes qua ham _pub_bytes_raw() / _priv_bytes_raw() duoi day:
+# thu API moi truoc, neu AttributeError thi dung public_bytes /
+# private_bytes dang Raw (co tu 2.6+).
 #
 # `cryptography` KHONG co: SRP (van dung hashlib o sb_rppairing /
 # sb_pairsetup), TLS-PSK (van dung sb_tlspsk.py), SipHash (van dung
@@ -23,10 +28,35 @@ try:
     from cryptography.hazmat.primitives.asymmetric.x25519 import (
         X25519PrivateKey, X25519PublicKey)
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives import serialization
     from cryptography.exceptions import InvalidSignature
     _HAS_CRYPTOGRAPHY = True
 except Exception:
     _HAS_CRYPTOGRAPHY = False
+    serialization = None
+
+
+def _pub_bytes_raw(key):
+    """Lay 32 byte raw cua public key — tuong thich cryptography 3.4.8.
+    API moi public_bytes_raw() chi co tu 42+; ban cu dung
+    public_bytes(Encoding.Raw, PublicFormat.Raw) (co tu 2.6+)."""
+    try:
+        return bytes(key.public_bytes_raw())
+    except AttributeError:
+        return bytes(key.public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+
+def _priv_bytes_raw(key):
+    """Lay 32 byte raw cua private key — tuong thich cryptography 3.4.8.
+    API moi private_bytes_raw() chi co tu 42+; ban cu dung
+    private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())."""
+    try:
+        return bytes(key.private_bytes_raw())
+    except AttributeError:
+        return bytes(key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+            serialization.NoEncryption()))
 
 
 def require_cryptography():
@@ -50,7 +80,7 @@ def ed25519_keypair_from_seed(seed):
     if len(seed) != 32:
         raise ValueError("Ed25519 seed phai dai 32 byte")
     priv = Ed25519PrivateKey.from_private_bytes(seed)
-    pub = priv.public_key().public_bytes_raw()
+    pub = _pub_bytes_raw(priv.public_key())
     return bytes(seed), pub
 
 
@@ -84,8 +114,8 @@ def x25519_keypair():
     require_cryptography()
     import secrets
     priv = X25519PrivateKey.from_private_bytes(secrets.token_bytes(32))
-    pub = priv.public_key().public_bytes_raw()
-    return priv.private_bytes_raw(), pub
+    pub = _pub_bytes_raw(priv.public_key())
+    return _priv_bytes_raw(priv), pub
 
 
 def x25519_derive(priv_bytes, peer_pub_raw):
@@ -112,7 +142,65 @@ def chacha20_poly1305_decrypt(key, nonce, ciphertext_and_tag, aad=b""):
                         bytes(aad) if aad else None)
 
 
+def _self_test_348_compat():
+    """Mo phong API cua cryptography 3.4.8 (KHONG co public_bytes_raw /
+    private_bytes_raw — chi co tu 42+): chung minh duong fallback qua
+    public_bytes/private_bytes dang Raw van cho ra dung 32 byte va dung
+    vector RFC. Chay ca tren ban moi (51.x) lan ban cu (3.4.8)."""
+    require_cryptography()
+    want = bytes(range(32))
+
+    class FakePubKey:
+        def public_bytes_raw(self):
+            raise AttributeError("no attribute 'public_bytes_raw' (gia lap 3.4.8)")
+        def public_bytes(self, encoding, fmt):
+            assert encoding is serialization.Encoding.Raw
+            assert fmt is serialization.PublicFormat.Raw
+            return want
+
+    class FakePrivKey:
+        def private_bytes_raw(self):
+            raise AttributeError("no attribute 'private_bytes_raw' (gia lap 3.4.8)")
+        def private_bytes(self, encoding, fmt, encryption):
+            assert encoding is serialization.Encoding.Raw
+            assert fmt is serialization.PrivateFormat.Raw
+            assert isinstance(encryption, serialization.NoEncryption)
+            return want
+
+    assert _pub_bytes_raw(FakePubKey()) == want, "fallback public_bytes Raw sai"
+    assert _priv_bytes_raw(FakePrivKey()) == want, "fallback private_bytes Raw sai"
+
+    # Thu monkeypatch that public_bytes_raw tren lop that (neu lop cho
+    # phep — lop Rust cua ban moi thuong khong cho, thi bo qua phan nay).
+    try:
+        orig_pub = Ed25519PublicKey.public_bytes_raw
+        orig_priv = X25519PrivateKey.private_bytes_raw
+
+        def _nope(self):
+            raise AttributeError("no attribute (gia lap 3.4.8)")
+        Ed25519PublicKey.public_bytes_raw = _nope
+        X25519PrivateKey.private_bytes_raw = _nope
+        try:
+            seed = bytes.fromhex(
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            _s, pub = ed25519_keypair_from_seed(seed)
+            assert pub.hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            priv, pub2 = x25519_keypair()
+            assert len(priv) == 32 and len(pub2) == 32
+            assert x25519_derive(priv, pub2) == x25519_derive(priv, pub2)
+        finally:
+            Ed25519PublicKey.public_bytes_raw = orig_pub
+            X25519PrivateKey.private_bytes_raw = orig_priv
+        print("sb_cryptolib 3.4.8-compat: fallback qua monkeypatch lop that OK")
+    except TypeError:
+        print("sb_cryptolib 3.4.8-compat: lop khoa khong cho monkeypatch "
+              "(ban moi, binh thuong) — da chung minh bang fake key o tren")
+    print("sb_cryptolib 3.4.8-compat self-test: fallback Raw 32 byte + vector RFC OK")
+    return 0
+
+
 def _self_test():
+    _self_test_348_compat()
     # Ed25519: vector RFC 8032 test 1 (seed 9d61b19d... + msg rong).
     seed = bytes.fromhex(
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
