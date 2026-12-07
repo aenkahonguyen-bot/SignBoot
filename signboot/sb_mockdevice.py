@@ -280,8 +280,16 @@ class StrictMockDevice:
         _chk(env.get("sequenceNumber") == 1,
              "M2: sequenceNumber == 1 (nhan %r)"
              % env.get("sequenceNumber"))
+        # v9.4: M2 PHAI long trong message.plain._0.event — dung khung
+        # may that gui M1 (IMG_6122). Dang {"event": ...} o muc goc
+        # (v9.3) bi may that bo qua nen khong hien o nhap PIN — mock
+        # tu choi dang do de test bat duoc loi nay.
+        _chk("event" not in env,
+             "M2: KHONG phai event o muc goc (phai long trong "
+             "message.plain._0.event, nhan khoa muc goc: %s)"
+             % sorted(env.keys()))
         try:
-            pd = env["event"]["_0"]["pairingData"]
+            pd = env["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
             inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
             _chk(isinstance(inner, dict)
                  and inner.get("kind") == "setupManualPairing",
@@ -331,7 +339,17 @@ class StrictMockDevice:
         dang nao khop. Tra True neu 1 trong 2 khop."""
         try:
             env = _recv_envelope(self.conn, self.msg_timeout)
-            pd = env["event"]["_0"]["pairingData"]
+            # v9.4: M4 cung phai long trong message.plain._0.event
+            # (nhu M2) + sequenceNumber == 2.
+            if env.get("sequenceNumber") != 2:
+                self._v(False, "M4: sequenceNumber == 2 (nhan %r)"
+                         % env.get("sequenceNumber"))
+                return False
+            if "event" in env:
+                self._v(False, "M4: KHONG phai event o muc goc (phai long "
+                         "trong message.plain._0.event)")
+                return False
+            pd = env["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
             inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
             m4 = tlv_decode(base64.b64decode(inner["data"]))
         except Exception as e:
@@ -377,7 +395,17 @@ class StrictMockDevice:
         + back-reference name==model da giai dung)."""
         try:
             env = _recv_envelope(self.conn, self.msg_timeout)
-            pd = env["event"]["_0"]["pairingData"]
+            # v9.4: M6 cung phai long trong message.plain._0.event
+            # (nhu M2) + sequenceNumber == 3.
+            if env.get("sequenceNumber") != 3:
+                self._v(False, "M6: sequenceNumber == 3 (nhan %r)"
+                         % env.get("sequenceNumber"))
+                return False
+            if "event" in env:
+                self._v(False, "M6: KHONG phai event o muc goc (phai long "
+                         "trong message.plain._0.event)")
+                return False
+            pd = env["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
             inner = pd.get("_0", pd) if isinstance(pd, dict) else pd
             m6 = tlv_decode(base64.b64decode(inner["data"]))
             enc_key = _setup_cipher_key(self.sess)

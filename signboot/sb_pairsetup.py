@@ -1,5 +1,33 @@
-# sb_pairsetup.py — signboot v9.2: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v9.4: Pair-Setup HOST MODE, 100% code cua SignDev.
 #
+# v9.4 (2026-12-07) — M2 GUI SAI KHUNG + THIEU QUYEN MANG CUC BO:
+#   Test that v9.3 (IMG_6125): bam Pair xong PIN DA HIEN tren PiP (M1
+#   doc duoc, M2 da tao) nhung may KHONG BAO GIO hien o nhap PIN 6 so.
+#   (1) KHUNG M2 SAI: v9.3 gui M2 dang {"event": ...} O MUC GOC. Nhung
+#   M1 that cua may (IMG_6122) LONG trong message.plain._0.event, va
+#   phan hoi handshake duoc may chap nhan vi LONG trong
+#   message.plain._0.response — may chi doc pairingData ben trong
+#   message.plain._0.event nen M2 o muc goc bi bo qua hoan toan, o
+#   nhap PIN khong bao gio hien. v9.4: M2/M4/M6 gui dung khung
+#   message.plain._0.event nhu chinh may gui M1. Mock nghiem ngat tu
+#   nay CHI chap nhan dang long nay (khong chap nhan event muc goc).
+#   (2) M3 CHO 120 GIAY + GUI LAI M2 CU 1 LAN: user can thoi gian doc
+#   PIN tren PiP/web roi nhap vao may; 5 giay dau khong thay M3 thi
+#   gui lai M2 CU (cung salt/B/PIN) 1 lan roi cho tiep. Ket noi van mo
+#   trong luc cho M3, khong dong sau khi gui M2.
+#   (3) QUYEN MANG CUC BO: siboot kich hoat duoc popup iOS "Cho phep
+#   'a-Shell mini' tim cac thiet bi tren mang cuc bo?" khi chuan bi qua
+#   trinh duyet; signboot chua bao gio kich hoat duoc popup nay — xem
+#   sb_webui v9.4 (trang web fetch toi dia chi Wi-Fi cua may de iOS
+#   hien popup + nut "Da cho phep") va signboot.py (kich hoat tu
+#   Python + cho xac nhan truoc khi ghep noi).
+#   THANH THAT: v9.4 CHUA TEST tren iPhone that — chi kiem tra offline
+#   (mock nghiem ngat + --diag + frame that "AAEABgEB"/"czrEP8").
+#
+# v9.3 (2026-12-07) — M1 DA TOI NHUNG M2 KHONG GUI (IMG_6122): parser cu
+#   chi tim pairingData o 3 cho co dinh, khong thay dang long trong tin
+#   plain cua may that nen tra None, dong ket noi. Viet lai parser quet
+#   de quy + duong M1->M6 mot duong thang, bo het log tim loi.
 # v9.2 (2026-12-07) — SUA TRIET DE LOI M1 (khong phai sua tung truong nua):
 #   User: "Sua triet de loi M1 di anh :))" — moi lan test that v8.0-v9.1
 #   deu ket o M1 (may noi toi, handshake xong, may dong truoc M1, khong
@@ -702,15 +730,27 @@ def _send_plain(conn, obj):
 
 
 def _send_pairing_tlv(conn, tlv_bytes):
-    """Gui TLV trong pairingData event: {"_0": {"data": "<b64 TLV8>",
-    "startNewSession": false, "kind": "setupManualPairing"}}."""
+    """Gui TLV trong pairingData event, LONG DUNG KHUNG MAY THAT GUI M1
+    (IMG_6122, chay v9.2, 19:09:39):
+      {"message": {"plain": {"_0": {"event": {"_0": {"pairingData":
+      {"_0": {"data": "<b64 TLV8>", "startNewSession": false,
+      "kind": "setupManualPairing"}}}}}}}}
+    v9.4 — LY DO SUA: v9.3 gui M2 dang {"event": ...} O MUC GOC (khong
+    co lop message.plain). PIN hien tren PiP (M1 doc duoc, M2 da tao)
+    nhung may KHONG BAO GIO hien o nhap PIN — may chi doc pairingData
+    ben trong message.plain._0.event (dung khung no tu gui M1), nen M2
+    o muc goc bi bo qua hoan toan. Phan hoi handshake da duoc may chap
+    nhan vi no LONG trong message.plain._0.response — M2/M4/M6 phai
+    long tuong tu. Mock nghiem ngat tu nay CHI chap nhan dang long
+    nay (xem sb_mockdevice recv_validate_m2/m4/m6)."""
     st = tlv_decode(tlv_bytes).get(TLV_STATE)
-    log("Pair-Setup: gui TLV %d byte (State=%s)"
+    log("Pair-Setup: gui TLV %d byte (State=%s) — dang message.plain._0.event"
         % (len(tlv_bytes), st.hex() if st else "?"))
-    _send_envelope(conn, {"event": {"_0": {"pairingData": {"_0": {
-        "data": base64.b64encode(tlv_bytes).decode(),
-        "startNewSession": False,
-        "kind": "setupManualPairing"}}}}})
+    _send_envelope(conn, {"message": {"plain": {"_0": {"event": {"_0": {
+        "pairingData": {"_0": {
+            "data": base64.b64encode(tlv_bytes).decode(),
+            "startNewSession": False,
+            "kind": "setupManualPairing"}}}}}}}})
 
 
 def _pairing_data_dict(msg):
@@ -1231,6 +1271,7 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         _mark("M2 (gui Salt + PublicKey B)")
         _m2_sent = False
         _m2_err = None
+        _m2_tlv = None  # v9.4: giu lai dung byte M2 da gui de gui lai neu can
         for _m2_try in (1, 2):
             try:
                 if _lk is not None:
@@ -1242,9 +1283,10 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                 finally:
                     if _lk is not None:
                         _lk.release()
-                _send_pairing_tlv(conn, tlv_encode(
+                _m2_tlv = tlv_encode(
                     [(TLV_STATE, b"\x02"), (TLV_SALT, salt),
-                     (TLV_PUBLIC_KEY, B.to_bytes(384, "big"))]))
+                     (TLV_PUBLIC_KEY, B.to_bytes(384, "big"))])
+                _send_pairing_tlv(conn, _m2_tlv)
                 _m2_sent = True
                 break
             except _PeerClosed:
@@ -1260,8 +1302,19 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
            "o nhap ma PIN 6 so" % (len(salt), 384))
         # M3: State=3, PublicKey A + Proof. Kiem tra proof — neu sai thi
         # PIN nhap sai, danh dau de M1 ke cap PIN moi.
+        # v9.4: user can thoi gian doc PIN tren PiP/web roi nhap vao may
+        # nen M3 cho toi 120 giay (truoc day chi msg_timeout=30 giay).
+        # Neu 5 giay dau khong thay M3 (may co the chua doc duoc M2),
+        # gui LAI M2 CU 1 lan (cung salt/B/PIN, khong tao moi) roi cho tiep.
         _mark("M3 (doi may gui PublicKey A + Proof — sau khi user nhap PIN)")
-        m3 = tlv_decode(_recv_pairing_tlv(conn, msg_timeout))
+        try:
+            m3 = tlv_decode(_recv_pairing_tlv(conn, 5))
+        except _MsgTimeout:
+            warn("Pair-Setup M3: 5 giay chua thay M3 — gui lai M2 cu 1 lan "
+                 "(cung salt/B/PIN) roi cho tiep toi 120 giay")
+            _send_pairing_tlv(conn, _m2_tlv)
+            m3 = tlv_decode(_recv_pairing_tlv(
+                conn, max(msg_timeout, 120) - 5))
         _expect_state(m3, 0x03, "M3")
         A = int.from_bytes(m3[TLV_PUBLIC_KEY], "big")
         proof_client = m3[TLV_PROOF]
@@ -1524,7 +1577,7 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
     log("Log goi tin Pair-Setup ghi vao file: %s — tai ve o web UI nut "
         "'Tai log ghep noi' (file song ca khi tool tat, khong can copy "
         "log tren man hinh)" % pairing_log_path())
-    log("Pair-Setup host mode v9.2 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v9.4 — PIN se duoc tao o M1 (theo siboot), identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI se hien tren PiP/web SAU KHI may gui M1")
     print("  (PiP luc dau chi hien 'DANG CHO...' — dung nhu siboot.)")
     # v8.8: dang PIN cho "------" de web/PiP hien trang thai cho, khong
@@ -1815,19 +1868,25 @@ def _self_test():
             _pi = _r["_1"]["handshake"]["_0"]["peerDeviceInfo"]
             assert _pi["udid"] == "" and _pi["model"] == "Mac17,7", _pi
             assert _pi["identifier"] == ctx["identifier"], _pi
-            # v8.2 (b): M1 dang EVENT dung chuan {"_0": {"data": b64,
-            # "startNewSession": false, "kind": "setupManualPairing"}}.
+            # v9.4: M1 gui dung khung may that (IMG_6122) — event LONG
+            # trong message.plain._0.event, khong phai event o muc goc.
             m1 = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
-            _send_envelope(c, {"event": {"_0": {"pairingData": {"_0": {
-                "data": base64.b64encode(m1).decode(),
-                "startNewSession": False,
-                "kind": "setupManualPairing"}}}}})
-            # v8.2 (c): M2 PHAI ve dang event dung chuan, neu khong thi
-            # mock khong gui M3 — doc envelope tho de kiem tra.
+            _send_envelope(c, {"message": {"plain": {"_0": {"event": {"_0": {
+                "pairingData": {"_0": {
+                    "data": base64.b64encode(m1).decode(),
+                    "startNewSession": True,
+                    "kind": "setupManualPairing",
+                    "sendingHost": "iPhone cua Hoang Da"}}}}}}}})
+            # v9.4: M2 PHAI ve dang message.plain._0.event (long dung
+            # khung may that gui M1) — dang event o muc goc (v9.3) bi
+            # may bo qua nen khong hien o nhap PIN. Doc envelope tho
+            # de kiem tra, mock khong gui M3 neu sai dang.
             raw_m2 = _recv_envelope(c)
             assert raw_m2.get("originatedBy") == "device", raw_m2
             assert raw_m2.get("sequenceNumber") == 1, raw_m2
-            pd2 = raw_m2["event"]["_0"]["pairingData"]
+            assert "event" not in raw_m2, \
+                "M2 KHONG duoc la event o muc goc (v9.4) — phai long trong message.plain._0.event: %s" % list(raw_m2.keys())
+            pd2 = raw_m2["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
             inner2 = pd2.get("_0", pd2) if isinstance(pd2, dict) else pd2
             assert isinstance(inner2, dict) and inner2.get("kind") == "setupManualPairing", inner2
             assert inner2.get("startNewSession") is False, inner2
@@ -2139,14 +2198,19 @@ def _self_test():
         _c1.close()  # dong sau handshake, giong may that sau passcode
         time.sleep(0.3)
         _c2 = socket.create_connection(("127.0.0.1", _x_port), timeout=5)
-        # KHONG handshake lai — gui M1 thang tren ket noi #2.
+        # KHONG handshake lai — gui M1 thang tren ket noi #2, dung khung
+        # may that (event long trong message.plain._0.event).
         _m1 = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
-        _send_envelope(_c2, {"event": {"_0": {"pairingData": {"_0": {
-            "data": base64.b64encode(_m1).decode(),
-            "startNewSession": False,
-            "kind": "setupManualPairing"}}}}})
+        _send_envelope(_c2, {"message": {"plain": {"_0": {"event": {"_0": {
+            "pairingData": {"_0": {
+                "data": base64.b64encode(_m1).decode(),
+                "startNewSession": True,
+                "kind": "setupManualPairing",
+                "sendingHost": "iPhone cua Hoang Da"}}}}}}}})
         _raw_m2 = _recv_envelope(_c2, timeout=10)
-        _pd2 = _raw_m2["event"]["_0"]["pairingData"]
+        assert "event" not in _raw_m2, \
+            "M2 KHONG duoc la event o muc goc (v9.4): %s" % list(_raw_m2.keys())
+        _pd2 = _raw_m2["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
         _in2 = _pd2.get("_0", _pd2) if isinstance(_pd2, dict) else _pd2
         _m2 = tlv_decode(base64.b64decode(_in2["data"]))
         assert _m2[TLV_STATE] == b"\x02", _m2
@@ -2215,18 +2279,66 @@ def _self_test():
     _recv_envelope(_l1, timeout=5)  # phan hoi handshake
     time.sleep(20)
     _m1b = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
-    _send_envelope(_l1, {"event": {"_0": {"pairingData": {"_0": {
-        "data": base64.b64encode(_m1b).decode(),
-        "startNewSession": False,
-        "kind": "setupManualPairing"}}}}})
+    _send_envelope(_l1, {"message": {"plain": {"_0": {"event": {"_0": {
+        "pairingData": {"_0": {
+            "data": base64.b64encode(_m1b).decode(),
+            "startNewSession": True,
+            "kind": "setupManualPairing",
+            "sendingHost": "iPhone cua Hoang Da"}}}}}}}})
     _raw_m2b = _recv_envelope(_l1, timeout=10)
-    _pd2b = _raw_m2b["event"]["_0"]["pairingData"]
+    assert "event" not in _raw_m2b, \
+        "M2 KHONG duoc la event o muc goc (v9.4): %s" % list(_raw_m2b.keys())
+    _pd2b = _raw_m2b["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]
     _in2b = _pd2b.get("_0", _pd2b) if isinstance(_pd2b, dict) else _pd2b
     _m2b = tlv_decode(base64.b64decode(_in2b["data"]))
     assert _m2b[TLV_STATE] == b"\x02" and len(_m2b[TLV_SALT]) == 16, _m2b
     _l1.close()
     _lt.join(timeout=5)
     _l2.close()
+    # v9.4 (d) — GUI LAI M2 CU: sau M2, 5 giay khong thay M3 thi host
+    # PHAI gui lai M2 CU 1 lan (cung salt/B/PIN, byte giong het) roi
+    # moi cho tiep toi 120 giay. Fake device: handshake + M1 long
+    # trong plain, doc M2 lan 1, doi 7 giay khong gui M3, doc M2 lan 2
+    # (phai giong het lan 1), roi dong ket noi.
+    _r1, _r2 = socket.socketpair()
+    _resend = {}
+    def _resend_host():
+        _resend["res"] = _try_session(_r2, ("127.0.0.1", 9994), _make_session_ctx(None),
+                                      stats={"connections": 0, "last_step": "cho ket noi",
+                                             "last_error": "", "probes": 0},
+                                      msg_timeout=5, save=False)
+    _rt = threading.Thread(target=_resend_host, daemon=True)
+    _rt.start()
+    _send_envelope(_r1, {"message": {"plain": {"_0": {
+        "request": {"_0": {"handshake": {"_0": {
+            "correlationIdentifier": {"value": "ReSnd1"},
+            "hostOptions": {"attemptPairVerify": False},
+            "wireProtocolVersion": 26}}}}}}},
+        "originatedBy": "host", "sequenceNumber": 0})
+    _recv_envelope(_r1, timeout=5)  # phan hoi handshake
+    _m1r = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01")])
+    _send_envelope(_r1, {"message": {"plain": {"_0": {"event": {"_0": {
+        "pairingData": {"_0": {
+            "data": base64.b64encode(_m1r).decode(),
+            "startNewSession": True,
+            "kind": "setupManualPairing",
+            "sendingHost": "iPhone cua Hoang Da"}}}}}}}})
+    _raw_m2_first = _recv_envelope(_r1, timeout=10)
+    _d1 = _raw_m2_first["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]["_0"]["data"]
+    assert _d1, _raw_m2_first
+    _t_resend = time.time()
+    _raw_m2_second = _recv_envelope(_r1, timeout=15)
+    _dt_resend = time.time() - _t_resend
+    _d2 = _raw_m2_second["message"]["plain"]["_0"]["event"]["_0"]["pairingData"]["_0"]["data"]
+    # M2 gui lai phai GIONG HET M2 lan 1 o phan TLV (cung salt/B/PIN);
+    # envelope thi sequenceNumber tang 1 -> 2 (dung, moi frame 1 seq).
+    assert _d2 == _d1, "M2 gui lai phai GIONG HET M2 lan 1 o phan TLV (cung salt/B/PIN)"
+    assert _raw_m2_second.get("sequenceNumber") == 2, _raw_m2_second
+    assert 4.0 <= _dt_resend <= 8.0, "M2 gui lai phai sau ~5 giay, nhan sau %.1f giay" % _dt_resend
+    _r1.close()
+    _rt.join(timeout=8)
+    _r2.close()
+    print("PASS: v9.4 gui lai M2 cu — giong het M2 lan 1, sau %.1f giay" % _dt_resend)
     # v9.2 (c) — LOG GOI TIN RA FILE: moi frame Pair-Setup (ca 2 chieu)
     # duoc ghi vao pairing.log voi timestamp + huong SEND/RECV + ket
     # noi #N + hex; file song ca khi tool tat (kiem tra sau test (a):

@@ -1,4 +1,33 @@
-# sb_webui.py — signboot v8: giao dien web chay tren chinh may (127.0.0.1).
+# sb_webui.py — signboot v9.4: giao dien web chay tren chinh may.
+#
+# v9.4 (2026-12-07) — KICH HOAT POPUP QUYEN MANG CUC BO (IMG_6125):
+#   Test that v9.3: PIN da hien tren PiP nhung may khong hien o nhap
+#   PIN. User chi ra: siboot kich hoat duoc popup iOS "Cho phep
+#   'a-Shell mini' tim cac thiet bi tren mang cuc bo?" khi chuan bi
+#   qua trinh duyet; signboot chua bao gio kich hoat duoc popup nay.
+#   Nguyen nhan: server web chi nghe 127.0.0.1 (loopback — iOS MIEN
+#   quyen Mang cuc bo cho loopback) nen khong co lan truy cap mang
+#   cuc bo nao tu trinh duyet, va mDNS multicast cua Python cung
+#   khong kich hoat duoc popup. v9.4:
+#   (1) Server bind 0.0.0.0 (nghe ca IP Wi-Fi) — trang web van mo
+#       bang http://127.0.0.1:port/ nhu cu.
+#   (2) Trang web vua mo len la fetch ngay toi http://<IP-Wi-Fi>:port/
+#       api/ping — truy cap mang cuc bo TU TRINH DUYET (WKWebView) la
+#       cach iOS hien popup xin quyen cho app chu (a-Shell mini), dung
+#       nhu siboot chuan bi qua trinh duyet.
+#   (3) The "BUOC 0 — Cho phep mang cuc bo" hien dau trang: huong dan
+#       to "Bam CHO PHEP o popup mang cuc bo, roi moi bam Pair" + nut
+#       "Da cho phep — Bat dau ghep noi"; luong chinh CHO nut nay
+#       (toi da 300 giay, het gio thi canh bao roi chay tiep — quyen
+#       co the da duoc cap tu truoc). Neu khong thay popup: huong dan
+#       vao Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell.
+#   LUU Y THANH THAT: bind 0.0.0.0 nghia la trang web + file pairing.log
+#   (chi co salt/B cong khai cua phien SRP, KHONG co PIN/mat khau) mo
+#   duoc tu cac may khac tren CUNG Wi-Fi trong luc tool chay; server
+#   tat ngay khi tool ket thuc. Day la cai gia de kich hoat duoc popup
+#   quyen — khong co cach nao kich hoat popup ma chi dung loopback.
+#   (4) Python cung kich hoat 1 lan tu phia minh (xem signboot.py
+#   _trigger_local_network_prompt) de chac chan.
 #
 # v9.1 (2026-12-07) — SERVER WEB KHONG DUOC CHET VI CLIENT DONG DOT NGOT
 #   (IMG_6120, chay v9.0, 18:31): user roi trang web sang Cai dat, trinh
@@ -35,8 +64,9 @@
 # toi may that loi thi so sanh voi lan chay local da biet dung nay.
 #
 # 100% code cua SignDev, viet moi tu dau. Chi dung Python stdlib
-# (http.server, khong them thu vien nao). Server CHI nghe 127.0.0.1
-# (chi chinh may nay mo duoc, khong ai tren mang mo duoc).
+# (http.server, khong them thu vien nao). Server nghe 0.0.0.0 tu v9.4
+# (de kich hoat popup quyen Mang cuc bo — xem dau file); trang mo bang
+# http://127.0.0.1:port/, server tat ngay khi tool ket thuc.
 #
 # Luong: signboot.py khoi dong server o thread rieng, tu mo trang web
 # trong trinh duyet noi bo a-Shell, roi chay 7 buoc o thread chinh.
@@ -67,7 +97,9 @@ except Exception:  # chay doc lap khi test
     def _term_log(msg):
         print(msg, flush=True)
 
-WEBUI_HOST = "127.0.0.1"
+WEBUI_HOST = "0.0.0.0"  # v9.4: nghe ca IP Wi-Fi (de trang fetch toi IP
+# Wi-Fi kich hoat popup quyen Mang cuc bo) — trang van mo bang
+# http://127.0.0.1:port/ nhu cu (xem start_webui).
 WEBUI_PORT = 18080
 
 STEP_TITLES = [
@@ -105,6 +137,12 @@ class WebUIState:
         self.device_info = ""
         self.diag_result = ""  # v8.7: ket qua lan chay chan doan gan nhat
         self.url = ""
+        self.wifi_ip = ""  # v9.4: IP Wi-Fi cua may (de trang fetch toi, kich hoat popup quyen Mang cuc bo)
+        self.port = WEBUI_PORT
+        # v9.4: the xin quyen Mang cuc bo — hien toi khi user bam
+        # "Da cho phep" tren trang (hoac het 300 giay cho).
+        self.need_permission = True
+        self._permission_event = threading.Event()
         self._appleid_event = threading.Event()
         self._twofa_event = threading.Event()
         self._p12_event = threading.Event()
@@ -154,6 +192,40 @@ class WebUIState:
         with self._lock:
             self.diag_result = str(text or "")
 
+    def set_wifi_ip(self, ip):
+        """v9.4: luu IP Wi-Fi de trang web fetch toi kich hoat popup
+        quyen Mang cuc bo."""
+        with self._lock:
+            self.wifi_ip = str(ip or "")
+
+    def lan_url(self):
+        """v9.4: dia chi web UI qua IP Wi-Fi (trang fetch toi dia chi
+        nay de iOS hien popup xin quyen Mang cuc bo). Tra '' neu chua
+        biet IP Wi-Fi."""
+        with self._lock:
+            if not self.wifi_ip:
+                return ""
+            return "http://%s:%d/" % (self.wifi_ip, self.port)
+
+    def wait_permission(self, timeout=300):
+        """v9.4: doi user bam "Da cho phep" tren trang web (sau khi bam
+        CHO PHEP o popup Mang cuc bo). Tra True neu user bam, False
+        neu het thoi gian (quyen co the da duoc cap tu truoc)."""
+        with self._lock:
+            self.need_permission = True
+            self._permission_event.clear()
+        ok = self._permission_event.wait(timeout)
+        with self._lock:
+            self.need_permission = False
+        return ok
+
+    def submit_permission(self):
+        # v9.4: an the quyen ngay khi user bam (ke ca khi luong chinh
+        # chua goi wait_permission) + mo khoa cho wait_permission.
+        with self._lock:
+            self.need_permission = False
+            self._permission_event.set()
+
     def status(self):
         """Tra ve cho trang web — KHONG BAO GIO chua mat khau / ma 2FA."""
         with self._lock:
@@ -165,6 +237,7 @@ class WebUIState:
                 "need_ipa": self.need_ipa,
                 "need_pair_confirm": self.need_pair_confirm,
                 "need_continue": self.need_continue,
+                "need_permission": self.need_permission,
                 "done": self.done, "error": self.error,
                 "device_info": self.device_info,
                 "diag": self.diag_result,
@@ -366,6 +439,14 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="note" id="device" style="text-align:center;margin-top:8px"></div>
 </div>
 
+<div class="card" id="permcard">
+<h1 style="font-size:19px">BƯỚC 0 — Cho phép mạng cục bộ</h1>
+<p class="note">SignBoot cần quyền <b>Mạng cục bộ</b> thì iPhone mới ghép nối được. Trang này vừa gửi 1 yêu cầu tới địa chỉ Wi-Fi của máy để iOS hiện popup xin quyền.</p>
+<p class="note" id="permstatus">Đang gửi yêu cầu mạng cục bộ…</p>
+<p class="note"><b>Nếu thấy popup “Cho phép 'a-Shell mini' tìm các thiết bị trên mạng cục bộ?” thì bấm <span style="color:#015C92">CHO PHÉP</span>.</b><br>Nếu không thấy popup: vào <b>Cài đặt &gt; Quyền riêng tư &amp; Bảo mật &gt; Mạng cục bộ &gt; bật a-Shell</b>, rồi quay lại đây bấm nút dưới.</p>
+<button id="permbtn" type="button">Đã cho phép — Bắt đầu ghép nối</button>
+</div>
+
 <div class="card pin" id="pincard">
 <div class="lbl">MÃ PIN GHÉP NỐI</div>
 <div class="num" id="pin">------</div>
@@ -544,6 +625,7 @@ document.getElementById('udidbtn').onclick=function(){
 post('/api/udid',{udid:document.getElementById('udid').value},null,this);};
 document.getElementById('ipabtn').onclick=function(){
 post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
+document.getElementById('permbtn').onclick=function(){post('/api/permission-ok',{},null,this);};
 document.getElementById('pairbtn').onclick=function(){post('/api/pair-confirm',{},null,this);};
 document.getElementById('diagbtn').onclick=function(){document.getElementById('diag').textContent='Đang chạy chẩn đoán…';post('/api/diag',{},null,this);}; // ket qua hien qua tick() 1 giay/lan tu /api/status
 document.getElementById('logbtn').onclick=function(){window.open('/api/pairing-log','_blank');}; // v9.2: tai file pairing.log (log goi tin Pair-Setup, song ca khi tool tat)
@@ -560,6 +642,7 @@ for(var i=0;i<7;i++){spans[i].className=i+1<j.step?'done':(i+1===j.step?'on':'')
 document.getElementById('device').textContent=j.device_info||'';
 if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
 show('pincard',!!j.pin);
+show('permcard',!!j.need_permission);
 show('paircard',!!j.need_pair_confirm);
 show('continuecard',!!j.need_continue);
 show('applecard',!!j.need_appleid);
@@ -574,6 +657,22 @@ if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
 }).catch(function(){});}
 setInterval(tick,1000);tick();
+// v9.4: vua mo trang la fetch ngay toi dia chi Wi-Fi cua may — truy
+// cap mang cuc bo TU TRINH DUYET (WKWebView) la cach iOS hien popup
+// xin quyen Mang cuc bo cho app chu (a-Shell mini), dung nhu siboot
+// chuan bi qua trinh duyet. Loopback (127.0.0.1) thi iOS mien quyen
+// nen khong bao gio hien popup — do la ly do v9.3 khong kich hoat duoc.
+(function(){
+var st=document.getElementById('permstatus');
+fetch('/api/lan-url').then(function(r){return r.json();}).then(function(j){
+if(!j.lan_url){st.textContent='Không xác định được IP Wi-Fi — kiểm tra Wi-Fi rồi tải lại trang.';return;}
+fetch(j.lan_url+'api/ping',{mode:'cors'}).then(function(){
+st.textContent='Đã gửi yêu cầu tới '+j.lan_url+' — nếu thấy popup thì bấm CHO PHÉP, rồi bấm nút “Đã cho phép” ở trên.';
+}).catch(function(){
+st.textContent='Đã gửi yêu cầu mạng cục bộ (trình duyệt báo không tới được '+j.lan_url+' — popup vẫn có thể đã hiện, kiểm tra màn hình rồi bấm CHO PHÉP).';
+});
+}).catch(function(){st.textContent='Không gửi được yêu cầu mạng cục bộ — thử tải lại trang.';});
+})();
 </script></body></html>
 """
 
@@ -627,16 +726,36 @@ class _Handler(BaseHTTPRequestHandler):
                       % (type(e).__name__, e))
             self.close_connection = True
 
-    def _send_json(self, obj, code=200):
+    def _send_json(self, obj, code=200, cors=False):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if cors:
+                # v9.4: /api/ping duoc trang fetch tu dia chi Wi-Fi
+                # (origin khac 127.0.0.1) — phai cho phep CORS thi
+                # trinh duyet moi chap nhan response.
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
         except _DISCONNECT_ERRORS:
             # v9.1: client dong trong luc ghi response — bo qua, server van chay.
+            self.close_connection = True
+
+    def do_OPTIONS(self):
+        # v9.4: preflight CORS cho /api/ping (trang fetch cross-origin
+        # tu 127.0.0.1 sang IP Wi-Fi).
+        try:
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except _DISCONNECT_ERRORS:
             self.close_connection = True
 
     def _send_html(self):
@@ -656,8 +775,9 @@ class _Handler(BaseHTTPRequestHandler):
         file o sb_pairsetup — song ca khi tool tat). Tra file dang
         text/plain kem Content-Disposition attachment de trinh duyet
         tai ve thay vi hien. File chua salt/khoa SRP cua phien ghep
-        noi — chi nam tren may, chi user moi tai duoc (server chi nghe
-        127.0.0.1)."""
+        noi (gia tri cong khai, KHONG co PIN/mat khau) — v9.4: server
+        nghe ca IP Wi-Fi nen file nay tai duoc tu cung Wi-Fi trong luc
+        tool chay; server tat ngay khi tool ket thuc."""
         try:
             from sb_pairsetup import pairing_log_path
             _path = pairing_log_path()
@@ -705,6 +825,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_html()
         elif self.path == "/api/status":
             self._send_json(STATE.status())
+        elif self.path == "/api/lan-url":
+            # v9.4: tra dia chi web UI qua IP Wi-Fi de trang fetch toi
+            # kich hoat popup quyen Mang cuc bo.
+            _lan = STATE.lan_url()
+            self._send_json({"ok": bool(_lan), "lan_url": _lan})
+        elif self.path == "/api/ping":
+            # v9.4: tra loi cho fetch kich hoat quyen Mang cuc bo tu
+            # trang (cross-origin 127.0.0.1 -> IP Wi-Fi, can CORS).
+            self._send_json({"ok": True}, cors=True)
         elif self.path == "/api/pairing-log":
             self._send_pairing_log()
         else:
@@ -748,6 +877,11 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/pair-confirm":
                 STATE.submit_pair_confirm()
                 self._send_json({"ok": True})
+            elif self.path == "/api/permission-ok":
+                # v9.4: user bam "Da cho phep" sau khi bam CHO PHEP o
+                # popup Mang cuc bo — cho luong chinh chay tiep.
+                STATE.submit_permission()
+                self._send_json({"ok": True})
             elif self.path == "/api/diag":
                 # v8.7: chay chan doan handshake+M1+M2 vs mock nghiem
                 # ngat (lazy import de tranh vong tron import).
@@ -785,9 +919,11 @@ def _serve_forever_guarded(server):
 
 
 def start_webui(port=WEBUI_PORT):
-    """Khoi dong server web o thread rieng, chi nghe 127.0.0.1.
-    Thu port 18080, ban thi doi port ke tiep (toi 18089).
-    Tra (server, port, url)."""
+    """Khoi dong server web o thread rieng.
+    v9.4: bind 0.0.0.0 (nghe ca IP Wi-Fi) de trang fetch toi IP Wi-Fi
+    kich hoat duoc popup quyen Mang cuc bo — trang van mo bang
+    http://127.0.0.1:port/ nhu cu. Thu port 18080, ban thi doi port ke
+    tiep (toi 18089). Tra (server, port, url)."""
     global _WEBUI_ACTIVE
     last_err = None
     for p in range(int(port), int(port) + 10):
@@ -799,7 +935,21 @@ def start_webui(port=WEBUI_PORT):
             continue
     else:
         raise OSError("Khong mo duoc cong web UI 18080-18089: %s" % last_err)
-    STATE.url = "http://%s:%d/" % (WEBUI_HOST, p)
+    STATE.port = p
+    STATE.url = "http://127.0.0.1:%d/" % p
+    # v9.4: lay IP Wi-Fi de trang fetch toi kich hoat popup quyen Mang
+    # cuc bo (xem /api/lan-url). Khong co IP thi the quyen van hien
+    # huong dan bat tay trong Cai dat.
+    try:
+        from sb_mdns import detect_wifi_ip
+        _ip = detect_wifi_ip()
+        if _ip:
+            STATE.set_wifi_ip(_ip)
+            _term_log("Web UI: IP Wi-Fi %s — trang se fetch toi %s de kich "
+                      "hoat popup quyen Mang cuc bo" % (_ip, STATE.lan_url()))
+    except Exception as e:
+        _term_log("Web UI: khong lay duoc IP Wi-Fi (%s) — the quyen van "
+                  "hien huong dan bat tay" % e)
     t = threading.Thread(target=_serve_forever_guarded, args=(server,),
                          daemon=True)
     t.start()
@@ -943,13 +1093,41 @@ def _self_test():
         print("sb_webui self-test: GET /api/pairing-log tai duoc file log goi tin (SEND/RECV + hex) OK")
         print("sb_webui self-test: RST dot ngot x3 (doc/ghi/khong gui gi) — "
               "khong traceback, server van phuc vu OK")
+        # v9.4: the xin quyen Mang cuc bo + endpoint kich hoat.
+        # Trang co the "BƯỚC 0 — Cho phép mạng cục bộ" + nut
+        # "Đã cho phép — Bắt đầu ghép nối"; /api/lan-url tra dia chi
+        # Wi-Fi; /api/ping tra ok kem CORS; POST /api/permission-ok
+        # mo khoa cho luong chinh.
+        assert "BƯỚC 0" in html and "Đã cho phép" in html
+        assert "Cho phép mạng cục bộ" in html
+        STATE.set_wifi_ip("192.168.1.4")
+        with urllib.request.urlopen(url + "api/lan-url", timeout=5) as r:
+            _lan = json.loads(r.read().decode("utf-8"))
+        assert _lan["lan_url"] == "http://192.168.1.4:%d/" % port, _lan
+        req = urllib.request.Request(
+            url + "api/ping", headers={"Origin": "http://127.0.0.1:%d" % port})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+            assert r.headers.get("Access-Control-Allow-Origin") == "*", \
+                "api/ping phai co CORS de trang fetch cross-origin duoc"
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["need_permission"] is True
+        req = urllib.request.Request(
+            url + "api/permission-ok", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+        with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["need_permission"] is False
+        print("sb_webui self-test: the quyen Mang cuc bo + /api/lan-url + "
+              "/api/ping (CORS) + /api/permission-ok OK")
         # auto_open: tat ca that bai -> None, khong raise.
         assert auto_open_url(
             url,
             popen=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no")),
             system=lambda c: 1,
             webbrowser_open=lambda u: False) is None
-        print("sb_webui self-test: server 127.0.0.1 + trang tieng Viet + "
+        print("sb_webui self-test: server 0.0.0.0 (mo bang 127.0.0.1) + trang tieng Viet + "
               "PIN + POST Apple ID khong lo mat khau + auto-open fallback OK")
         return 0
     finally:
