@@ -71,8 +71,10 @@ def _recv_exact(sock, n):
 # ---------------------------------------------------------------- StartService
 
 def _start_service(session_sock, session_id, service):
-    """Goi lockdownd StartService tren phien da mo. Tra (port, enable_ssl)."""
-    resp = sb_pairing._send_recv(
+    """Goi lockdownd StartService tren phien da mo. Tra (port, enable_ssl).
+    v3: session_sock la socket lockdownd nen PHAI dung framing big-endian
+    (_lockdown_send_recv), khong dung _send_recv (usbmuxd, little-endian)."""
+    resp = sb_pairing._lockdown_send_recv(
         session_sock,
         {"Request": "StartService", "Service": service,
          "SessionID": session_id, "Label": "signboot"})

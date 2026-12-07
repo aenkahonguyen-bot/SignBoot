@@ -15,14 +15,26 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "2.0.0"
+SIGNBOOT_VERSION = "3.0.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
 # Dia chi iPhone tu nhin thay qua LocalDevVPN (loopback).
-# siboot log cong khai: "reaching this iPhone at 10.7.0.1:49152 (RPPairing)".
+# LocalDevVPN chi phan xa goi tin: noi toi 10.7.0.1:<cong> se toi
+# chinh dich vu do cua iPhone, nhu the tu 1 may khac tren mang.
+#   - 10.7.0.1:49152 = RPPairing (remotepairingd, wire protocol 26, XPC),
+#     KHONG phai lockdownd — gui plist lockdownd vao day bi reset ngay
+#     (loi v2: ConnectionResetError [Errno 54] o QueryType).
+#   - 10.7.0.1:62078 = lockdownd (cong chuan, tra loi QueryType).
+#   - usbmuxd (cong chuan 27015): o tren may tinh thi chay o 127.0.0.1:27015;
+#     tren iPhone khong co usbmuxd chay san, nen v3 thu usbmuxd truoc,
+#     khong duoc thi noi thang lockdownd 10.7.0.1:62078 (xem sb_pairing.py).
 DEVICE_HOST = "10.7.0.1"
-DEVICE_PORT = 49152
+RPPAIRING_PORT = 49152          # chi de ghi nho: KHONG noi vao day
+LOCKDOWN_HOST = "10.7.0.1"
+LOCKDOWN_PORT = 62078           # lockdownd
+USBMUXD_PORT = 27015            # cong chuan cua usbmuxd
+USBMUXD_HOSTS = [("10.7.0.1", USBMUXD_PORT), ("127.0.0.1", USBMUXD_PORT)]
 
 ANISSETTE_SERVERS = [
     "mac-ani.jkcoxson.com",
@@ -30,13 +42,43 @@ ANISSETTE_SERVERS = [
     "new.ani.sidestore.io",
 ]
 
-HOME = os.path.expanduser("~/.signboot")
-os.makedirs(HOME, exist_ok=True)
-
 
 class SignBootError(Exception):
     """Loi co thong bao tieng Viet hien cho user, khong gia vo thanh cong."""
     pass
+
+
+def _resolve_home():
+    """Tim thu muc luu file cua signboot (pairing.plist, P12...).
+    v2 dung ~/.signboot va tao ngay khi import — trong a-Shell, ~ la goc
+    container cua app, iOS khong cho tao thu muc o do nen loi
+    PermissionError truoc ca khi chay. v3: thu ~/.signboot truoc, neu
+    khong tao/ghi duoc thi tu doi sang ~/Documents/.signboot (cho ma
+    a-Shell duoc phep ghi), khong can user export HOME bang tay.
+    Co the ep bang bien moi truong SIGNBOOT_HOME."""
+    override = os.environ.get("SIGNBOOT_HOME")
+    candidates = []
+    if override:
+        candidates.append(os.path.expanduser(override))
+    candidates.append(os.path.expanduser("~/.signboot"))
+    candidates.append(os.path.expanduser("~/Documents/.signboot"))
+    errors = []
+    for path in candidates:
+        try:
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, ".write-test")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return path
+        except Exception as e:
+            errors.append("%s (%s)" % (path, e))
+    raise SignBootError(
+        "Khong tao duoc thu muc luu file signboot. Da thu: %s"
+        % "; ".join(errors))
+
+
+HOME = _resolve_home()
 
 
 def log(msg):

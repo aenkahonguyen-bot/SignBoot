@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 1.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 3.0.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # Chay trong a-Shell / a-Shell mini bang python3 co san (native, co socket).
 #   python3 signboot.py                (chay day du 7 buoc)
 #   python3 signboot.py --check        (chi kiem tra dieu kien)
@@ -30,18 +30,30 @@ import sb_installer
 
 
 def check_localdev():
-    """Kiem tra co noi duoc iPhone qua LocalDevVPN khong (TCP 10.7.0.1:49152)."""
-    import socket
-    from sb_common import DEVICE_HOST, DEVICE_PORT
+    """Kiem tra co noi duoc lockdownd qua LocalDevVPN khong.
+    Mo that 1 ket noi lockdownd (usbmuxd Connect, neu khong duoc thi noi
+    thang 10.7.0.1:62078) roi gui QueryType, xong dong ngay — chi kiem
+    tra, chua Pair. Loi thi in ro duong nao da thu."""
     try:
-        s = socket.create_connection((DEVICE_HOST, DEVICE_PORT), timeout=8)
-        s.close()
-        ok("Noi duoc iPhone qua LocalDevVPN (%s:%d)" % (DEVICE_HOST, DEVICE_PORT))
-        return True
+        sock = sb_pairing.connect_lockdown()
     except Exception as e:
-        warn("Chua noi duoc iPhone qua LocalDevVPN: %s" % e)
+        warn("Chua noi duoc lockdownd qua LocalDevVPN: %s" % e)
         print("  Hay bat LocalDevVPN > Connect, dang dung Wi-Fi, roi chay lai.")
         return False
+    try:
+        resp = sb_pairing._lockdown_send_recv(
+            sock, {"MessageType": "QueryType", "Label": "signboot"})
+        ok("Noi duoc lockdownd qua LocalDevVPN (QueryType: %s)"
+           % (resp.get("Type") or "khong ro"))
+        return True
+    except Exception as e:
+        warn("Noi duoc socket nhung lockdownd khong tra loi QueryType: %s" % e)
+        return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def selftest():

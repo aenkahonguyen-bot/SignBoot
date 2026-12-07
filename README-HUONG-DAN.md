@@ -1,4 +1,4 @@
-# signboot v2 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
+# signboot v3 — tool riêng của SignDev, chỉ để cài SignDev lần đầu
 
 **signboot** là tool do SignDev tự viết (Python thuần, chỉ dùng thư viện chuẩn),
 làm **đúng 1 việc**: cài app **SignDev** (`com.hoang.signdev`) lên chính chiếc
@@ -14,6 +14,33 @@ Anisette v3, GSA SRP-6a (đăng nhập Apple ID), developer portal v1
 `python3` chạy native (có socket thật), còn chương trình WASM trong a-Shell
 thì không có socket — Python là đường ngắn nhất và bạn đọc/sửa được code
 ngay trên máy.
+
+## Có gì mới trong v3 (sửa lỗi v2 gặp trên máy thật)
+
+- **Sửa lỗi ghép nối (Pair) — lỗi chính của v2:** v2 nối thẳng vào
+  `10.7.0.1:49152` rồi gửi `QueryType` của lockdownd, nhưng cổng 49152 là
+  **RPPairing**, không hiểu plist lockdownd, nên iOS reset kết nối ngay
+  (`ConnectionResetError [Errno 54]`). v3 mở lockdownd đúng cách:
+  thử **usbmuxd Connect** (`DeviceID` 0 rồi 1, `PortNumber` là
+  `htons(62078)`) để mở ống tới lockdownd; nếu trên iPhone không có
+  usbmuxd thì **nối thẳng lockdownd `10.7.0.1:62078`** qua LocalDevVPN.
+  Ngoài ra v3 sửa cả **framing**: gói tin lockdownd dùng độ dài
+  **big-endian 4 byte**, còn usbmuxd dùng little-endian — v2 dùng
+  little-endian cho cả hai nên lockdownd cũng không đọc được.
+- **Không cần export HOME bằng tay nữa:** v2 tạo `~/.signboot` ngay khi
+  chạy và lỗi `PermissionError` trong a-Shell (vì `~` là gốc container
+  của app). v3 tự thử `~/.signboot` trước, không ghi được thì tự đổi
+  sang `~/Documents/.signboot`. Cứ gõ `python3 signboot.py` là chạy.
+- **Bước [1/7] kiểm tra thật:** không còn chỉ thử nối TCP vào 49152,
+  mà mở hẳn kết nối lockdownd rồi gửi `QueryType` xem có trả lời không.
+
+> Lưu ý thật: v3 vẫn **chưa test end-to-end trên iPhone thật**. Nếu
+> `QueryType` trên cổng 62078 vẫn bị reset, nghĩa là lockdownd trên
+> iOS 27 đòi phiên RPPairing pair-verify + đường hầm TLS tới RSD trước
+> (luồng mà siboot/AltLoad dùng), chứ không chấp nhận `QueryType`
+> trần nữa. Trường hợp đó signboot sẽ **báo lỗi thật kèm đường nào
+> đã thử**, không giả vờ thành công — hãy chụp màn hình đoạn log
+> gửi lại để sửa tiếp (đó sẽ là v4).
 
 ## Cần gì trước khi chạy
 
@@ -34,13 +61,15 @@ ngay trên máy.
    (lệnh nằm trong file `install.sh` của repo này — copy từ GitHub).
    Lệnh này tải code Python của signboot về `~/.signboot/` rồi chạy luôn.
 3. signboot hỏi từng bước:
-   - **[1/7]** Kiểm tra LocalDevVPN — phải nối được iPhone ở `10.7.0.1:49152`.
+   - **[1/7]** Kiểm tra LocalDevVPN — phải mở được lockdownd ở
+     `10.7.0.1:62078` (thử usbmuxd Connect trước, không được thì nối
+     thẳng qua LocalDevVPN) và nhận được trả lời `QueryType`.
    - **[2/7] Ghép nối (Pair):** signboot hiện hướng dẫn — mở
      **Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển**,
      kéo xuống cuối, bấm **Pair with signboot**, nhập mật khẩu máy + mã 6 số.
      Xong quay lại a-Shell bấm Enter. Sau đó **bật Chế độ nhà phát triển**,
      máy khởi động lại, bấm xác nhận. Lần sau không cần ghép lại
-     (file đã lưu ở `~/.signboot/pairing.plist`).
+     (file đã lưu ở `pairing.plist` trong thư mục HOME của signboot).
    - **[3/7]** Lấy Anisette (tự động, thử lần lượt các server Mac-based).
    - **[4/7]** Nhập **email + mật khẩu Apple ID phụ**, rồi **mã 2FA 6 số**
      (gửi về thiết bị tin cậy / SMS).
@@ -57,8 +86,8 @@ ngay trên máy.
    Từ sau đó SignDev tự gia hạn trong tab Apple ID, không cần signboot nữa.
 
 Chạy lại sau này chỉ cần gõ trong a-Shell: `signboot`
-Kiểm tra nhanh: `python3 ~/.signboot/signboot.py --check`
-Tự test phần offline: `python3 ~/.signboot/signboot.py --selftest`
+Kiểm tra nhanh: `python3 signboot.py --check` (trong thư mục signboot-v3)
+Tự test phần offline: `python3 signboot.py --selftest`
 
 ## Giới hạn thật — đọc trước khi chạy
 
@@ -109,4 +138,4 @@ SignBoot/
 Tạo repo mới tên `SignBoot`, up toàn bộ file trong thư mục này lên,
 tạo file `.github/workflows/build-signboot.yml` bằng file workflow riêng,
 Commit + Push, vào Actions bấm Run workflow. Workflow sẽ kiểm tra cú pháp,
-tạo `SHA256SUMS` và `signboot-v2.zip` trong Artifacts.
+tạo `SHA256SUMS` và `signboot-v3.zip` trong Artifacts.
