@@ -1,3 +1,15 @@
+# signboot 8.3 — sửa 2 lỗi handshake còn lại sau v8.2 (requestIdentifier + sequenceNumber)
+
+## Có gì mới trong v8.3 (2026-12-07) — kiểm tra lại sau khi v8.2 VẪN KẸT
+
+- **Bằng chứng trên iPhone thật (IMG_6096, chạy v8.2):** mDNS đã OK (query 15, trả lời 15), "Pair with signboot" hiện trong Cài đặt, nhập mật khẩu máy xong cứ xoay mãi, không tới ô nhập mã PIN; quay về a-Shell thì PiP tự ngắt. Log web lúc 14:48: đã chờ 87/600 giây, kết nối đã thấy: 2, bước xa nhất: M1.
+- **Lỗi #1 — requestIdentifier (nghi ngờ chính):** theo RemoteXPC, `requestIdentifier` nằm ở MỨC ENVELOPE (anh em với `"message"`), không nằm trong `plain._0`. v8.2 chỉ tìm trong `plain._0` nên luôn trả `forRequestIdentifier: 0` — máy có thể bỏ qua phản hồi handshake nên không bao giờ gửi M1. v8.3 đọc requestIdentifier ở mức envelope trước, rồi mới tới plain._0, và ghi log rõ số đó lấy từ đâu.
+- **Lỗi #2 — sequenceNumber không đếm lại từ 0:** bộ đếm lấy theo `id(conn)` và không bao giờ xóa — Python có thể tái dùng id của socket cũ cho socket mới, làm phản hồi handshake của kết nối thứ 2 bắt đầu từ seq=1 thay vì 0, máy bỏ qua luôn. v8.3 xóa bộ đếm ở đầu mỗi phiên và sau khi đóng kết nối, ghi log "sequenceNumber đếm lại từ 0 cho kết nối mới".
+- **Log RAW frame:** mỗi frame nhận được giờ ghi cả hex 200 byte đầu + chữ in được + các trường mức envelope (`originatedBy`, `sequenceNumber`, `requestIdentifier`) — lần tới chụp log sẽ thấy máy gửi đúng hình dạng nào.
+- **PiP tự ngắt khi quay về a-Shell:** không có code nào tắt PiP — đó là hành vi của iOS, không sửa được bằng code. Bù lại trang web giờ hiện MÃ PIN TO bất cứ lúc nào có PIN (trước đây chỉ hiện ở bước 2), kèm dòng nhắc "Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây".
+- **Giữ nguyên:** mọi sửa chữa v8.2 (envelope originatedBy/seq, pairingData dạng dict, udid="", K tối thiểu, mDNS join multicast để nghe), giao diện web, chờ 600 giây, thử lại khi kết nối rác/im lặng.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline; nếu chạy v8.3 mà vẫn lỗi, gửi ảnh log có dòng `Pair-Setup: nhan envelope ... raw dau (hex)` + `requestIdentifier cua may = ...` để sửa tiếp.
+
 # signboot 8.2 — sửa lỗi khung handshake Pair-Setup (envelope + pairingData + K + mDNS nghe)
 
 ## Có gì mới trong v8.2 (2026-12-07) — nghiên cứu sâu BariStore docs/pairing.md §6 + jkcoxson RPPairing spec

@@ -1,4 +1,21 @@
-# sb_pairsetup.py — signboot v8.2: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8.3: Pair-Setup HOST MODE, 100% code cua SignDev.
+#
+# v8.3 (2026-12-07) — kiem tra lai handshake sau khi v8.2 VAN KET
+#   (IMG_6096, chay v8.2): mDNS OK (query 15, tra loi 15), "Pair with
+#   signboot" hien, nhap mat khau may xong xoay mai, khong toi o nhap
+#   PIN, PiP tu ngat khi quay ve a-Shell; log: 2 ket noi, dung o M1.
+#   2 loi con lai, ca 2 deu lam may bo qua phan hoi handshake:
+#   (1) requestIdentifier nam o MUC ENVELOPE (anh em voi "message"),
+#       khong nam trong plain._0 — v8.2 chi tim trong plain._0 nen
+#       luon echo forRequestIdentifier=0; (2) bo dem sequenceNumber
+#       lay theo id(conn) khong bao gio xoa — Python tai dung id cua
+#       socket cu cho socket moi, lam phan hoi handshake cua ket noi
+#       thu 2 bat dau tu seq=1 thay vi 0. Ca 2 da sua + ghi log RAW
+#       frame (hex 200 byte dau) de lan toi biet may gui gi.
+#   PiP tu ngat khi quay ve a-Shell la hanh vi cua iOS (khong co code
+#   nao tat PiP), khong sua duoc bang code — bu lai trang web gio hien
+#   ma PIN TO bat cu luc nao co PIN (khong chi o buoc 2), de doc duoc
+#   ngay ca khi PiP tat.
 #
 # v8.2 (2026-12-07) — sua loi khung handshake theo BariStore docs/pairing.md
 #   muc 6 + jkcoxson RPPairing spec (chi doc de hieu, KHONG copy code):
@@ -198,15 +215,24 @@ def _recv_envelope(conn, timeout=MSG_TIMEOUT):
             "RPPairing that, du lieu dau: %s" % (hdr[:9], hdr[:300]))
     (n,) = struct.unpack(">H", hdr[9:11])
     raw = _exact(conn, n, timeout, "than JSON (%d byte)" % n)
-    log("Pair-Setup: nhan envelope %d byte (magic OK, BE16 len=%d)"
-        % (11 + n, n))
+    # v8.3: ghi RAW frame (hex + chu in duoc, 200 byte dau) + cac truong
+    # o muc envelope — de lan toi biet may gui dung hinh dang nao, co
+    # requestIdentifier o muc envelope khong, sequenceNumber cua may la
+    # bao nhieu. Khong bao gio ghi PIN (frame nay khong co PIN).
+    _hex = raw[:200].hex()
+    _txt = "".join(chr(c) if 32 <= c < 127 else "." for c in raw[:200])
+    log("Pair-Setup: nhan envelope %d byte (magic OK, BE16 len=%d) — "
+        "raw dau (hex): %s — (chu): %s" % (11 + n, n, _hex, _txt))
     try:
         obj = json.loads(raw.decode())
     except Exception:
         raise SignBootError("Pair-Setup: may tra ve JSON khong doc duoc: %s"
                             % raw[:300])
     if isinstance(obj, dict):
-        log("Pair-Setup: envelope co khoa: %s" % ", ".join(obj.keys()))
+        log("Pair-Setup: envelope co khoa: %s | originatedBy=%r, "
+            "sequenceNumber=%r, requestIdentifier (muc envelope)=%r"
+            % (", ".join(obj.keys()), obj.get("originatedBy"),
+               obj.get("sequenceNumber"), obj.get("requestIdentifier")))
     return obj
 
 
@@ -317,6 +343,10 @@ def _recv_pairing_tlv(conn, timeout=MSG_TIMEOUT):
 
 
 def _recv_plain(conn, timeout=MSG_TIMEOUT):
+    """Nhan 1 tin plain. Tra (payload, envelope) — v8.3: phai tra ca
+    envelope vi requestIdentifier nam o MUC ENVELOPE (anh em voi
+    "message"), khong nam trong plain._0; v8.2 chi tra payload nen
+    _request_identifier khong bao gio thay no va luon echo 0."""
     msg = _recv_envelope(conn, timeout)
     try:
         payload = msg["message"]["plain"]["_0"]
@@ -325,7 +355,7 @@ def _recv_plain(conn, timeout=MSG_TIMEOUT):
                             % str(msg)[:300])
     if isinstance(payload, dict):
         log("Pair-Setup: nhan tin plain (khoa: %s)" % ", ".join(payload.keys()))
-    return payload
+    return payload, msg
 
 
 def _expect_state(tlv, want, step):
@@ -337,18 +367,26 @@ def _expect_state(tlv, want, step):
                             % (step, want, got, str(tlv)[:300]))
 
 
-def _request_identifier(req):
+def _request_identifier(req, envelope=None):
     """Tim requestIdentifier trong request handshake cua may (neu co)
-    de echo lai o forRequestIdentifier. v8 gui cung 0 — may co the bo
-    qua phan hoi neu id khong khop. Tim o 3 cho co the: ngang hang
-    "request", trong "request", trong "request._0". Khong co thi tra 0."""
-    if not isinstance(req, dict):
-        return 0
-    for cand in (req.get("requestIdentifier"),
-                 req.get("request", {}).get("requestIdentifier")
-                 if isinstance(req.get("request"), dict) else None,
-                 req.get("request", {}).get("_0", {}).get("requestIdentifier")
-                 if isinstance(req.get("request"), dict) else None):
+    de echo lai o forRequestIdentifier. v8.2 chi tim trong plain._0 —
+    SAI cho: theo RemoteXPC (rplayhub REMOTEPAIRING-PROTOCOL.md),
+    requestIdentifier nam o MUC ENVELOPE (anh em voi "message"),
+    vi du {"message": {...}, "requestIdentifier": 42, "originatedBy":
+    "device", "sequenceNumber": 5}. v8.2 luon tra 0 nen may co the bo
+    qua phan hoi handshake — dung hien tuong IMG_6096 (2 ket noi, dung
+    o M1). Thu tu tim: muc envelope truoc, roi plain._0, roi
+    request/request._0. Khong co thi tra 0."""
+    cands = []
+    if isinstance(envelope, dict):
+        cands.append(envelope.get("requestIdentifier"))
+    if isinstance(req, dict):
+        cands.append(req.get("requestIdentifier"))
+        if isinstance(req.get("request"), dict):
+            cands.append(req["request"].get("requestIdentifier"))
+            if isinstance(req["request"].get("_0"), dict):
+                cands.append(req["request"]["_0"].get("requestIdentifier"))
+    for cand in cands:
         if isinstance(cand, int):
             return cand
     return 0
@@ -359,7 +397,7 @@ def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
     host_info: (identifier, name, model, udid). Tra requestIdentifier
     da echo (de log)."""
     identifier, name, model, udid = host_info
-    req = _recv_plain(conn, timeout)
+    req, envelope = _recv_plain(conn, timeout)
     try:
         hs = req["request"]["_0"]["handshake"]["_0"]
     except Exception:
@@ -373,7 +411,14 @@ def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
         raise SignBootError("Pair-Setup handshake: may doi Pair-Verify — "
                             "may nay co the da ghep noi roi, hay xoa file "
                             "rppairing.json roi chay lai Pair-Setup")
-    req_id = _request_identifier(req)
+    # v8.3: requestIdentifier lay o MUC ENVELOPE truoc (xem
+    # _request_identifier) — v8.2 chi tim trong plain._0 nen luon echo 0.
+    req_id = _request_identifier(req, envelope)
+    log("Pair-Setup handshake: requestIdentifier cua may = %s "
+        "(muc envelope=%r, trong plain._0=%r) — se echo lai so nay"
+        % (req_id,
+           envelope.get("requestIdentifier") if isinstance(envelope, dict) else None,
+           req.get("requestIdentifier") if isinstance(req, dict) else None))
     peer_info = {"udid": udid, "deviceKVSIncludesSensitiveInfo": False,
                  "identifier": identifier, "name": name, "model": model}
     _send_plain(conn, {"response": {"forRequestIdentifier": req_id, "_1": {
@@ -445,6 +490,14 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
     host_seed = ctx["host_seed"]
     host_pub = ctx["host_pub"]
     salt, v, b, B = ctx["salt"], ctx["v"], ctx["b"], ctx["B"]
+    # v8.3: sequenceNumber PHAI dem lai tu 0 o MOI ket noi moi. Bo dem
+    # _SEQ_COUNTERS lay theo id(conn) — Python co the tai dung id cua
+    # socket cu da dong cho socket moi, lam phan hoi handshake cua ket
+    # noi thu 2 bat dau tu seq=1 thay vi 0, may bo qua luon. Xoa o day
+    # va o finally (sau khi dong) de id co tai dung cung dem lai tu 0.
+    _SEQ_COUNTERS.pop(id(conn), None)
+    log("Pair-Setup: sequenceNumber dem lai tu 0 cho ket noi moi %s:%d"
+        % (addr[0], addr[1]))
 
     def _mark(step):
         if stats is not None:
@@ -549,7 +602,7 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v8.2"}
+                   "source": "signboot-pair-setup-host-v8.3"}
         if save:
             save_rppairing_file(pairing)
             ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
@@ -576,6 +629,9 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
             stats["last_error"] = repr(e)[:200]
         return None
     finally:
+        # v8.3: xoa bo dem sequenceNumber cua ket noi nay de id socket
+        # co tai dung o ket noi sau cung dem lai tu 0.
+        _SEQ_COUNTERS.pop(id(conn), None)
         try:
             conn.close()
         except Exception:
@@ -641,7 +697,7 @@ def run_pair_setup_host(timeout=TOTAL_TIMEOUT):
     ctx = _make_session_ctx(pin)
     identifier = ctx["identifier"]
     alt_irk = ctx["alt_irk"]
-    log("Pair-Setup host mode v8.1 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
+    log("Pair-Setup host mode v8.3 — minh tao PIN + identity moi, KHONG dung file cua ai ca")
     print("\n  >>> MA PIN GHEP NOI (6 so): %s" % pin)
     # v8: day PIN len trang web (trang web ve PIN to len canvas PiP),
     # khong can quay ve a-Shell doc ma nua.
@@ -776,7 +832,7 @@ def _self_test():
     t = threading.Thread(target=_server)
     t.start()
     _send_envelope(s1, {"message": {"plain": {"_0": hs_req}}})
-    resp = _recv_plain(s1)
+    resp, _env = _recv_plain(s1)
     assert resp["response"]["_1"]["handshake"]["_0"]["wireProtocolVersion"] == 26
     assert resp["response"]["_1"]["handshake"]["_0"]["deviceOptions"]["allowsPairSetup"] is True
     m2 = tlv_decode(_recv_pairing_tlv(s1))
@@ -819,11 +875,23 @@ def _self_test():
         # -> M5 -> M6, dung SRP client that voi PIN 123456.
         c = socket.create_connection(("127.0.0.1", port), timeout=10)
         try:
+            # v8.3 (a): gui request handshake DUNG hinh dang may that —
+            # requestIdentifier o MUC ENVELOPE (=42, anh em voi
+            # "message"), khong nam trong plain._0; frame chia lam 2
+            # doan TCP (header + nua dau, nghi 0.2s, nua sau) — host
+            # phai doc du ca 2 doan roi echo dung 42, seq=0.
             hs_req = {"request": {"_0": {"handshake": {"_0": {
                 "hostOptions": {"attemptPairVerify": False},
-                "wireProtocolVersion": 26}}}},
-                "requestIdentifier": 7}
-            _send_envelope(c, {"message": {"plain": {"_0": hs_req}}})
+                "wireProtocolVersion": 26}}}}}
+            hs_env = {"message": {"plain": {"_0": hs_req}},
+                      "originatedBy": "device", "sequenceNumber": 5,
+                      "requestIdentifier": 42}
+            hs_data = json.dumps(hs_env).encode()
+            hs_frame = MAGIC + struct.pack(">H", len(hs_data)) + hs_data
+            half = len(hs_frame) // 2
+            c.sendall(hs_frame[:half])
+            _time.sleep(0.2)
+            c.sendall(hs_frame[half:])
             # v8.2 (a): mock NGHIEM — phan hoi handshake PHAI co
             # originatedBy="device" + sequenceNumber=0, neu khong thi
             # khong gui M1 (giong may that bo qua phan hoi sai dinh dang).
@@ -831,8 +899,8 @@ def _self_test():
             assert raw_resp.get("originatedBy") == "device", raw_resp
             assert raw_resp.get("sequenceNumber") == 0, raw_resp
             resp = raw_resp["message"]["plain"]["_0"]
-            assert resp["response"]["forRequestIdentifier"] == 7, \
-                "host phai echo requestIdentifier (nhan %r)" % resp["response"].get("forRequestIdentifier")
+            assert resp["response"]["forRequestIdentifier"] == 42, \
+                "host phai echo requestIdentifier o muc envelope (nhan %r)" % resp["response"].get("forRequestIdentifier")
             assert resp["response"]["_1"]["handshake"]["_0"]["wireProtocolVersion"] == 26
             assert resp["response"]["_1"]["handshake"]["_0"]["deviceOptions"]["allowsPairSetup"] is True
             # v8.2 (b): M1 dang EVENT dung chuan {"_0": {"data": b64,
@@ -922,7 +990,49 @@ def _self_test():
     assert time.time() - t0 < 10, "het thoi gian 1 tin phai nhanh, khong treo"
     assert "2 giay" in (stats.get("last_error") or ""), stats
     s4.close()
-    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) OK")
+    # v8.3 (b) — test AM: mock NGHIEM phan biet duoc loi cu. Host GIA
+    # (broken) tra phan hoi handshake KHONG co originatedBy/
+    # sequenceNumber; mock doc xong PHAI KHONG gui M1 (giong may that bo
+    # qua phan hoi sai dinh dang) — neu mock van gui M1 thi test nay
+    # khong phan biet duoc loi, phai sua mock.
+    _b1, _b2 = socket.socketpair()
+    _broke = {"m1_seen": False}
+    def _broken_host():
+        try:
+            _req = _recv_envelope(_b2)
+            assert _req["message"]["plain"]["_0"]["request"]["_0"]["handshake"]
+            bad = {"message": {"plain": {"_0": {"response": {
+                "forRequestIdentifier": 42, "_1": {"handshake": {"_0": {
+                    "wireProtocolVersion": 26}}}}}}}}
+            data = json.dumps(bad).encode()
+            _b2.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+            _b2.settimeout(2)
+            try:
+                _recv_envelope(_b2, timeout=2)
+                _broke["m1_seen"] = True
+            except Exception:
+                pass  # het thoi gian / dong — dung la mock khong gui M1
+        except Exception as e:
+            _broke["err"] = e
+    _bt = threading.Thread(target=_broken_host, daemon=True)
+    _bt.start()
+    _send_envelope(_b1, {"message": {"plain": {"_0": {
+        "request": {"_0": {"handshake": {"_0": {
+            "hostOptions": {"attemptPairVerify": False},
+            "wireProtocolVersion": 26}}}}}}},
+        "originatedBy": "device", "sequenceNumber": 0,
+        "requestIdentifier": 42})
+    _raw = _recv_envelope(_b1)
+    assert _raw.get("originatedBy") != "device" or \
+        _raw.get("sequenceNumber") is None, \
+        "phan hoi gia phai thieu originatedBy/seq, neu khong test am vo nghia"
+    # Mock NGHIEM: thay thieu 2 truong thi KHONG gui M1, dong luon.
+    _b1.close()
+    _bt.join(timeout=5)
+    assert not _broke.get("m1_seen"), "mock van gui M1 du phan hoi thieu originatedBy/seq — test am that bai"
+    assert "err" not in _broke, _broke.get("err")
+    _b2.close()
+    print("sb_pairsetup self-test: SRP server/client + Ed25519/ChaCha (cryptography) + handshake/M1-M2 socket ao + v8.2 (envelope originatedBy/seq + pairingData dict kind/startNewSession + K toi thieu + M1-M6 tron qua TCP that + ket noi rac/im lang) + v8.3 (requestIdentifier muc envelope + frame chia 2 doan + sequenceNumber dem lai tu 0 + raw frame log + mock nghiem test am) OK")
     return 0
 
 

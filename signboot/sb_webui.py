@@ -325,7 +325,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="card pin" id="pincard">
 <div class="lbl">MÃ PIN GHÉP NỐI</div>
 <div class="num" id="pin">------</div>
-<div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi</div>
+<div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
 <video id="v" muted loop playsinline autoplay></video><br>
 <button id="pip" type="button">Bật Picture-in-Picture</button>
@@ -443,7 +443,7 @@ var spans=stepsEl.children;
 for(var i=0;i<7;i++){spans[i].className=i+1<j.step?'done':(i+1===j.step?'on':'');}
 document.getElementById('device').textContent=j.device_info||'';
 if(j.pin&&j.pin!==PIN){PIN=j.pin;document.getElementById('pin').textContent=PIN;}
-show('pincard',j.step===2&&!!j.pin);
+show('pincard',!!j.pin);
 show('paircard',!!j.need_pair_confirm);
 show('continuecard',!!j.need_continue);
 show('applecard',!!j.need_appleid);
