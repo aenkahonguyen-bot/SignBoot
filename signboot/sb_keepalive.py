@@ -49,6 +49,7 @@ Nut PiP phai bam bang tay 1 lan (iOS bat buoc) — sau do ma PIN hien
 luon tren cua so PiP noi tren man hinh.</p>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
 <video id="v" muted loop playsinline autoplay></video><br>
+<audio id="sil" loop></audio>
 <p id="msg"></p>
 <script>
 var PIN = "__PIN__";  // Python chen ma PIN 6 so vao day truoc khi ghi file.
@@ -90,6 +91,22 @@ v.addEventListener('pause', function(){ setTimeout(keepPlaying, 100); });
 document.addEventListener('visibilitychange', function(){ keepPlaying(); });
 setInterval(function(){ if (document.pictureInPictureElement) { keepPlaying(); } }, 1000);
 document.getElementById('pip').onclick = function(){
+  // v8.9 (BariStore muc 9): am thanh im lang DUNG CHUAN la phan tu
+  // <audio> lap file WAV im lang 1 giay (8kHz, 16-bit mono, toan so 0)
+  // — WebAudio AudioContext co the khong giu duoc phien am thanh nen
+  // cua a-Shell, <audio> moi chac chan mo duoc che do audio o nen.
+  // Tao WAV ngay trong JS (khong can file rieng), bat trong gesture.
+  try {
+    var _sr = 8000, _n = _sr, _buf = new ArrayBuffer(44 + _n * 2), _dv = new DataView(_buf);
+    function _ws(_o, _s){ for (var _i = 0; _i < _s.length; _i++){ _dv.setUint8(_o + _i, _s.charCodeAt(_i)); } }
+    _ws(0, 'RIFF'); _dv.setUint32(4, 36 + _n * 2, true); _ws(8, 'WAVE'); _ws(12, 'fmt ');
+    _dv.setUint32(16, 16, true); _dv.setUint16(20, 1, true); _dv.setUint16(22, 1, true);
+    _dv.setUint32(24, _sr, true); _dv.setUint32(28, _sr * 2, true); _dv.setUint16(32, 2, true);
+    _dv.setUint16(34, 16, true); _ws(36, 'data'); _dv.setUint32(40, _n * 2, true);
+    var _au = document.getElementById('sil');
+    _au.src = URL.createObjectURL(new Blob([_buf], {type: 'audio/wav'}));
+    _au.loop = true; _au.play();
+  } catch(e){}
   // v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
   // lai se mo fullscreen tren iPhone. Ca 2 phai goi NGAY trong gesture
   // bam nut (khong await truoc).
@@ -267,6 +284,10 @@ class KeepAlive:
         self._stop = threading.Event()
         self._thread = None
         self.restarts = 0
+        # v8.9: gap watchdog lon nhat tu dau lan chay — de dong trang thai
+        # 30 giay hien cho user (lan toi chup anh la biet a-Shell co bi
+        # tam dung khong, khong can mo log tren).
+        self.max_gap = 0.0
 
     def _alive(self):
         try:
@@ -291,6 +312,8 @@ class KeepAlive:
                 gap = now - last
                 last = now
                 checks += 1
+                if gap > self.max_gap:
+                    self.max_gap = gap
                 if gap > 3.5:
                     # v8.2: watchdog bi tre — bang chung a-Shell bi tam dung.
                     warn("keepalive: watchdog bi tre %.1f giay (dang le %.1f giay) — "

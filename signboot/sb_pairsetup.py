@@ -1,4 +1,4 @@
-# sb_pairsetup.py — signboot v8.8: Pair-Setup HOST MODE, 100% code cua SignDev.
+# sb_pairsetup.py — signboot v8.9: Pair-Setup HOST MODE, 100% code cua SignDev.
 #
 # v8.8 (2026-12-07) — LAM THEO CACH SIBOOT (nghien cuu lai tu dau den
 #   cuoi theo BariStore docs/pairing.md + siboot ashell README):
@@ -29,6 +29,38 @@
 #   (mock iPhone nghiem ngat sb_mockdevice chay full M1-M6 + PIN-o-M1
 #   + --diag). Duong prefix 128-bit ngau nhien cho web UI cua siboot
 #   CHUA lam (chi lien quan bao mat, khong anh huong stall M1).
+#
+# v8.9 (2026-12-07) — KIEM TRA GIA THUYET, KHONG DOAN THEM TRUONG:
+#   Chan doan mock DAT 24/24 ma may that van ket o M1 qua v8.1-v8.8.
+#   Ket luan kiem tra bang log that + doc code:
+#   - SAI dinh dang handshake (originatedBy/seq/forRequestIdentifier/
+#     pairingData/K/SRP) -> BAC BO: diag 24/24 + handshake hoan tat
+#     tren may that, mock nghiem ngat kiem tra tung truong.
+#   - Nhom SRP sai (2048 thay vi 3072) -> BAC BO cho stall M1: M1 toi
+#     truoc SRP; da sua o v8.7, khong lien quan.
+#   - Cong SRV/A record/TXT/authTag sai -> BAC BO: may NOI DUOC toi
+#     listener (log thay ket noi tu 192.168.1.4).
+#   - attemptPairVerify=true -> BAC BO o lan chay v8.7 (17:17): khong
+#     thay dong dung chay, van cho M1.
+#   - a-Shell bi tam dung -> VAN CO THE: chua bao gio thay dong "watchdog
+#     bi tre" hay "thoi gian xu ly handshake" trong anh user gui (chi
+#     gui duoi log); v8.9 dua 2 so nay len DONG TRANG THAI 30 giay de
+#     lan toi chup la biet ngay.
+#   - May doi echo correlationIdentifier trong phan hoi handshake ->
+#     CHUA THU TO HOP NAY: v8.4 echo CHUOI vao forRequestIdentifier,
+#     v8.6 bo han truong; v8.9 gui forRequestIdentifier=0 SO NGUYEN +
+#     correlationIdentifier echo {"value": ...} (RemoteXPC ghep phan
+#     hoi bang correlationIdentifier).
+#   - M1 chi cho 10 giay (v8.5) trong khi user phai nhap mat khau may
+#     (passcode) truoc khi may gui M1 -> VAN CO THE: v8.9 cho M1 toi
+#     120 giay (thread-per-connection nen khong chan listener).
+#   - Am thanh im lang bang WebAudio (khong phai <audio>) -> LECH VOI
+#     CACH CHUNG MINH cua BariStore muc 9: v8.9 them phan tu <audio>
+#     lap file WAV im lang 1 giay (8kHz, 16-bit mono) tao ngay trong JS.
+#   - Giua handshake va M1 host KHONG gui them frame nao (BariStore muc
+#     6: M1 do may gui ngay sau phan hoi handshake, cung ket noi) — neu
+#     may dong thi la do phan hoi bi bo hoac a-Shell tre; v8.9 gui phan
+#     hoi TRUOC, ghi log day du SAU.
 #
 # v8.7 (2026-12-07) — SUA LOI CHUYEN SAU (khong doan tung truong nua):
 #   Dao lai TOAN BO luong Pair-Setup host tu cac tai lieu cong khai
@@ -261,6 +293,12 @@ MSG_TIMEOUT = 30
 # noi that ke tiep phai xep hang trong backlog trong luc do. M3/M5 van
 # dung MSG_TIMEOUT (doi user nhap PIN co the lau).
 FIRST_FRAME_TIMEOUT = 10
+# v8.9 — M1 CO THE TOI CHAM: user phai nhap mat khau may (passcode) sau
+# khi bam Pair, truoc khi may gui M1; 10 giay o v8.5 co the giet ket noi
+# khi user nhap cham. Voi thread-per-connection (v8.7) thi cho M1 lau
+# khong chan listener nua, nen M1 cho toi 120 giay. Handshake van 10 giay
+# (may gui ngay khi noi toi).
+M1_TIMEOUT = 120
 USERNAME = "Pair-Setup"
 MAGIC = b"RPPairing"
 HOST_WIRE_VERSION = 26
@@ -640,10 +678,16 @@ def _request_identifier(req, envelope=None):
     return None, "khong tim thay"
 
 
-def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
+def _handshake(conn, host_info, timeout=MSG_TIMEOUT, stats=None):
     """Handshake host mode: may gui request, host tra response.
     host_info: (identifier, name, model, udid). Tra requestIdentifier
-    da echo (de log)."""
+    da echo (de log).
+    v8.9 — THU TU GUI TRUOC, GHI LOG SAU: phan hoi handshake duoc gui
+    ngay khi tinh xong, cac dong log day du (TOAN BO request/response,
+    thoi gian xu ly) ghi SAU — de khong co bat ky do tre nao giua luc
+    nhan request va luc gui response (may chi cho vai giay roi dong
+    truoc M1). stats (neu co): ghi hs_ms + attempt_pv de dong trang
+    thai 30 giay hien cho user lan toi."""
     identifier, name, model, udid = host_info
     req, envelope = _recv_plain(conn, timeout)
     try:
@@ -656,38 +700,36 @@ def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
     # nhu v8.4-v8.6 chi tao stall dung nhu tren may that (handshake OK
     # nhung khong bao gio M1). Chay lai = identity + ten host moi.
     host_opts = hs.get("hostOptions", {}) or {}
-    log("Pair-Setup handshake: may hoi wireProtocolVersion=%s, "
-        "hostOptions=%s, correlationIdentifier=%r"
-        % (hs.get("wireProtocolVersion"), str(host_opts)[:200],
-           hs.get("correlationIdentifier")))
+    if stats is not None:
+        stats["attempt_pv"] = bool(host_opts.get("attemptPairVerify"))
     if host_opts.get("attemptPairVerify"):
         raise _PairVerifyAsked(
             "May dat attemptPairVerify=true — may nay DA ghep noi voi "
             "identity nay roi (hoac mac dinh muon pair-verify); host "
             "pairable khong lam pair-verify duoc. Hay chay lai de tao "
             "identity + ten host moi")
-    # v8.6 — GHI LOG TOAN BO request cua may (JSON gon, 1 dong) truoc khi
-    # tra loi: lan truoc chi ghi hostOptions + correlationIdentifier, nen
-    # attemptPairVerify va cac truong khac cua may chua bao gio duoc thay
-    # day du. (v8.7: neu request mang attemptPairVerify=true thi ham da
-    # dung o tren roi — khong toi duoc day.)
     _t_hs_recv = time.time()
-    log("Pair-Setup handshake: TOAN BO request cua may (JSON gon): %s"
-        % json.dumps(envelope, separators=(",", ":"))[:1500])
-    # v8.6: correlationIdentifier CHI DE GHI LOG — KHONG echo vao phan
-    # hoi nua (xem dau file). forRequestIdentifier PHAI la so nguyen 0
-    # (BariStore muc 6, da chay that); echo chuoi "NhWoMU" (v8.4/v8.5)
-    # va them truong correlationIdentifier vao response la 2 cho sai
-    # duy nhat so voi ban mau — may co the bo qua phan hoi vi 1 trong 2.
     req_id, req_id_from = _request_identifier(req, envelope)
-    log("Pair-Setup handshake: identifier cua may = %r (lay tu %s) — "
-        "CHI GHI LOG, KHONG echo (v8.6 tra ve dang BariStore)"
-        % (req_id, req_id_from))
     peer_info = {"udid": udid, "deviceKVSIncludesSensitiveInfo": False,
                  "identifier": identifier, "name": name, "model": model}
-    # v8.6: phan hoi DUNG DANG BariStore muc 6 — forRequestIdentifier=0
-    # (so nguyen), KHONG co truong correlationIdentifier.
-    resp = {"forRequestIdentifier": 0,
+    # v8.9 — echo correlationIdentifier (TO HOP CHUA BAO GIO THU):
+    #   v8.4: forRequestIdentifier=CHUOI "NhWoMU" + correlationIdentifier
+    #         -> that bai (may bo qua).
+    #   v8.6: forRequestIdentifier=0 SO NGUYEN + KHONG correlationIdentifier
+    #         -> that bai (may VAN dong truoc M1).
+    #   v8.9: forRequestIdentifier=0 SO NGUYEN + correlationIdentifier echo
+    #         {"value": <gia tri may gui>} — RemoteXPC ghep phan hoi voi
+    #         request bang correlationIdentifier; phan hoi khong mang no
+    #         co the bi may bo nhu khong phai tra loi cho request vua gui.
+    #   Neu req_id la so nguyen (requestIdentifier o muc envelope) thi
+    #   echo so do vao forRequestIdentifier, khong them truong phu.
+    if isinstance(req_id, str):
+        resp_id, resp_corr = 0, {"value": req_id}
+    elif isinstance(req_id, int):
+        resp_id, resp_corr = req_id, None
+    else:
+        resp_id, resp_corr = 0, None
+    resp = {"forRequestIdentifier": resp_id,
             "_1": {
         "handshake": {"_0": {
             "wireProtocolVersion": HOST_WIRE_VERSION,
@@ -698,19 +740,35 @@ def _handshake(conn, host_info, timeout=MSG_TIMEOUT):
                               "allowsUpgradeOfLockdownPairings": False,
                               "allowsSharingSensitiveInfo": False},
             "peerDeviceInfo": peer_info}}}}
-    log("Pair-Setup handshake: TOAN BO response se gui (JSON gon, chua "
-        "co originatedBy/sequenceNumber — _send_envelope them vao): %s"
-        % json.dumps({"message": {"plain": {"_0": {"response": resp}}}},
-                   separators=(",", ":")))
+    if resp_corr is not None:
+        resp["correlationIdentifier"] = resp_corr
+    # v8.9: GUI PHAN HOI TRUOC, ghi log day du SAU (xem docstring).
     _send_plain(conn, {"response": resp})
     _t_hs_sent = time.time()
+    if stats is not None:
+        stats["hs_ms"] = (_t_hs_sent - _t_hs_recv) * 1000.0
+    log("Pair-Setup handshake: may hoi wireProtocolVersion=%s, "
+        "hostOptions=%s, correlationIdentifier=%r"
+        % (hs.get("wireProtocolVersion"), str(host_opts)[:200],
+           hs.get("correlationIdentifier")))
+    log("Pair-Setup handshake: TOAN BO request cua may (JSON gon): %s"
+        % json.dumps(envelope, separators=(",", ":"))[:1500])
+    log("Pair-Setup handshake: identifier cua may = %r (lay tu %s) — "
+        "v8.9 echo lai vao response (forRequestIdentifier=%r, "
+        "correlationIdentifier=%r)"
+        % (req_id, req_id_from, resp_id, resp_corr))
+    log("Pair-Setup handshake: TOAN BO response da gui (JSON gon, da co "
+        "originatedBy/sequenceNumber): %s"
+        % json.dumps({"message": {"plain": {"_0": {"response": resp}}},
+                       "originatedBy": "device", "sequenceNumber": 0},
+                   separators=(",", ":")))
     log("Pair-Setup handshake: thoi gian xu ly handshake: nhan request "
         "-> gui response %.0f ms (neu >2000 ms thi a-Shell co the bi tam "
         "dung giua chung, may chi cho vai giay roi dong truoc M1)"
         % ((_t_hs_sent - _t_hs_recv) * 1000.0))
-    ok("Handshake xong (wireProtocolVersion %d, forRequestIdentifier=0 "
-       "dang BariStore) — may bat dau Pair-Setup"
-       % HOST_WIRE_VERSION)
+    ok("Handshake xong (wireProtocolVersion %d, forRequestIdentifier=%r "
+       "dang v8.9) — may bat dau Pair-Setup"
+       % (HOST_WIRE_VERSION, resp_id))
     return req_id
 
 
@@ -849,11 +907,16 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
         # handshake ngay khi noi; cho 30s tren ket noi chet chi lam ket
         # noi that sau phai xep hang trong backlog).
         _handshake(conn, (identifier, HOST_NAME, HOST_MODEL, ""),
-                   timeout=min(msg_timeout, FIRST_FRAME_TIMEOUT))
+                   timeout=min(msg_timeout, FIRST_FRAME_TIMEOUT), stats=stats)
         got_any = True
         # M1: may gui Method=0, State=1 (pairingData event HOAC plain).
+        # v8.9: cho M1 toi M1_TIMEOUT (120 giay), KHONG phai 10 giay nhu
+        # v8.5 — user phai nhap mat khau may (passcode) sau khi bam Pair
+        # truoc khi may gui M1; nhap cham qua 10 giay la host tu dong
+        # ket noi, may khong gui duoc M1 nua va xoay mai. Voi
+        # thread-per-connection thi cho lau khong chan listener.
         _mark("M1 (doi may gui Method=0, State=1)")
-        m1 = tlv_decode(_recv_pairing_tlv(conn, min(msg_timeout, FIRST_FRAME_TIMEOUT)))
+        m1 = tlv_decode(_recv_pairing_tlv(conn, max(msg_timeout, M1_TIMEOUT)))
         _expect_state(m1, 0x01, "M1")
         ok("Pair-Setup M1 nhan duoc (Method=%s, State=1)"
            % m1.get(TLV_METHOD, b"?").hex())
@@ -947,7 +1010,7 @@ def _try_session(conn, addr, ctx, stats=None, msg_timeout=MSG_TIMEOUT,
                    "ed_private_pem_b64": None,
                    "alt_irk_b64": base64.b64encode(alt_irk).decode(),
                    "psk_b64": None, "shared_secret_b64": None,
-                   "source": "signboot-pair-setup-host-v8.7"}
+                   "source": "signboot-pair-setup-host-v8.9"}
         if save:
             save_rppairing_file(pairing)
             ok("Pair-Setup xong — file ghep noi da luu vao rppairing.json (100% do signboot tao, mode 0600)")
@@ -1072,14 +1135,26 @@ def _wait_for_session(srv, ctx, deadline, adv=None, keepalive=None,
                        stats.get("probes", 0),
                        stats.get("last_step"), stats.get("last_error") or "khong co"))
             if time.time() >= next_status:
+                # v8.9: dong trang thai 30 giay hien luon cac so chan doan
+                # quyet dinh (de anh chup lan toi la biet ngay): thoi gian
+                # xu ly handshake (ms), attemptPairVerify, gap watchdog
+                # lon nhat (tam dung a-Shell) — khong can mo log tren nua.
+                _gap = -1.0
+                try:
+                    _gap = float(getattr(keepalive, "max_gap", -1.0))
+                except Exception:
+                    _gap = -1.0
                 log("Dang cho... da cho %.0f giay / toi da %d giay — "
                     "ket noi da thay: %d (tham do 0 byte: %d), buoc xa nhat: %s, query mDNS: %d, "
-                    "tra loi da gui: %d"
+                    "tra loi da gui: %d | handshake xu ly: %s ms, attemptPairVerify: %s, "
+                    "watchdog gap max: %.1f giay"
                     % (time.time() - wait_started, TOTAL_TIMEOUT,
                        stats["connections"], stats.get("probes", 0),
                        stats.get("last_step"),
                        adv.queries_received if adv else -1,
-                       adv.responses_sent if adv else -1))
+                       adv.responses_sent if adv else -1,
+                       ("%.0f" % stats["hs_ms"]) if stats.get("hs_ms") is not None else "?",
+                       stats.get("attempt_pv", "?"), _gap))
                 next_status = time.time() + 30.0
             continue
         _ACCEPT_TIME[id(conn)] = time.time()
@@ -1308,9 +1383,17 @@ def _self_test():
                 "originatedBy": "host", "sequenceNumber": 0}
         _send_envelope(_a1, _env)
         _resp, _e = _recv_plain(_a1)
-        assert _resp["response"]["forRequestIdentifier"] == 0, _resp["response"]
-        assert isinstance(_resp["response"]["forRequestIdentifier"], int), _resp["response"]
-        assert "correlationIdentifier" not in _resp["response"], _resp["response"]
+        # v8.9: to hop chua bao gio thu — forRequestIdentifier=0 SO NGUYEN
+        # + correlationIdentifier echo {"value": ...} khi may gui corr
+        # dang chuoi; khi may gui requestIdentifier dang SO o muc envelope
+        # thi echo so do vao forRequestIdentifier, khong them truong phu.
+        if _id_where == "envelope":
+            assert _resp["response"]["forRequestIdentifier"] == _id_val, _resp["response"]
+            assert "correlationIdentifier" not in _resp["response"], _resp["response"]
+        else:
+            assert _resp["response"]["forRequestIdentifier"] == 0, _resp["response"]
+            assert isinstance(_resp["response"]["forRequestIdentifier"], int), _resp["response"]
+            assert _resp["response"].get("correlationIdentifier") == {"value": _id_val}, _resp["response"]
         _th.join(timeout=5)
         assert not _got, _got
         _a1.close(); _a2.close()
@@ -1358,14 +1441,15 @@ def _self_test():
         # -> M5 -> M6, dung SRP client that voi PIN 123456.
         c = socket.create_connection(("127.0.0.1", port), timeout=10)
         try:
-            # v8.6 (a): gui request handshake DUNG hinh dang may that
+            # v8.9: gui request handshake DUNG hinh dang may that
             # TRONG LOG IMG_6101 (15:14:34) — originatedBy "host", seq 0,
             # correlationIdentifier {"value": "nVnsUG"} NAM TRONG
             # handshake._0, KHONG co requestIdentifier o muc envelope;
-            # frame chia lam 2 doan TCP. Host PHAI tra ve DANG BARISTORE:
-            # forRequestIdentifier == 0 (so nguyen), KHONG co truong
-            # correlationIdentifier — neu echo chuoi "nVnsUG" nhu v8.5
-            # thi mock (nhu may that) khong gui M1.
+            # frame chia lam 2 doan TCP. Host PHAI tra ve TO HOP v8.9:
+            # forRequestIdentifier == 0 (so nguyen) + correlationIdentifier
+            # echo {"value": "nVnsUG"} — to hop chua bao gio thu truoc
+            # day (v8.4 echo chuoi vao forRequestIdentifier, v8.6 bo han
+            # correlationIdentifier, ca 2 deu that bai tren may that).
             hs_req = {"request": {"_0": {"handshake": {"_0": {
                 "correlationIdentifier": {"value": "nVnsUG"},
                 "hostOptions": {"attemptPairVerify": False},
@@ -1378,23 +1462,23 @@ def _self_test():
             c.sendall(hs_frame[:half])
             _time.sleep(0.2)
             c.sendall(hs_frame[half:])
-            # v8.6 — mock NGHIEM THEO BARISTORE: phan hoi handshake
-            # PHAI khop tung truong dang mau, neu khong thi KHONG gui
-            # M1 (giong may that bo qua phan hoi sai). Kiem tra:
-            # originatedBy="device", seq=0, forRequestIdentifier == 0
-            # (SO NGUYEN, khong phai chuoi), KHONG co truong
-            # correlationIdentifier trong response, _1/_0, wire 26,
-            # deviceOptions day du, peerDeviceInfo dung dang.
+            # v8.9 — mock NGHIEM THEO TO HOP MOI: phan hoi handshake
+            # PHAI khop tung truong: originatedBy="device", seq=0,
+            # forRequestIdentifier == 0 (SO NGUYEN, khong phai chuoi) +
+            # correlationIdentifier echo {"value": "nVnsUG"} (to hop chua
+            # bao gio thu; v8.6 bo han truong nay cung that bai tren may
+            # that), _1/_0, wire 26, deviceOptions day du, peerDeviceInfo
+            # dung dang. Neu khong thi KHONG gui M1.
             raw_resp = _recv_envelope(c)
             assert raw_resp.get("originatedBy") == "device", raw_resp
             assert raw_resp.get("sequenceNumber") == 0, raw_resp
             resp = raw_resp["message"]["plain"]["_0"]
             _r = resp["response"]
             assert _r["forRequestIdentifier"] == 0, \
-                "host phai gui forRequestIdentifier=0 (so nguyen, dang BariStore), nhan %r" % _r.get("forRequestIdentifier")
+                "host phai gui forRequestIdentifier=0 (so nguyen), nhan %r" % _r.get("forRequestIdentifier")
             assert isinstance(_r["forRequestIdentifier"], int), _r
-            assert "correlationIdentifier" not in _r, \
-                "response KHONG duoc co truong correlationIdentifier (dang BariStore khong co), nhan %r" % _r.get("correlationIdentifier")
+            assert _r.get("correlationIdentifier") == {"value": "nVnsUG"}, \
+                "response PHAI echo correlationIdentifier {'value': 'nVnsUG'} (v8.9), nhan %r" % _r.get("correlationIdentifier")
             assert _r["_1"]["handshake"]["_0"]["wireProtocolVersion"] == 26
             assert _r["_1"]["handshake"]["_0"]["minimumSupportedWireProtocolVersion"] == 8
             assert _r["_1"]["handshake"]["_0"]["deviceOptions"]["allowsPairSetup"] is True

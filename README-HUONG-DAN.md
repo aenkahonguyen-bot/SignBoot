@@ -1,3 +1,19 @@
+# signboot 8.9 — kiểm tra giả thuyết: vì sao sửa cả chục lần vẫn kẹt ở M1
+
+## Có gì mới trong v8.9 (2026-12-07) — chẩn đoán ĐẠT 24/24 mà máy thật vẫn kẹt ở M1 qua v8.1–v8.8
+
+- **Kiểm tra giả thuyết bằng log thật + đọc code (không đoán thêm trường):**
+  - Sai định dạng handshake / SRP / TXT / authTag → **BÁC BỎ**: chẩn đoán mock ĐẠT 24/24, handshake hoàn tất trên máy thật, mock nghiêm ngặt kiểm tra từng trường; nhóm SRP sai cũng đã sửa ở v8.7 và M1 tới trước SRP nên không liên quan.
+  - Cổng SRV / A record sai → **BÁC BỎ**: máy NỐI ĐƯỢC tới listener (log thấy kết nối từ 192.168.1.4).
+  - `attemptPairVerify=true` → **BÁC BỎ** ở lần chạy v8.7 (17:17): không thấy dòng dừng chạy, vẫn chờ M1.
+  - a-Shell bị tạm dừng → **VẪN CÓ THỂ**: chưa bao giờ thấy dòng "watchdog bị trễ" hay "thời gian xử lý handshake" trong ảnh log (chỉ gửi đuôi log); v8.9 đưa 2 số này lên **dòng trạng thái 30 giây** để lần tới chụp là biết ngay.
+  - Máy đòi echo `correlationIdentifier` trong phản hồi handshake → **TỔ HỢP CHƯA BAO GIỜ THỬ**: v8.4 echo CHUỖI vào `forRequestIdentifier`, v8.6 bỏ hẳn trường — cả 2 đều thất bại. v8.9 gửi `forRequestIdentifier=0` (SỐ NGUYÊN) + `correlationIdentifier` echo `{"value": ...}` (RemoteXPC ghép phản hồi với request bằng correlationIdentifier).
+  - M1 chỉ chờ 10 giây (v8.5) trong khi user phải nhập mật khẩu máy (passcode) trước khi máy gửi M1 → **VẪN CÓ THỂ**: v8.9 cho M1 tới **120 giây** (thread-per-connection nên chờ lâu không chặn listener).
+  - Âm thanh im lặng bằng WebAudio (không phải `<audio>`) → **LỆCH VỚI CÁCH CHỨNG MINH** của BariStore §9: v8.9 thêm phần tử `<audio>` lặp file WAV im lặng 1 giây (8kHz, 16-bit mono, tạo ngay trong JS), bật trong lần bấm nút PiP.
+  - Giữa handshake và M1 host KHÔNG gửi thêm frame nào (BariStore §6: M1 do máy gửi ngay sau phản hồi handshake, cùng kết nối) — nếu máy đóng thì là do phản hồi bị bỏ hoặc a-Shell trễ; v8.9 **gửi phản hồi TRƯỚC, ghi log đầy đủ SAU**.
+- **Mock nghiêm ngặt cập nhật:** chỉ gửi M1 khi phản hồi handshake có đủ `forRequestIdentifier=0` số nguyên + `correlationIdentifier` echo; thêm test âm v8.6 (không echo → không M1) và test (6): kết nối #1 handshake xong đóng trước M1, kết nối #2 handshake xong chờ 15 giây (nhập passcode) mới gửi M1 — host phải sống sót và tới được M2.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock nghiêm ngặt 6/6 + `--diag` 24/24). **Nói thật:** nếu v8.9 vẫn kẹt ở M1, dòng trạng thái 30 giây giờ hiện luôn `handshake xử lý: X ms, attemptPairVerify: ..., watchdog gap max: Y giây` — chụp dòng đó gửi là biết chắc là do tạm dừng hay do phản hồi bị bỏ. Nếu gap max lớn (>3.5 giây) thì a-Shell bị iOS tạm dừng dù đã PiP + âm thanh im lặng, và không có code Python nào trong a-Shell sửa được bước đó.
+
 # signboot 8.8 — làm theo CÁCH SIBOOT từ đầu đến cuối (nghiên cứu lại toàn bộ)
 
 ## Có gì mới trong v8.8 (2026-12-07) — chẩn đoán ĐẠT 24/24 mà máy thật vẫn kẹt ở M1, nên nghiên cứu lại cách siboot làm rồi làm theo

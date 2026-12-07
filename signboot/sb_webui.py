@@ -340,6 +340,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="hint">Mở Cài đặt &gt; Chế độ nhà phát triển &gt; bấm “Pair with signboot”<br>rồi nhập mã trên khi máy hỏi<br><b>Nếu cửa sổ PiP tự tắt khi quay về a-Shell thì đọc mã ngay tại đây — mã này vẫn đúng.</b></div>
 <canvas id="c" width="320" height="180" style="display:none"></canvas>
 <video id="v" muted loop playsinline autoplay style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video><br>
+<audio id="sil" loop></audio>
 <button id="pip" type="button">Bật Picture-in-Picture</button>
 <p class="hint" id="pipmsg">Bấm nút này 1 lần để cửa sổ PiP hiện mã PIN nổi trên Cài đặt.</p>
 </div>
@@ -447,8 +448,24 @@ var buf=actx.createBuffer(1,len,actx.sampleRate);
 var g=actx.createGain();g.gain.value=0.0001;g.connect(actx.destination);
 var src=actx.createBufferSource();src.buffer=buf;src.loop=true;src.connect(g);src.start();
 return true;}catch(e){return false;}}
+function startSilentWav(){
+// v8.9 (BariStore muc 9): am thanh im lang DUNG CHUAN la phan tu <audio>
+// lap file WAV im lang 1 giay (8kHz, 16-bit mono, toan so 0) — WebAudio
+// AudioContext co the khong giu duoc phien am thanh nen cua a-Shell,
+// <audio> moi chac chan mo duoc che do audio o nen. Tao WAV ngay trong
+// JS (khong can file rieng), bat trong gesture bam nut PiP.
+try{
+var sr=8000,n=sr,buf=new ArrayBuffer(44+n*2),dv=new DataView(buf);
+function ws(o,s){for(var i=0;i<s.length;i++){dv.setUint8(o+i,s.charCodeAt(i));}}
+ws(0,'RIFF');dv.setUint32(4,36+n*2,true);ws(8,'WAVE');ws(12,'fmt ');
+dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);
+dv.setUint32(24,sr,true);dv.setUint32(28,sr*2,true);dv.setUint16(32,2,true);
+dv.setUint16(34,16,true);ws(36,'data');dv.setUint32(40,n*2,true);
+var a=document.getElementById('sil');a.src=URL.createObjectURL(new Blob([buf],{type:'audio/wav'}));a.loop=true;a.play();return true;
+}catch(e){return false;}}
 document.getElementById('pip').onclick=function(){
 var au=startSilentAudio();
+var au2=startSilentWav();
 // v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
 // lai se mo fullscreen tren iPhone. Ca 2 phai goi NGAY trong gesture
 // bam nut (khong await truoc), neu van mo fullscreen thi xin lai PiP
@@ -462,7 +479,7 @@ try{if(v.requestPictureInPicture){v.requestPictureInPicture();}}catch(e2){}}}
 _enterPip();keepPlaying();
 v.addEventListener('webkitpresentationmodechanged',function(){
 try{if(v.webkitPresentationMode==='fullscreen'){_enterPip();}}catch(e){}});
-document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+(au?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');};
+document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+((au||au2)?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');};
 function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
 function post(path,data,msgEl,btn){
 if(btn){btn.disabled=true;}

@@ -173,15 +173,22 @@ class StrictMockDevice:
         except Exception:
             self._v(False, "handshake: khong co message.plain._0.response")
             return False
-        _chk(set(resp.keys()) == {"forRequestIdentifier", "_1"},
-             "handshake: response chi co 2 khoa forRequestIdentifier/_1 "
-             "(nhan %s)" % sorted(resp.keys()))
+        _chk(set(resp.keys()) == {"forRequestIdentifier", "_1",
+                                  "correlationIdentifier"},
+             "handshake: response co 3 khoa forRequestIdentifier/_1/"
+             "correlationIdentifier (nhan %s)" % sorted(resp.keys()))
         _chk(type(resp.get("forRequestIdentifier")) is int
              and resp.get("forRequestIdentifier") == 0,
              "handshake: forRequestIdentifier == 0 (SO NGUYEN, nhan %r)"
              % resp.get("forRequestIdentifier"))
-        _chk("correlationIdentifier" not in resp,
-             "handshake: response KHONG co correlationIdentifier")
+        # v8.9 — to hop chua bao gio thu: forRequestIdentifier=0 SO NGUYEN
+        # + correlationIdentifier echo {"value": <corr may gui>}. RemoteXPC
+        # ghep phan hoi voi request bang correlationIdentifier; v8.6 bo han
+        # truong nay cung that bai tren may that nhu v8.4 (echo chuoi vao
+        # forRequestIdentifier). Mock chi gui M1 khi ca 2 deu dung.
+        _chk(resp.get("correlationIdentifier") == {"value": self._corr},
+             "handshake: correlationIdentifier echo == {'value': %r} "
+             "(nhan %r)" % (self._corr, resp.get("correlationIdentifier")))
         try:
             hs0 = resp["_1"]["handshake"]["_0"]
         except Exception:
@@ -609,6 +616,44 @@ def _self_test():
     h1.close()
     print("PASS: test am host sai dang v8.5 — mock tu choi, khong gui M1 OK")
 
+    # (2b) Test am v8.9: host dang v8.6 (forRequestIdentifier=0 SO NGUYEN,
+    # KHONG co correlationIdentifier) — mock KHONG gui M1 (RemoteXPC
+    # ghep phan hoi bang correlationIdentifier; v8.6 that bai tren may
+    # that dung dang nay).
+    h1b, m1bs = socket.socketpair()
+    bad_mock_b = StrictMockDevice(m1bs, "IDENT-XB", bytes(16))
+    bad_b = {"m1_seen": False}
+
+    def _bad_host_b():
+        try:
+            req = _recv_envelope(h1b)
+            assert req["message"]["plain"]["_0"]["request"]["_0"]["handshake"]
+            resp = {"message": {"plain": {"_0": {"response": {
+                "forRequestIdentifier": 0,
+                "_1": {"handshake": {"_0": {
+                    "wireProtocolVersion": 26}}}}}}},
+                "originatedBy": "device", "sequenceNumber": 0}
+            data = json.dumps(resp).encode()
+            h1b.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+            h1b.settimeout(2)
+            try:
+                _recv_envelope(h1b, timeout=2)
+                bad_b["m1_seen"] = True
+            except Exception:
+                pass
+        except Exception as e:
+            bad_b["err"] = e
+
+    btb = threading.Thread(target=_bad_host_b, daemon=True)
+    btb.start()
+    assert bad_mock_b.run_handshake_m1_m2() is False, "mock phai tu choi dang v8.6 (khong echo corr)"
+    assert not bad_mock_b.m1_sent, "mock KHONG duoc gui M1 khi thieu echo correlationIdentifier"
+    btb.join(timeout=5)
+    assert not bad_b.get("m1_seen"), "host gia thay M1 — test am vo nghia"
+    assert "err" not in bad_b, bad_b.get("err")
+    h1b.close()
+    print("PASS: test am host dang v8.6 (khong echo correlationIdentifier) — mock tu choi, khong gui M1 OK")
+
     # (3) Test am: host cham 6 giay moi tra handshake — mock dong truoc
     # M1 (qua han 5 giay), ghi verdict "qua 5 giay".
     h2, m2s = socket.socketpair()
@@ -664,7 +709,67 @@ def _self_test():
     assert ctx5["pin"] is not None and ctx5["pin"] != "123456", ctx5["pin"]
     assert default_pin_reader() == ctx5["pin"], "PIN hien phai == PIN host tao o M1"
     print("PASS: PIN-o-M1 that (host tu tao PIN o M1, mock doc tu web/pin.json, full M1-M6) OK")
-    print("sb_mockdevice self-test: 5/5 passed")
+
+    # (6) v8.9 — mau may that: ket noi #1 handshake xong roi DONG TRUOC
+    # M1, ket noi #2 handshake xong, user nhap mat khau may 15 giay moi
+    # gui M1 — host PHAI song sot va toi duoc M2 (M1_TIMEOUT 120 giay,
+    # khong phai 10 giay nhu v8.5). Chay qua _wait_for_session that.
+    from sb_pairsetup import _wait_for_session as _wfs
+    from sb_webui import STATE as _STATE6
+    _STATE6.pin = "------"
+    ctx6 = _make_session_ctx(None)
+    srv6 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv6.bind(("127.0.0.1", 0))
+    srv6.listen(8)
+    port6 = srv6.getsockname()[1]
+    stats6 = {"connections": 0, "last_step": "cho ket noi",
+              "last_error": "", "probes": 0}
+    host6 = {}
+
+    def _host6():
+        try:
+            host6["res"] = _wfs(srv6, ctx6, time.time() + 60,
+                                msg_timeout=30, stats=stats6, save=False,
+                                port=port6)
+        except Exception as e:
+            host6["err"] = e
+
+    t6 = threading.Thread(target=_host6, daemon=True)
+    t6.start()
+    # Ket noi #1: handshake xong roi dong ngay, khong gui M1.
+    c1 = socket.create_connection(("127.0.0.1", port6), timeout=5)
+    mock6a = StrictMockDevice(c1, ctx6["identifier"], ctx6["alt_irk"])
+    mock6a.send_handshake()
+    assert mock6a.recv_validate_handshake(), "ket noi #1: handshake phai dat"
+    c1.close()
+    time.sleep(0.5)
+    # Ket noi #2: handshake xong, cho 15 giay (nhap passcode), roi M1-M6.
+    c2 = socket.create_connection(("127.0.0.1", port6), timeout=5)
+    mock6 = StrictMockDevice(c2, ctx6["identifier"], ctx6["alt_irk"])
+    mock6.send_handshake()
+    assert mock6.recv_validate_handshake(), "ket noi #2: handshake phai dat"
+    time.sleep(15)
+    mock6.send_m1()
+    assert mock6.recv_validate_m2() is not None, "M1 cham 15 giay: host phai tra M2"
+    pin6 = None
+    for _ in range(20):
+        pin6 = default_pin_reader()
+        if pin6 and pin6 != "------":
+            break
+        pin6 = None
+        time.sleep(0.1)
+    assert pin6, "doc duoc PIN sau M2"
+    mock6.send_m3(pin6)
+    assert mock6.recv_validate_m4(), "M4 phai dat"
+    mock6.send_m5()
+    assert mock6.recv_validate_m6(), "M6 phai dat"
+    t6.join(timeout=30)
+    assert isinstance(host6.get("res"), dict), host6
+    assert host6["res"]["identifier"] == ctx6["identifier"], host6
+    srv6.close()
+    print("PASS: ket noi #1 dong truoc M1 + ket noi #2 M1 cham 15 giay — host toi duoc M2, full M1-M6 OK")
+    print("sb_mockdevice self-test: 6/6 passed")
     return 0
 
 
