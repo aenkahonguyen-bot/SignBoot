@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-SIGNBOOT_VERSION = "9.8.0"
+SIGNBOOT_VERSION = "9.9.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -46,6 +46,14 @@ ANISSETTE_SERVERS = [
 
 class SignBootError(Exception):
     """Loi co thong bao tieng Viet hien cho user, khong gia vo thanh cong."""
+    pass
+
+
+class PairingDiagnosisError(SignBootError):
+    """v9.9 — Loi Pair-Verify / Pair-Setup da duoc chan doan RO nguyen
+    nhan (vd "LocalDevVPN chua bat" hay "Pair-Setup that bai 2 lan").
+    Caller (sb_pairing.connect_lockdown) KHONG duoc ghi de thong bao
+    nay bang checklist 4 diem chung chung nua — hien dung no cho user."""
     pass
 
 

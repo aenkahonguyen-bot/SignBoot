@@ -1062,7 +1062,8 @@ def _self_test():
     2 test am (host sai dang v8.5, host dang echo v8.9) + test cham
     M1 tren cung ket noi (v9.0) + v9.8: tron luong Pair-Setup ->
     Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
-    QueryType (15) + M5 candidate thu 2 / chu ky sai (16)."""
+    QueryType (15) + M5 candidate thu 2 / chu ky sai (16) + v9.9:
+    stale-pairing tu khoi phuc (17) + VPN tat bao ro, khong xoa file (18)."""
     from sb_pairsetup import _make_session_ctx, _try_session
 
     # (1) Full M1-M6: PIN doc tu noi user thay (web STATE.pin) — chung
@@ -1842,7 +1843,316 @@ def _self_test():
         _sbps16.PAIRING_FILE = _old16
         _sbrp16.PAIRING_FILE = _old16
 
-    print("sb_mockdevice self-test: 16/16 passed")
+    # (17) v9.9 — STALE PAIRING (loi that IMG_6138): may da huy ghep noi
+    # nhung rppairing.json cu van con -> Pair-Verify bi dong ket noi
+    # (Broken pipe) -> tool TU DONG sao luu + xoa file cu, quay lai
+    # Pair-Setup (PIN moi + PiP lai), ghep moi -> Pair-Verify moi ->
+    # createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType,
+    # KHONG can user xoa file hay chay lai tool.
+    import tempfile as _tf17
+    import sb_pairing as _sbp17
+    import sb_pairsetup as _sbps17
+    import sb_rppairing as _sbrp17
+    _tmp17 = _tf17.mkdtemp(prefix="signboot-v99-stale-")
+    _old_pf17 = _sbrp17.PAIRING_FILE
+    _old_host17 = _sbrp17.RPPAIRING_HOST
+    _old_find17 = _sbrp17.find_rppairing_port
+    _old_ctx17 = _sbps17._make_session_ctx
+    _old_adv17 = _sbps17.MDNSAdvertiser
+    _ka17 = None
+    _old_ka17 = None
+    try:
+        import sb_keepalive as _ka17
+        _old_ka17 = _ka17.KeepAlive
+    except Exception:
+        _ka17 = None
+    try:
+        from sb_webui import STATE as _STATE17
+        _STATE17.pin = "------"
+        _sbrp17.PAIRING_FILE = os.path.join(_tmp17, "rppairing.json")
+        _sbps17.PAIRING_FILE = os.path.join(_tmp17, "rppairing.json")
+        _sbrp17.RPPAIRING_HOST = "127.0.0.1"
+        # --- Giai doan A: ghep that 1 lan de co file ghep noi hop le.
+        ctx17a = _make_session_ctx("123456")
+        h17a, m17as = socket.socketpair()
+        mock17a = StrictMockDevice(m17as, ctx17a["identifier"], ctx17a["alt_irk"])
+        stats17a = {"connections": 0, "last_step": "cho ket noi",
+                    "last_error": "", "probes": 0}
+        host17a = {}
+
+        def _host17a():
+            host17a["res"] = _try_session(
+                h17a, ("127.0.0.1", 0), ctx17a, stats=stats17a,
+                msg_timeout=10, save=True)
+
+        t17a = threading.Thread(target=_host17a, daemon=True)
+        t17a.start()
+        assert mock17a.run_full("123456"), [t2 for p, t2 in mock17a.verdicts if not p]
+        t17a.join(timeout=15)
+        assert isinstance(host17a.get("res"), dict), host17a
+        _pf17 = os.path.join(_tmp17, "rppairing.json")
+        assert os.path.exists(_pf17), "giai doan A: rppairing.json phai duoc luu"
+        with open(_pf17) as _f17a:
+            _old_pairing17 = json.load(_f17a)
+        assert _old_pairing17.get("device_ed_public_b64"), "file cu phai co khoa may"
+        assert mock17a.dev_seed is not None and mock17a.dev_pub is not None
+        # --- Giai doan B: mock may DA HUY GHEP NOI — nhan handshake roi
+        # RST-dong ket noi ngay (host gui M1 se gap Broken pipe, dung loi
+        # that IMG_6138). Chi mo 1 ket noi.
+        _stale_srv17 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _stale_srv17.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _stale_srv17.bind(("127.0.0.1", 0))
+        _stale_srv17.listen(1)
+        _stale_srv17.settimeout(30)
+        _stale_port17 = _stale_srv17.getsockname()[1]
+
+        def _stale17():
+            try:
+                _c17, _a17 = _stale_srv17.accept()
+                try:
+                    _c17.settimeout(10)
+                    _hdr17 = b""
+                    while len(_hdr17) < 11:
+                        _chunk17 = _c17.recv(11 - len(_hdr17))
+                        if not _chunk17:
+                            return
+                        _hdr17 += _chunk17
+                    _n17 = struct.unpack(">H", _hdr17[9:11])[0]
+                    _body17 = b""
+                    while len(_body17) < _n17:
+                        _chunk17 = _c17.recv(_n17 - len(_body17))
+                        if not _chunk17:
+                            return
+                        _body17 += _chunk17
+                    _rep17 = json.dumps({"message": {"plain": {"_0": {"response": {"_0": {"hostOptions": {"wireProtocolVersion": 19}}}}}}}).encode()
+                    _c17.sendall(MAGIC + struct.pack(">H", len(_rep17)) + _rep17)
+                finally:
+                    try:
+                        _c17.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                        struct.pack("ii", 1, 0))
+                    except Exception:
+                        pass
+                    _c17.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=_stale17, daemon=True).start()
+        # --- Giai doan C: mock iPhone cho lan Pair-Setup MOI (chay sau
+        # khi tool tu quay lai buoc 2/7). run_pair_setup_host mo listener
+        # cong ngau nhien + quang ba mDNS — test moc cong qua lop gia
+        # MDNSAdvertiser (chi ghi lai cong, khong quang ba that) va moc
+        # ctx de biet truoc identifier/alt_irk.
+        _ps_port17 = [None]
+        _fresh17 = {"port": None}
+
+        class _DummyAdv17:
+            def __init__(self, instance, host_name, port, txt=None, host_ip=None):
+                _ps_port17[0] = port
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        class _DummyKeepAlive17:
+            def __init__(self, *a, **k):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        ctx17b = _old_ctx17(None)
+        _sbps17._make_session_ctx = lambda pin=None: ctx17b
+        _sbps17.MDNSAdvertiser = _DummyAdv17
+        if _ka17 is not None:
+            _ka17.KeepAlive = _DummyKeepAlive17
+        _pair_setup_mock17 = {}
+
+        def _mock_pair_setup17():
+            try:
+                for _ in range(300):
+                    if _ps_port17[0]:
+                        break
+                    time.sleep(0.1)
+                assert _ps_port17[0], "run_pair_setup_host phai mo listener (mock thay cong qua MDNSAdvertiser)"
+                _c = socket.create_connection(("127.0.0.1", _ps_port17[0]), timeout=10)
+                _m = StrictMockDevice(_c, ctx17b["identifier"], ctx17b["alt_irk"])
+                _m.send_handshake()
+                assert _m.recv_validate_handshake(), "17: handshake Pair-Setup moi phai dat"
+                _m.send_m1()
+                assert _m.recv_validate_m2() is not None, "17: M2 Pair-Setup moi phai dat"
+                # PIN moi do host cap o M1 — doc o noi user thay.
+                _pin = None
+                for _ in range(100):
+                    _pin = default_pin_reader()
+                    if _pin and _pin not in ("------", "123456"):
+                        break
+                    _pin = None
+                    time.sleep(0.1)
+                assert _pin, "17: host phai cap PIN MOI o M1 cua lan Pair-Setup moi"
+                _pair_setup_mock17["pin"] = _pin
+                _m.send_m3(_pin)
+                assert _m.recv_validate_m4(), "17: M4 Pair-Setup moi phai dat"
+                _m.send_m5()
+                assert _m.recv_validate_m6(), "17: M6 Pair-Setup moi phai dat"
+                assert _m.dev_seed is not None and _m.dev_pub is not None
+                # May moi vua ghep xong: doi file ghep noi MOI duoc luu
+                # (host luu SAU khi gui M6 — doc som se thay file cu),
+                # roi mo RPPairing server moi de host Pair-Verify tiep.
+                _new_pairing17 = None
+                for _ in range(100):
+                    try:
+                        with open(_pf17) as _f17b:
+                            _cand17 = json.load(_f17b)
+                        if _cand17.get("identifier") != _old_pairing17["identifier"]:
+                            _new_pairing17 = _cand17
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                assert _new_pairing17 is not None, "17: file ghep noi moi phai duoc luu sau M6"
+                _srv17 = MockRPPairingServer(_new_pairing17, _m.dev_seed, _m.dev_pub)
+                _t17s = threading.Thread(target=_srv17.serve, daemon=True)
+                _t17s.start()
+                for _ in range(50):
+                    if _srv17.port:
+                        break
+                    time.sleep(0.1)
+                assert _srv17.port, "17: mock RPPairing moi phai mo cong"
+                _fresh17["port"] = _srv17.port
+                _pair_setup_mock17["srv"] = _srv17
+            except Exception as e:
+                _pair_setup_mock17["err"] = e
+
+        threading.Thread(target=_mock_pair_setup17, daemon=True).start()
+        # find_rppairing_port: lan 1 -> cong may cu (stale), lan 2 tro
+        # di -> doi mock RPPairing MOI mo cong xong roi tra cong do.
+        _find_calls17 = {"n": 0}
+
+        def _find17():
+            _find_calls17["n"] += 1
+            if _find_calls17["n"] == 1:
+                return _stale_port17
+            for _ in range(300):
+                if _fresh17["port"]:
+                    return _fresh17["port"]
+                time.sleep(0.1)
+            raise AssertionError("17: mock RPPairing moi khong mo cong kip")
+
+        _sbrp17.find_rppairing_port = _find17
+        # --- Luong THAT cua host: phai tu khoi phuc + chay tron toi
+        # lockdownd QueryType, khong nem loi. Chay o thread rieng co
+        # gioi han thoi gian (Pair-Setup that cho toi 600 giay neu mock
+        # hong — test khong duoc treo theo).
+        host17 = {}
+
+        def _host17():
+            try:
+                host17["tun"] = _sbp17.connect_lockdown()
+            except Exception as e:
+                host17["err"] = e
+
+        t17 = threading.Thread(target=_host17, daemon=True)
+        t17.start()
+        t17.join(timeout=150)
+        assert not t17.is_alive(), "17: connect_lockdown phai xong trong 150 giay"
+        assert "err" not in host17, "17: host PHAI tu khoi phuc, khong duoc nem loi: host_err=%r srv_err=%r mock_err=%r" % (host17.get("err"), getattr(_pair_setup_mock17.get("srv"), "_err", None), _pair_setup_mock17.get("err"))
+        assert _find_calls17["n"] == 2, "17: phai goi find_rppairing_port dung 2 lan (cu + moi), nhan %d" % _find_calls17["n"]
+        assert "err" not in _pair_setup_mock17, "17: mock Pair-Setup moi loi: %r" % (_pair_setup_mock17.get("err"),)
+        _new_pin17 = _pair_setup_mock17.get("pin")
+        assert _new_pin17 and len(str(_new_pin17)) == 6 and str(_new_pin17) != "123456", \
+            "17: lan Pair-Setup moi phai cap PIN MOI 6 so (khac PIN cu), nhan %r" % (_new_pin17,)
+        # File cu da duoc sao luu + xoa, file hien tai la file moi.
+        import glob as _glob17
+        _baks17 = _glob17.glob(_pf17 + ".bak.*")
+        assert len(_baks17) == 1, "17: phai co DUNG 1 file backup, nhan %s" % _baks17
+        assert oct(os.stat(_baks17[0]).st_mode & 0o777) == "0o600", "17: backup phai mode 0600"
+        with open(_baks17[0]) as _f17c:
+            assert json.load(_f17c)["identifier"] == _old_pairing17["identifier"], \
+                "17: backup phai la file cu"
+        with open(_pf17) as _f17d:
+            assert json.load(_f17d)["identifier"] != _old_pairing17["identifier"], \
+                "17: file hien tai phai la file moi"
+        _tun17 = host17["tun"]
+        try:
+            _resp17 = _sbp17._lockdown_send_recv(
+                _tun17, {"MessageType": "QueryType", "Label": "signboot"})
+        finally:
+            _tun17.close()
+        assert _resp17.get("Type") == "com.apple.mobile.lockdown", _resp17
+        assert _resp17.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp17
+        _stale_srv17.close()
+        print("PASS: STALE PAIRING v9.9 — file cu -> Pair-Verify bi dong ket noi (Broken pipe) -> tool TU sao luu + xoa file cu, quay lai Pair-Setup (PIN moi), ghep moi -> Pair-Verify moi -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType trong 1 lan chay, khong can user xoa file hay chay lai")
+    finally:
+        _sbrp17.PAIRING_FILE = _old_pf17
+        _sbrp17.RPPAIRING_HOST = _old_host17
+        _sbrp17.find_rppairing_port = _old_find17
+        _sbps17.PAIRING_FILE = _old_pf17
+        _sbps17._make_session_ctx = _old_ctx17
+        _sbps17.MDNSAdvertiser = _old_adv17
+        if _ka17 is not None and _old_ka17 is not None:
+            _ka17.KeepAlive = _old_ka17
+
+    # (18) v9.9 — VPN TAT: khong noi duoc ngay tu dau (khong tim duoc
+    # cong / connection refused) -> bao RO "LocalDevVPN chua bat",
+    # KHONG xoa file ghep noi (bat VPN roi chay lai la dung tiep duoc).
+    import tempfile as _tf18
+    import glob as _glob18
+    import sb_pairing as _sbp18
+    import sb_rppairing as _sbrp18
+    from sb_common import PairingDiagnosisError as _PDE18
+    _tmp18 = _tf18.mkdtemp(prefix="signboot-v99-vpnoff-")
+    _old_pf18 = _sbrp18.PAIRING_FILE
+    _old_host18 = _sbrp18.RPPAIRING_HOST
+    _old_find18 = _sbrp18.find_rppairing_port
+    try:
+        _sbrp18.PAIRING_FILE = os.path.join(_tmp18, "rppairing.json")
+        _sbrp18.RPPAIRING_HOST = "127.0.0.1"
+        # File ghep noi hop le (gia) — chi can du truong de host bo qua
+        # Pair-Setup va thu Pair-Verify thang.
+        _seed18, _pub18 = _sbrp18.gen_ed25519_keypair()
+        _pairing18 = {"identifier": "VPN-OFF-TEST",
+                      "ed_private_seed_b64": base64.b64encode(_seed18).decode(),
+                      "ed_public_b64": base64.b64encode(_pub18).decode(),
+                      "device_ed_public_b64": base64.b64encode(_pub18).decode(),
+                      "psk_b64": None, "source": "signboot-new"}
+        _sbrp18.save_rppairing_file(_pairing18)
+        _pf18 = os.path.join(_tmp18, "rppairing.json")
+        with open(_pf18, "rb") as _f18:
+            _before18 = _f18.read()
+        # (18a) khong tim duoc cong RPPairing nao (quet khong thay).
+        _sbrp18.find_rppairing_port = lambda: None
+        try:
+            _sbp18.connect_lockdown()
+            raise AssertionError("18a: VPN tat phai nem loi, khong duoc tra ket qua")
+        except _PDE18 as _e18a:
+            assert "LocalDevVPN" in str(_e18a), str(_e18a)
+            assert "Che do nha phat trien" not in str(_e18a), \
+                "18a: loi VPN phai RIENG, khong duoc kem checklist 4 diem chung"
+        with open(_pf18, "rb") as _f18:
+            assert _f18.read() == _before18, "18a: VPN tat KHONG duoc xoa file ghep noi"
+        assert not _glob18.glob(_pf18 + ".bak.*"), "18a: VPN tat KHONG duoc tao backup"
+        # (18b) cong tra ve nhung khong co gi nghe (connection refused).
+        _closed18 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _closed18.bind(("127.0.0.1", 0))
+        _closed_port18 = _closed18.getsockname()[1]
+        _closed18.close()
+        _sbrp18.find_rppairing_port = lambda: _closed_port18
+        try:
+            _sbp18.connect_lockdown()
+            raise AssertionError("18b: connection refused phai nem loi")
+        except _PDE18 as _e18b:
+            assert "LocalDevVPN" in str(_e18b), str(_e18b)
+        with open(_pf18, "rb") as _f18:
+            assert _f18.read() == _before18, "18b: connection refused KHONG duoc xoa file ghep noi"
+        assert not _glob18.glob(_pf18 + ".bak.*"), "18b: connection refused KHONG duoc tao backup"
+        print("PASS: VPN TAT v9.9 — khong tim duoc cong + connection refused deu bao RO 'LocalDevVPN chua bat' (khong checklist 4 diem), file ghep noi VAN CON NGUYEN")
+    finally:
+        _sbrp18.PAIRING_FILE = _old_pf18
+        _sbrp18.RPPAIRING_HOST = _old_host18
+        _sbrp18.find_rppairing_port = _old_find18
+
+    print("sb_mockdevice self-test: 18/18 passed")
     return 0
 
 

@@ -1,3 +1,13 @@
+# signboot 9.9 — Tự ghép nối lại khi máy đã hủy ghép nối + báo rõ lỗi VPN
+
+## Có gì mới trong v9.9 (2026-12-07) — Lỡ gỡ ghép nối trong Cài đặt thì tool tự ghép lại, không cần xóa file hay chạy lại
+
+- **Lỗi gặp ở v9.8 (test thật, IMG_6138, ~21:26):** user gỡ ghép nối SignBoot trong Cài đặt để chạy lại từ đầu, nhưng file `rppairing.json` cũ vẫn còn nên v9.8 BỎ QUA Pair-Setup, nhảy thẳng sang bước 3/7 Pair-Verify với file cũ. Máy đã hủy ghép nối nên đóng kết nối giữa lúc Pair-Verify (`RPPairing gui that bai (dong ket noi: [Errno 32] Broken pipe)`) và tool dừng ở lỗi chết với checklist 4 điểm chung chung — user phải tự xóa file rồi chạy lại.
+- **v9.9: TỰ KHÔI PHỤC — Pair-Verify lỗi vì máy đóng kết nối giữa chừng thì tool HIỆN RÕ "File ghép nối cũ không còn dùng được (máy đã hủy ghép nối) — đang ghép nối lại từ đầu...", SAO LƯU file cũ sang `rppairing.json.bak.<ngày-giờ>` (quyền 0600, giữ lại để đối chiếu) rồi XÓA file gốc, TỰ QUAY LẠI bước 2/7 Pair-Setup (quảng bá lại, hiện lại thẻ PIN + PiP) — KHÔNG cần user xóa gì hay chạy lại tool.** Chỉ khi Pair-Setup tự nó lỗi 2 lần liên tiếp mới hiện lỗi 4 điểm.
+- **Phân biệt rõ nguyên nhân:** không nối được ngay từ đầu (connection refused / timeout / không tìm được cổng RPPairing) thì báo riêng "LocalDevVPN chưa bật..." — KHÔNG xóa file ghép nối (bật VPN rồi chạy lại là dùng tiếp file cũ); chỉ lỗi "đóng kết nối giữa lúc Pair-Verify" mới là file cũ hết hiệu lực.
+- **Luồng mới cho user:** lỡ gỡ ghép nối rồi cứ chạy lại tool như bình thường — tool tự ghép lại từ đầu, không cần xóa file nào.
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock nghiêm ngặt 18/18 + `--diag` 25/25 + test trọn luồng mới: file ghép nối cũ → Pair-Verify bị đóng kết nối → tool tự sao lưu + xóa file cũ → Pair-Setup mới (PIN mới) → Pair-Verify mới → createListener → TLS-PSK → CDTunnel → lockdownd QueryType trong 1 lần chạy với mock, và test VPN tắt thì báo rõ "LocalDevVPN chưa bật" mà KHÔNG xóa file). **Nói thật:** v9.9 sửa đúng chỗ dừng chết sau khi gỡ ghép nối (IMG_6138). Các bước sau Pair-Verify (TLS-PSK, CDTunnel, Apple ID, chứng chỉ, ký, cài) vẫn CHƯA từng chạy trên iPhone thật — lần test tới sẽ biết ngay: gỡ ghép nối rồi chạy lại mà trang web tự quay về bước 2/7 rồi nhảy sang bước 3/7 là đã qua chỗ kẹt cũ; nếu dừng ở bước nào thì log + chỉ số bước sẽ ghi rõ bước đó.
+
 # signboot 9.8 — Tự chạy tiếp sau Pair-Setup + sửa chữ ký M5 + chỉ số bước mới
 
 ## Có gì mới trong v9.8 (2026-12-07) — Ghép nối được rồi nhưng không thấy gì nữa

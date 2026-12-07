@@ -28,7 +28,8 @@ import struct
 import uuid
 
 from sb_common import (DEVICE_HOST, LOCKDOWN_HOST, LOCKDOWN_PORT,
-                       USBMUXD_HOSTS, HOME, SignBootError, ask, ask_yes,
+                       USBMUXD_HOSTS, HOME, PairingDiagnosisError,
+                       SignBootError, ask, ask_yes,
                        log, ok, warn)
 import base64, subprocess
 
@@ -193,10 +194,16 @@ def connect_lockdown():
     InstallationProxy) QUA DUONG HAM CDTunnel truoc (sb_pairing.
     open_service_stream), chi roi ve usbmuxd Connect / noi thang TCP
     khi phien khong co tunnel — duong cu chua duoc kiem chung tren
-    iOS 27 va se ghi warn ro rang khi phai dung toi."""
+    iOS 27 va se ghi warn ro rang khi phai dung toi.
+    v9.9: loi da duoc chan doan ro nguyen nhan o sb_rppairing
+    (PairingDiagnosisError — vd "LocalDevVPN chua bat", "Pair-Setup
+    that bai 2 lan") duoc tra thang, KHONG ghi de bang checklist 4
+    diem chung chung nua."""
     try:
         from sb_rppairing import rppairing_lockdown
         return rppairing_lockdown()
+    except PairingDiagnosisError:
+        raise
     except Exception as e:
         raise SignBootError(
             "Khong mo duoc lockdownd qua RPPairing (duong duy nhat o v7): %s\n"

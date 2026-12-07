@@ -54,8 +54,9 @@
 # duoc lay theo tai lieu tren; neu may tra ve dang khac, code se
 # bao loi kem 300 ky tu dau cua phan hoi that thay vi doan tiep.
 # CHUA TEST tren iPhone that.
-import base64, hashlib, hmac, json, os, plistlib, secrets, socket, struct
-from sb_common import HOME, RPPAIRING_HOST, RPPAIRING_PORT, SignBootError, log, ok, warn
+import base64, hashlib, hmac, json, os, plistlib, secrets, socket, struct, time
+from sb_common import (HOME, RPPAIRING_HOST, RPPAIRING_PORT,
+                       PairingDiagnosisError, SignBootError, log, ok, warn)
 from sb_opack import opack_encode, opack_decode
 
 MAGIC = b"RPPairing"
@@ -439,6 +440,85 @@ def save_rppairing_file(obj):
         json.dump(obj, f)
     os.chmod(PAIRING_FILE, 0o600)
 
+
+# --- v9.9: phan loai loi Pair-Verify + tu khoi phuc file ghep noi cu ---
+# Loi that o v9.8 (IMG_6138, 2026-12-07 ~21:26): user go ghep noi trong
+# Cai dat de chay lai tu dau, nhung rppairing.json cu van con nen v9.8
+# BO QUA Pair-Setup, nhay thang sang Pair-Verify voi file cu — may da
+# huy ghep noi nen dong ket noi giua luc Pair-Verify (Broken pipe) va
+# tool dung o loi chet voi checklist 4 diem chung chung. v9.9 phan biet
+# 2 loai loi NGAY O PHAI Pair-Verify:
+#   "stale" — ket noi DA MO DUOC roi may dong giua chung (Broken pipe /
+#             reset / dong ket noi) hoac may bao loi Pair-Verify: file
+#             ghep noi cu het hieu luc (may da huy ghep noi) -> tu
+#             sao luu + xoa file cu, quay lai Pair-Setup.
+#   "vpn"   — KHONG noi duoc ngay tu dau (connection refused / timeout /
+#             khong tim duoc cong RPPairing): LocalDevVPN chua bat hoac
+#             Wi-Fi tat -> bao RO loi do, KHONG xoa file ghep noi (bat
+#             VPN roi chay lai la dung tiep file cu duoc).
+#   "other" — loi khac: nem thang nhu cu.
+class _StalePairing(SignBootError):
+    """Danh dau noi bo: Pair-Verify that bai vi may dong ket noi giua
+    chung — file ghep noi cu co the het hieu luc (may da huy ghep noi).
+    Chi rppairing_lockdown() bat; khong hien truc tiep cho user."""
+    pass
+
+
+_STALE_HINTS = ("broken pipe", "connection reset", "dong ket noi",
+                "reset by peer", "connection aborted",
+                "connection was invalidated",
+                "pair-verify m2 bao loi", "pair-verify m4 bao loi",
+                "chu ky cua may khong dung",
+                "errno 32", "errno 54")
+_VPN_HINTS = ("connection refused", "timed out",
+              "khong tim duoc cong rppairing",
+              "network is unreachable", "no route to host",
+              "temporary failure in name resolution",
+              "name or service not known",
+              "errno 61", "errno 110", "errno 51", "errno 65")
+
+_VPN_MSG = ("Khong noi duoc iPhone qua LocalDevVPN (%s).\n"
+            "Nguyen nhan thuong gap nhat: LocalDevVPN chua bat, hoac Wi-Fi dang tat.\n"
+            "Hay chac chan:\n"
+            "  1) LocalDevVPN da bat Connect (doi hien Connected)\n"
+            "  2) Dang dung Wi-Fi (khong dung 4G/5G)\n"
+            "  3) a-Shell duoc cap quyen Local Network\n"
+            "     (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell)\n"
+            "File ghep noi cu VAN CON NGUYEN — bat VPN roi chay lai la dung tiep duoc, khong can ghep lai.")
+
+
+def _classify_pair_error(exc):
+    """Phan loai loi o phai Pair-Verify: 'stale' | 'vpn' | 'other'."""
+    text = str(exc).lower()
+    if any(h in text for h in _STALE_HINTS):
+        return "stale"
+    if any(h in text for h in _VPN_HINTS):
+        return "vpn"
+    return "other"
+
+
+def backup_stale_pairing_file():
+    """Sao luu rppairing.json cu sang rppairing.json.bak.<YYYYMMDD-HHMMSS>
+    (mode 0600, giu lai de doi chieu) roi XOA file goc, de lan Pair-Setup
+    sau tao identity moi. Tra duong dan file backup, hoac None neu khong
+    co file goc / khong sao luu duoc (van co xoa file goc neu xoa duoc)."""
+    if not os.path.exists(PAIRING_FILE):
+        return None
+    bak = "%s.bak.%s" % (PAIRING_FILE, time.strftime("%Y%m%d-%H%M%S"))
+    try:
+        import shutil
+        shutil.copyfile(PAIRING_FILE, bak)
+        os.chmod(bak, 0o600)
+    except Exception as e:
+        warn("Khong sao luu duoc file ghep noi cu (%s) — van thu xoa de ghep lai" % e)
+        bak = None
+    try:
+        os.remove(PAIRING_FILE)
+    except Exception as e:
+        warn("Khong xoa duoc file ghep noi cu (%s)" % e)
+        return bak
+    return bak
+
 def _b64(b):
     return base64.b64encode(b).decode()
 
@@ -562,30 +642,41 @@ def _find_port(obj):
     return None
 
 
-def rppairing_lockdown():
-    """Thu mo lockdownd qua RPPairing. Tra socket lockdownd neu thanh cong.
-    Luong that (v6): neu chua co file ghep noi -> Pair-Setup host mode
-    (sb_pairsetup) -> handshake -> Pair-Verify -> luu PSK ->
-    createListener (ma hoa) -> socket TCP MOI toi port listener ->
-    TLS-PSK (PSK = shared_secret) -> CDTunnel -> RSD.
-    v9.8: TU CHAY TIEP sau Pair-Setup — khong doi user bam gi; cap nhat
-    chi so buoc tren trang web o moi doan (2 Pair-Setup -> 3 Pair-Verify
-    / TLS / CDTunnel) de user thay tien do thay vi dung yen o buoc 2/7
-    nhu loi 20:53:30 tren may that."""
-    log("Thu RPPairing %s (wire protocol 19, quet cong neu 49152 bi tu choi)..." % RPPAIRING_HOST)
-    # v7: Ed25519/X25519/ChaCha qua `cryptography` (sb_cryptolib).
-    pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
-    if not pairing.get("device_ed_public_b64"):
-        log("Chua co file ghep noi cua may — chay Pair-Setup host mode (tu tao, khong dung file ai)")
-        _set_step(2, "Ghép nối iPhone (Pair-Setup)…")
-        pairing = pair_setup_not_supported()
-        pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
+def _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw):
+    """1 lan mo lockdownd: handshake + Pair-Verify + createListener +
+    TLS-PSK + CDTunnel. Tra socket lockdownd neu thanh cong.
+    Loi o PHAI Pair-Verify duoc phan loai (v9.9): _StalePairing (may
+    dong ket noi giua chung — file cu het hieu luc) hoac
+    PairingDiagnosisError (VPN/Wi-Fi — khong noi duoc). Loi o cac phai
+    sau (createListener / TLS / CDTunnel) nem thang nhu cu, KHONG duoc
+    xoa file ghep noi."""
     _set_step(3, "Đang xác nhận lại ghép nối (Pair-Verify)…")
-    sock = RPPairingSocket()
+    try:
+        sock = RPPairingSocket()
+    except Exception as e:
+        kind = _classify_pair_error(e)
+        if kind == "vpn":
+            raise PairingDiagnosisError(_VPN_MSG % e)
+        if kind == "stale":
+            raise _StalePairing(str(e))
+        raise
     handed_off = False
     try:
         # 1) Handshake: hostOptions wireProtocolVersion=19 (jkcoxson muc 16).
-        sock.send_plain({"request": {"_0": {"hostOptions": {"wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}})
+        # v9.9: ca phan handshake (gui + nhan) cung duoc phan loai nhu
+        # Pair-Verify — may RST ngay khi nhan handshake (chua toi M1)
+        # cung la dau hieu file cu het hieu luc, phai khoi phuc chu
+        # khong duoc roi ve loi 4 diem chung. Chi co loi NHAN phan hoi
+        # (recv) la van chi warn roi thu Pair-Verify tiep (nhu cu).
+        try:
+            sock.send_plain({"request": {"_0": {"hostOptions": {"wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}})
+        except Exception as e:
+            kind = _classify_pair_error(e)
+            if kind == "stale":
+                raise _StalePairing(str(e))
+            if kind == "vpn":
+                raise PairingDiagnosisError(_VPN_MSG % e)
+            raise
         try:
             hs = sock.recv_plain()
             log("Handshake tra ve: %s" % str(hs)[:200])
@@ -598,7 +689,15 @@ def rppairing_lockdown():
         #    cipher phien de doc createListener ma hoa — roi ve PSK cu
         #    chi lam loi tiep theo kho hieu hon. Pair-Verify loi thi
         #    bao loi that o dung buoc do.)
-        shared_secret = pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw)
+        try:
+            shared_secret = pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw)
+        except Exception as e:
+            kind = _classify_pair_error(e)
+            if kind == "stale":
+                raise _StalePairing(str(e))
+            if kind == "vpn":
+                raise PairingDiagnosisError(_VPN_MSG % e)
+            raise
         psk_source = "pair-verify-moi"
         # 3) Cipher chinh cho request ma hoa (jkcoxson muc 10).
         client_key, server_key = _derive_main_ciphers(shared_secret)
@@ -645,6 +744,76 @@ def rppairing_lockdown():
                 sock.close()
             except Exception:
                 pass
+
+
+def rppairing_lockdown():
+    """Thu mo lockdownd qua RPPairing. Tra socket lockdownd neu thanh cong.
+    Luong that (v6): neu chua co file ghep noi -> Pair-Setup host mode
+    (sb_pairsetup) -> handshake -> Pair-Verify -> luu PSK ->
+    createListener (ma hoa) -> socket TCP MOI toi port listener ->
+    TLS-PSK (PSK = shared_secret) -> CDTunnel -> RSD.
+    v9.8: TU CHAY TIEP sau Pair-Setup — khong doi user bam gi; cap nhat
+    chi so buoc tren trang web o moi doan (2 Pair-Setup -> 3 Pair-Verify
+    / TLS / CDTunnel) de user thay tien do thay vi dung yen o buoc 2/7
+    nhu loi 20:53:30 tren may that.
+    v9.9: TU KHOI PHUC KHI MAY DA HUY GHEP NOI (loi that IMG_6138) —
+    Pair-Verify that bai vi may dong ket noi giua chung thi KHONG dung
+    o loi chet nua: hien ro "File ghep noi cu khong con dung duoc (may
+    da huy ghep noi) — dang ghep noi lai tu dau...", sao luu file cu
+    sang rppairing.json.bak.<ngay-gio> (0600) roi xoa file goc, TU QUAY
+    LAI buoc 2/7 Pair-Setup (quang ba lai, hien lai the PIN + PiP) —
+    user khong can xoa gi hay chay lai tool. Chi khi Pair-Setup tu no
+    that bai 2 lan lien tiep moi hien loi 4 diem. Loi VPN/Wi-Fi (khong
+    noi duoc ngay tu dau) bao RIENG "LocalDevVPN chua bat..." va KHONG
+    xoa file ghep noi."""
+    log("Thu RPPairing %s (wire protocol 19, quet cong neu 49152 bi tu choi)..." % RPPAIRING_HOST)
+    setup_failures = 0
+    stale_recovered = False
+    while True:
+        # v7: Ed25519/X25519/ChaCha qua `cryptography` (sb_cryptolib).
+        pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
+        had_saved_pairing = bool(pairing.get("device_ed_public_b64"))
+        if not had_saved_pairing:
+            log("Chua co file ghep noi cua may — chay Pair-Setup host mode (tu tao, khong dung file ai)")
+            _set_step(2, "Ghép nối iPhone (Pair-Setup)…")
+            try:
+                pairing = pair_setup_not_supported()
+                setup_failures = 0  # Pair-Setup thanh cong: dem loi lai tu 0
+            except Exception as e:
+                setup_failures += 1
+                if setup_failures >= 2:
+                    raise PairingDiagnosisError(
+                        "Pair-Setup that bai 2 lan lien tiep (%s).\n"
+                        "Hay chac chan:\n"
+                        "  1) LocalDevVPN da bat Connect (doi hien Connected)\n"
+                        "  2) Dang dung Wi-Fi (khong dung 4G/5G)\n"
+                        "  3) a-Shell duoc cap quyen Local Network\n"
+                        "     (Cai dat > Quyen rieng tu & Bao mat > Mang cuc bo > bat a-Shell)\n"
+                        "  4) Che do nha phat trien (Developer Mode) da bat va da Pair" % e)
+                warn("Pair-Setup that bai lan %d (%s) — thu ghep lai 1 lan nua..."
+                     % (setup_failures, e))
+                continue
+            pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
+        try:
+            return _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw)
+        except _StalePairing as e:
+            if stale_recovered:
+                # Da khoi phuc 1 lan roi ma van loi — khong lap vo han.
+                raise PairingDiagnosisError(
+                    "Pair-Verify van that bai sau khi da ghep noi lai (%s).\n"
+                    "Co the may vua huy ghep noi lan nua, hoac LocalDevVPN vua ngat.\n"
+                    "Thu: tat LocalDevVPN roi bat lai, vao Cai dat > Che do nha phat trien\n"
+                    "kiem tra SignBoot con trong danh sach da ghep noi khong, roi chay lai." % e)
+            stale_recovered = True
+            if had_saved_pairing:
+                warn("File ghep noi cu khong con dung duoc (may da huy ghep noi) — dang ghep noi lai tu dau...")
+                bak = backup_stale_pairing_file()
+                if bak:
+                    log("Da sao luu file ghep noi cu sang %s (giu lai de doi chieu, khong dung nua)" % bak)
+            else:
+                warn("Ket noi bi dong giua luc Pair-Verify — thu ghep noi lai tu dau...")
+            _set_step(2, "Ghép nối lại iPhone (Pair-Setup)…")
+            continue
 
 
 def ids_host_id():
@@ -795,6 +964,71 @@ def _self_test():
     finally:
         _a.close()
         _b.close()
+    # v9.9 — phan loai loi Pair-Verify: 'stale' (may dong ket noi giua
+    # chung / bao loi Pair-Verify) vs 'vpn' (khong noi duoc ngay tu dau)
+    # vs 'other'.
+    for _msg, _want in (
+            ("RPPairing gui that bai (dong ket noi: [Errno 32] Broken pipe)", "stale"),
+            ("RPPairing dong ket noi giua chung (reset by peer: [Errno 54] Connection reset by peer)", "stale"),
+            ("RPPairing dong ket noi giua chung", "stale"),
+            ("Pair-Verify M2 bao loi: b'\\x07'", "stale"),
+            ("Pair-Verify M4 bao loi: b'\\x07'", "stale"),
+            ("Pair-Verify M2: chu ky cua may khong dung — may khong phai may da ghep noi", "stale"),
+            ("[Errno 61] Connection refused", "vpn"),
+            ("[Errno 110] Connection timed out", "vpn"),
+            ("Khong tim duoc cong RPPairing nao tren 10.7.0.1 (da thu 49152 roi quet 49152-65535 tru 62078)", "vpn"),
+            ("[Errno 51] Network is unreachable", "vpn"),
+            ("RPPairing tra ve magic sai: b'XXXXXXXXX'", "other"),
+            ("createListener khong tra ve port", "other")):
+        assert _classify_pair_error(SignBootError(_msg)) == _want, (_msg, _want)
+    ok_lines.append("Phan loai loi Pair-Verify v9.9: stale (Broken pipe/reset/dong ket noi/M2-M4 loi/chu ky sai) vs vpn (refused/timeout/khong tim duoc cong) vs other OK")
+    # v9.9 — sao luu + xoa file ghep noi cu: backup mode 0600, noi dung
+    # giong file goc, file goc bien mat.
+    import tempfile as _tf99
+    _tmp99 = _tf99.mkdtemp(prefix="signboot-v99-backup-")
+    _old_pf99 = PAIRING_FILE
+    try:
+        globals()["PAIRING_FILE"] = os.path.join(_tmp99, "rppairing.json")
+        _fake99 = {"identifier": "STALE-IDENT", "ed_private_seed_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                   "ed_public_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                   "device_ed_public_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+        save_rppairing_file(_fake99)
+        _bak99 = backup_stale_pairing_file()
+        assert _bak99 is not None and _bak99.startswith(PAIRING_FILE + ".bak."), _bak99
+        assert oct(os.stat(_bak99).st_mode & 0o777) == "0o600", oct(os.stat(_bak99).st_mode)
+        assert not os.path.exists(PAIRING_FILE), "file goc phai bi xoa sau khi sao luu"
+        with open(_bak99) as _f99:
+            assert json.load(_f99) == _fake99, "noi dung backup phai giong file goc"
+        assert backup_stale_pairing_file() is None, "khong co file goc thi tra None"
+        ok_lines.append("Sao luu file ghep noi cu v9.9: backup .bak.<ngay-gio> mode 0600 + xoa file goc OK")
+    finally:
+        globals()["PAIRING_FILE"] = _old_pf99
+    # v9.9 — Pair-Setup that bai 2 lan LIEN TIEP thi bao loi da chan
+    # doan (PairingDiagnosisError, co "2 lan" + checklist 4 diem), sau
+    # DUNG 2 lan thu, khong lap vo han.
+    _tmp99b = _tf99.mkdtemp(prefix="signboot-v99-setupfail-")
+    _old_pf99b = PAIRING_FILE
+    _old_ps99 = pair_setup_not_supported
+    _tries99 = {"n": 0}
+
+    def _fail_setup99():
+        _tries99["n"] += 1
+        raise SignBootError("mock: may khong noi toi listener")
+
+    try:
+        globals()["PAIRING_FILE"] = os.path.join(_tmp99b, "rppairing.json")
+        globals()["pair_setup_not_supported"] = _fail_setup99
+        try:
+            rppairing_lockdown()
+            raise AssertionError("Pair-Setup loi 2 lan phai nem loi, khong duoc tra ket qua")
+        except PairingDiagnosisError as _e99:
+            assert "2 lan" in str(_e99), str(_e99)
+            assert "Che do nha phat trien" in str(_e99), str(_e99)
+        assert _tries99["n"] == 2, "phai thu Pair-Setup DUNG 2 lan, nhan %d" % _tries99["n"]
+        ok_lines.append("Pair-Setup that bai 2 lan lien tiep v9.9: dung sau 2 lan thu, bao loi da chan doan OK")
+    finally:
+        globals()["PAIRING_FILE"] = _old_pf99b
+        globals()["pair_setup_not_supported"] = _old_ps99
     for line in ok_lines:
         print("PASS:", line)
     print("sb_rppairing self-test: %d/%d passed" % (len(ok_lines), len(ok_lines)))
