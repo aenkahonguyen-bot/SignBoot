@@ -16,7 +16,7 @@ import uuid
 # thay boot id doi (tab cu tro vao server moi).
 BOOT_ID = uuid.uuid4().hex
 
-VERSION = "12.4.1"
+VERSION = "12.4.2"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 

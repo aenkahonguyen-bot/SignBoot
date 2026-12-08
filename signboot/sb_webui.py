@@ -96,6 +96,7 @@ input:focus{border-color:#015C92}
 .err{background:#fde8e8;color:#a11;border-radius:14px;padding:12px;font-weight:700}
 .okbox{background:#e6f7ec;color:#146c2e;border-radius:14px;padding:12px;font-weight:700}
 button.linklike{width:auto;background:none;color:#BCE6FF;border:none;font-size:13px;font-weight:400;padding:4px 8px;margin-top:6px;text-decoration:underline}
+button.mini{max-width:560px;display:block;margin:0 auto 14px;padding:10px;font-size:15px}
 details{max-width:560px;margin:0 auto 14px;background:#fff;border-radius:20px;box-shadow:0 6px 24px rgba(1,92,146,.14);padding:14px 18px}
 details summary{font-weight:700;color:#015C92;cursor:pointer;font-size:15px}
 pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
@@ -184,6 +185,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="card hidden" id="donecard"><div class="okbox">Xong rồi! Cài đặt &gt; VPN &amp; Quản lý thiết bị &gt; tin cậy Apple ID, rồi mở SignDev.</div></div>
 <div class="card hidden" id="errcard"><div class="err" id="errtext"></div></div>
 <details id="logbox"><summary>Nhật ký</summary><pre id="log">Đang chờ…</pre></details>
+<button id="copylogbtn" type="button" class="ghost mini">Sao chép log</button>
 <script>
 var PIN="------";
 var cv=document.getElementById('c'),cx=cv.getContext('2d');
@@ -358,6 +360,23 @@ else{_permSent=false;b.textContent=_old;}
 };
 document.getElementById('yesbtn').onclick=function(){post('api/continue',{answer:true},null,this);};
 document.getElementById('nobtn').onclick=function(){post('api/continue',{answer:false},null,this);};
+// Nut "Sao chep log": lay 400 dong log moi nhat tu /api/log (nhieu hon
+// 60 dong hien tren trang) roi chep vao clipboard — gui log cho anh
+// bang 1 thao tac thay vi chup man hinh. Clipboard API can cu chi
+// (bam nut) nen dung duoc trong WKWebView; fallback execCommand.
+document.getElementById('copylogbtn').onclick=function(){
+var b=this;
+b.disabled=true;b.textContent='Đang sao chép…';
+fetchTimeout('api/log',{},5000).then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);}return r.text();}).then(function(txt){
+var nl=String.fromCharCode(10);
+var head='SignBoot — log sao chép lúc '+new Date().toLocaleString('vi-VN');
+var full=head+nl+(txt||'');
+function done(ok){b.disabled=false;b.textContent=ok?'Đã sao chép ✓':'Không sao chép được — mở Nhật ký rồi chọn tay';setTimeout(function(){b.textContent='Sao chép log';},3000);}
+if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(full).then(function(){done(true);},function(){fallback();});}
+else{fallback();}
+function fallback(){try{var ta=document.createElement('textarea');ta.value=full;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();var ok=false;try{ok=document.execCommand('copy');}catch(e){}document.body.removeChild(ta);done(ok);}catch(e){done(false);}}
+}).catch(function(){b.disabled=false;b.textContent='Không lấy được log — thử lại';setTimeout(function(){b.textContent='Sao chép log';},3000);});
+};
 // Dem loi fetch lien tiep, >=3 thi bao ro mat ket noi; fetch lai
 // NGAY khi quay lai trang (visibilitychange/pageshow/focus) thay vi
 // doi tick; hien "cap nhat lan cuoi" + cong server de biet trang co cu khong.
@@ -909,6 +928,11 @@ def _self_test():
         assert 'id="steps"' not in html
         assert 'id="bar"' not in html
         assert 'id="stepnow"' not in html
+        # Nut sao chep log: co nut + goi /api/log + dung clipboard
+        # (co fallback) de gui log bang 1 thao tac.
+        assert 'id="copylogbtn"' in html and "Sao chép log" in html
+        assert "fetchTimeout('api/log'" in html
+        assert "navigator.clipboard" in html and "execCommand('copy')" in html
         assert 'id="statusline"' in html
         assert "'Bước '+j.step" not in html
         assert "Bước" not in html
