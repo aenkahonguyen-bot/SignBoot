@@ -503,6 +503,24 @@ def selftest():
     """Tu test offline: moi module sb_* (neu co _self_test) + mock
     full-chain + check_localdev connect-only. Tra 0 neu tat ca dat."""
     print("signboot --selftest (chi test phan offline duoc)")
+    # CI (GitHub Actions) chay bang python he thong, chua co san
+    # cryptography -> 6 module import loi va selftest exit 1. Tu cai
+    # bang pip khi thieu; tren a-Shell cryptography da co san nen
+    # khong chay toi day.
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        print("  ! chua co thu vien cryptography — dang cai bang pip...")
+        try:
+            import subprocess
+            subprocess.run([sys.executable, "-m", "pip", "install",
+                            "--quiet", "cryptography"],
+                           check=True, timeout=300)
+            import cryptography  # noqa: F401
+            print("  ✓ da cai xong cryptography")
+        except Exception as e:
+            print("  ! khong cai duoc cryptography (%s) — cac module "
+                  "can crypto se bao loi import" % e)
     mods = ["sb_common", "sb_webui", "sb_cert", "sb_mockdevice",
             "sb_pairsetup", "sb_rppairing", "sb_rsd", "sb_anisette",
             "sb_gsa", "sb_portal", "sb_crypto", "sb_signer",

@@ -1,5 +1,6 @@
-# SignBoot 12.4 — Hướng dẫn
+# SignBoot 12.4.1 — Hướng dẫn
 
+## v12.4.1 sua loi CI: tu cai cryptography truoc khi selftest (08/12)
 ## v12.4 sửa cổng Pair-Verify không thấy + kẹt màn hình nhập PIN (12:16–12:19, 08/12)
 
 - **Lỗi chính — cổng 49152 không thấy ngay sau khi ghép nối xong:** máy thật ghép nối xong, tới bước xác nhận lại thì báo \"Không tìm thấy cổng RPPairing trên 10.7.0.1\" và cả lượt chạy thất bại. Nguyên nhân: iOS mở cổng nghe RPPairing chậm sau khi Pair-Setup xong, mà v12.3 gõ 49152 đúng 1 lần không thấy là quét ngay các cổng khác (không bao giờ gõ lại 49152) rồi thất bại sau 20 giây. Giờ sau khi ghép nối xong, luồng **chờ và gõ lại cổng 49152 mỗi 2 giây trong tối đa 60 giây** (có log tiến độ ra terminal + nhật ký web, không im lặng), chỉ khi hết 60 giây mới quét các cổng khác rồi mới báo lỗi rõ.
