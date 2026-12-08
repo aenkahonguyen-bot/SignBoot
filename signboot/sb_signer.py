@@ -1,4 +1,4 @@
-# sb_signer.py — signboot v2: ky lai IPA bang chung chi Development (tu chu).
+# sb_signer.py — SignBoot v12: ky lai IPA bang chung chi Development (tu chu).
 #
 # Luong (theo zsign / ldid / isign, mo ta cong khai):
 #   1) Giai nen IPA (zip) -> Payload/*.app
@@ -29,7 +29,10 @@ import subprocess
 import tempfile
 import zipfile
 
-from sb_common import SignBootError, log, ok, warn
+try:
+    from .sb_common import SignBootError, log, ok, warn
+except ImportError:  # chay doc lap khi test
+    from sb_common import SignBootError, log, ok, warn
 
 PAGE_SIZE = 4096
 CSMAGIC_REQUIREMENTS = 0xFADE0C01
@@ -886,3 +889,23 @@ def selftest_signer(tmpdir):
     assert _archs and _archs[0]["offset"] == 48 and _archs[0]["size"] == 100, _archs
     assert _parse_fat(struct.pack(">II", FAT_MAGIC, 1) + b"\x00" * 20) is not None
     return True
+
+
+# ---------------------------------------------------------------- Tu test (v12)
+
+def _self_test():
+    """Test offline: ky Mach-O test + FAT + ky lai + CMS detached
+    (can openssl). Tra 0 neu dat."""
+    import shutil as _shutil
+    tmpdir = tempfile.mkdtemp(prefix="sb_signer_test_")
+    try:
+        assert selftest_signer(tmpdir) is True
+        print("sb_signer self-test: Mach-O + FAT + ky lai + CMS "
+              "detached OK")
+        return 0
+    finally:
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())

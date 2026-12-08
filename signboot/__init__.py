@@ -1,2 +1,3 @@
-# signboot package — xem signboot.py (entry point) va README-HUONG-DAN.md.
-__version__ = "11.4.0"
+"""SignBoot 12.0.0 — tool rieng cua SignDev: cai SignDev lan dau tren iPhone."""
+
+VERSION = "12.0.0"

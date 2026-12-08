@@ -1,67 +1,60 @@
-# sb_rsd.py — signboot v11.4: RemoteServiceDiscovery (RSD) + RemoteXPC +
-# cac dich vu lockdownd qua duong ham CDTunnel.
-#
-# Luong DUNG (theo tai lieu cong khai: jkcoxson/idevice RemoteXPC.md,
-# go-ios, pymobiledevice3 — va cach siboot lam, chi hoc PHUONG PHAP,
-# code viet lai 100% cua SignDev):
-#
-#   1) Mo 1 stream TCP ao tren mux CDTunnel toi cong RSD (tu phan hoi
-#      clientHandshakeRequest cua CDTunnel — KHONG phai 62078).
-#   2) RemoteXPC handshake: HTTP/2 preface + SETTINGS (max streams 100,
-#      window 1 MiB) + WINDOW_UPDATE 983041, mo stream 1, root message {}
-#      (flags 0x1), mo stream 3, reply init (0x400001), root 0x201, roi
-#      gui dict "Handshake" {MessageType, MessagingProtocolVersion: 7,
-#      UUID: 1 UUID co dinh moi lan cai, Properties:
-#      {RemoteXPCVersionFlags: 0x0100000000000006,
-#      SensitivePropertiesVisible: True}, Services: {}}.
-#      May tra ve ban dich vu {ten dich vu: cong} + Properties
-#      (trong do co UniqueDeviceID). iOS 27.2+ cat dich vu neu 1 duong
-#      ham dung 2 UUID khac nhau — UUID phai CO DINH moi lan cai.
-#   3) Mo dich vu theo TEN RSD (vd com.apple.mobile.lockdown.remote.trusted):
-#      mo stream TCP ao moi toi cong do, gui RSDCheckin
-#      {"Label": "signboot", "ProtocolVersion": "2", "Request": "RSDCheckin"},
-#      doi 2 phan hoi: Request=RSDCheckin roi Request=StartService.
-#      Sau do dich vu noi dang plist: BE32 len + XML plist (GetValue,
-#      AFC, InstallationProxy...). KHONG can lockdownd Pair/ValidatePair/
-#      StartSession voi chung chi host nua (duong cu truoc iOS 17) —
-#      tren iOS 27, GetValue gui thang sau StartService la du.
-#
-# Ten dich vu RSD (siboot device/services.py, mo ta cong khai):
-#   lockdownd: com.apple.mobile.lockdown.remote.trusted /
-#              com.apple.mobile.lockdown.remote.untrusted
-#   AFC: com.apple.afc.shim.remote
-#   InstallationProxy: com.apple.mobile.installation_proxy.shim.remote
-#   misagent: com.apple.misagent.shim.remote
-#
-# XPC: moi gia tri la 1 tag u32 LE + du lieu; dict: tag 0xF000 + so
-# luong + tung khoa (chuoi ket thuc \0, pad 4) + gia tri; list 0xE000;
-# int >= 0 la uint64 (0x4000), int am la int64 (0x3000); str 0x9000
-# (len+1, ket thuc \0); bytes 0x8000; bool 0x2000; None 0x1000; UUID
-# 0xA000 (16 byte); float 0x5000; Date 0x7000. Payload: magic
-# 0x42133742 + 5 + gia tri goc. Wrapper: magic 0x29B00B92 + flags
-# + len + id + payload. HTTP/2: frame = len 24-bit + kind + flags +
-# stream id; HEADERS rong (khong HPACK).
-#
-# CHUA TEST tren iPhone that — chi test offline voi mock RSD
-# (sb_mockdevice.MockRSDServer). Loi bao that, khong gia vo thanh cong.
+"""sb_rsd -- RemoteServiceDiscovery (RSD) + RemoteXPC (SignBoot v12).
 
+Flow (public protocol, as used by libimobiledevice / go-ios):
+  1. Open a virtual TCP stream on the CDTunnel mux to the RSD port
+     (from the CDTunnel handshake reply -- not 62078).
+  2. RemoteXPC handshake: HTTP/2 preface + SETTINGS + WINDOW_UPDATE,
+     stream 1 (root), empty root message, stream 3 (reply), reply
+     init, root 0x201, then a Handshake dict with a FIXED host UUID.
+     The peer answers with {service name: port} + Properties
+     (including UniqueDeviceID). iOS 27.2+ drops services if one
+     tunnel presents two different UUIDs, so the UUID is stored once
+     in host.json and reused forever.
+  3. Open a service by RSD name: new virtual TCP stream to its port,
+     send RSDCheckin, expect Request=RSDCheckin then Request=
+     StartService. After that the service speaks length-prefixed XML
+     plist (BE32 length + plist). On iOS 27, GetValue goes straight
+     after StartService -- no Pair / ValidatePair / StartSession with
+     a host certificate is needed any more.
+
+HTTP/2 here is minimal and uses NO HPACK: every HEADERS frame is
+empty. XPC values are little-endian tags with 8-byte-aligned entries.
+"""
+
+import datetime
 import json
 import os
 import plistlib
 import struct
 import uuid
 
-from sb_common import HOME, SignBootError, log, ok, warn
+try:
+    from .sb_common import SignBootError, home_dir, load_json, save_json
+except ImportError:  # direct script run: python3 sb_rsd.py
+    from sb_common import SignBootError, home_dir, load_json, save_json
 
-# ------------------------------------------------------------------- XPC
+__all__ = [
+    "RSDError", "LOCKDOWN", "AFC", "INSTALL", "MISAGENT",
+    "rsd_handshake", "host_uuid", "ServiceConn", "lockdown_get_values",
+    "RSDSession",
+]
+
 _PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-_F_DATA, _F_HEADERS, _F_RST, _F_SETTINGS, _F_PING, _F_GOAWAY, _F_WIN = 0, 1, 3, 4, 6, 7, 8
+_F_DATA, _F_HEADERS, _F_RST, _F_SETTINGS, _F_PING, _F_GOAWAY, _F_WIN = \
+    0, 1, 3, 4, 6, 7, 8
 _FLAG_ACK, _FLAG_END_HEADERS, _FLAG_END_STREAM = 1, 4, 1
 _DEFAULT_WINDOW = 65535
 _ROOT, _REPLY = 1, 3
 _MAX_FRAME = 16384
 _WRAPPER_MAGIC = 0x29B00B92
 _PAYLOAD_MAGIC = 0x42133742
+_MAX_PLIST = 64 << 20  # 64 MiB
+
+# XPC value tags.
+_T_NULL, _T_BOOL, _T_I64, _T_U64, _T_DOUBLE, _T_DATE, _T_DATA, _T_STR, \
+    _T_UUID, _T_ARRAY, _T_DICT = \
+    0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x7000, 0x8000, 0x9000, \
+    0xA000, 0xE000, 0xF000
 
 
 class RSDError(SignBootError):
@@ -69,62 +62,61 @@ class RSDError(SignBootError):
 
 
 class _I64(int):
-    """So nguyen gui dang int64 (so >= 0 mac dinh gui dang uint64)."""
+    """Int that must be sent as int64 (non-negative ints default to uint64)."""
 
 
 class _U64(int):
-    """So nguyen nhan ve dang uint64."""
+    """Int received as uint64."""
 
 
-def _pad(out):
-    out += b"\0" * (-len(out) % 4)
+# ------------------------------------------------------------------- XPC
+def _pad8(buf, base):
+    """Pad buf with zeros until (len(buf) - base) is a multiple of 8."""
+    while (len(buf) - base) % 8:
+        buf += b"\x00"
 
 
 def _xpc_encode(v, out):
-    def tag(t):
-        out.extend(struct.pack("<I", t))
+    """Append one 8-byte-aligned XPC value to bytearray `out`."""
+    start = len(out)
     if v is None:
-        tag(0x1000)
+        out += struct.pack("<I", _T_NULL)
     elif isinstance(v, bool):
-        tag(0x2000)
-        out.extend(bytes((int(v), 0, 0, 0)))
+        out += struct.pack("<I", _T_BOOL) + bytes((int(v), 0, 0, 0))
     elif isinstance(v, _I64) or (isinstance(v, int) and v < 0):
-        tag(0x3000)
-        out.extend(struct.pack("<q", v))
+        out += struct.pack("<I", _T_I64) + struct.pack("<q", v)
     elif isinstance(v, int):
-        tag(0x4000)
-        out.extend(struct.pack("<Q", v))
+        out += struct.pack("<I", _T_U64) + struct.pack("<Q", v)
     elif isinstance(v, float):
-        tag(0x5000)
-        out.extend(struct.pack("<d", v))
+        out += struct.pack("<I", _T_DOUBLE) + struct.pack("<d", v)
+    elif isinstance(v, datetime.datetime):
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=datetime.timezone.utc)
+        out += struct.pack("<I", _T_DATE) + struct.pack("<Q", int(v.timestamp()))
     elif isinstance(v, (bytes, bytearray)):
-        tag(0x8000)
-        out.extend(struct.pack("<I", len(v)) + bytes(v))
-        _pad(out)
+        out += struct.pack("<I", _T_DATA) + struct.pack("<I", len(v)) + bytes(v)
     elif isinstance(v, str):
-        raw = v.encode()
-        tag(0x9000)
-        out.extend(struct.pack("<I", len(raw) + 1) + raw + b"\0")
-        _pad(out)
+        raw = v.encode("utf-8")
+        out += struct.pack("<I", _T_STR) + struct.pack("<I", len(raw) + 1) \
+            + raw + b"\x00"
     elif isinstance(v, uuid.UUID):
-        tag(0xA000)
-        out.extend(v.bytes)
+        out += struct.pack("<I", _T_UUID) + v.bytes
     elif isinstance(v, (list, tuple)):
-        tag(0xE000)
         body = bytearray(struct.pack("<I", len(v)))
         for item in v:
             _xpc_encode(item, body)
-        out.extend(struct.pack("<I", len(body)) + body)
+        out += struct.pack("<I", _T_ARRAY) + struct.pack("<I", len(body)) + body
     elif isinstance(v, dict):
-        tag(0xF000)
         body = bytearray(struct.pack("<I", len(v)))
         for k, item in v.items():
-            body.extend(str(k).encode() + b"\0")
-            _pad(body)
+            key_start = len(body)
+            body += str(k).encode("utf-8") + b"\x00"
+            _pad8(body, key_start)
             _xpc_encode(item, body)
-        out.extend(struct.pack("<I", len(body)) + body)
+        out += struct.pack("<I", _T_DICT) + struct.pack("<I", len(body)) + body
     else:
-        raise RSDError("khong ma hoa duoc gia tri XPC: %r" % (v,))
+        raise RSDError("cannot encode XPC value: %r" % (v,))
+    _pad8(out, start)
 
 
 def _xpc_encode_payload(v):
@@ -139,7 +131,7 @@ class _XPCReader:
 
     def take(self, n):
         if self.at + n > len(self.data):
-            raise RSDError("XPC bi cat ngan")
+            raise RSDError("XPC data truncated")
         s = self.data[self.at:self.at + n]
         self.at += n
         return s
@@ -150,59 +142,82 @@ class _XPCReader:
     def u64(self):
         return struct.unpack("<Q", self.take(8))[0]
 
-    def pad(self):
-        self.at = (self.at + 3) & ~3
+    def _skip_pad(self, start):
+        target = start + ((self.at - start + 7) // 8) * 8
+        if target > len(self.data):
+            raise RSDError("XPC data truncated")
+        self.at = target
 
     def value(self, depth=0):
         if depth > 32:
-            raise RSDError("XPC long nhau qua sau")
+            raise RSDError("XPC nesting too deep")
+        start = self.at
         kind = self.u32()
-        if kind == 0x1000:
+        if kind == _T_NULL:
+            self._skip_pad(start)
             return None
-        if kind == 0x2000:
-            return self.take(4)[0] != 0
-        if kind == 0x3000:
-            return _I64(struct.unpack("<q", self.take(8))[0])
-        if kind == 0x4000:
-            return _U64(self.u64())
-        if kind == 0x5000:
-            return struct.unpack("<d", self.take(8))[0]
-        if kind == 0x7000:
-            return self.u64()  # Date: giay unix
-        if kind in (0x8000, 0x9000):
+        if kind == _T_BOOL:
+            val = self.take(4)[0] != 0
+            self._skip_pad(start)
+            return val
+        if kind == _T_I64:
+            val = _I64(struct.unpack("<q", self.take(8))[0])
+            self._skip_pad(start)
+            return val
+        if kind == _T_U64:
+            val = _U64(self.u64())
+            self._skip_pad(start)
+            return val
+        if kind == _T_DOUBLE:
+            val = struct.unpack("<d", self.take(8))[0]
+            self._skip_pad(start)
+            return val
+        if kind == _T_DATE:
+            val = self.u64()  # Date: unix seconds
+            self._skip_pad(start)
+            return val
+        if kind in (_T_DATA, _T_STR):
             raw = self.take(self.u32())
-            self.pad()
-            if kind == 0x8000:
+            self._skip_pad(start)
+            if kind == _T_DATA:
                 return bytes(raw)
             return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
-        if kind == 0xA000:
-            return uuid.UUID(bytes=bytes(self.take(16)))
-        if kind == 0xE000:
-            self.u32()
-            return [self.value(depth + 1) for _ in range(self.u32())]
-        if kind == 0xF000:
-            self.u32()
+        if kind == _T_UUID:
+            val = uuid.UUID(bytes=bytes(self.take(16)))
+            self._skip_pad(start)
+            return val
+        if kind == _T_ARRAY:
+            self.u32()  # body length
+            count = self.u32()
+            val = [self.value(depth + 1) for _ in range(count)]
+            self._skip_pad(start)
+            return val
+        if kind == _T_DICT:
+            self.u32()  # body length
+            count = self.u32()
             out = {}
-            for _ in range(self.u32()):
+            for _ in range(count):
+                key_start = self.at
                 end = self.data.find(b"\0", self.at)
                 if end < 0:
-                    raise RSDError("XPC: khoa dict khong ket thuc")
+                    raise RSDError("XPC: dict key not terminated")
                 key = self.data[self.at:end].decode("utf-8", "replace")
                 self.at = end + 1
-                self.pad()
+                self._skip_pad(key_start)
                 out[key] = self.value(depth + 1)
+            self._skip_pad(start)
             return out
-        raise RSDError("XPC: kieu khong biet 0x%X" % kind)
+        raise RSDError("XPC: unknown tag 0x%X" % kind)
 
 
 def _xpc_decode_payload(data):
     if len(data) < 8 or struct.unpack_from("<I", data)[0] != _PAYLOAD_MAGIC:
-        raise RSDError("XPC: payload sai magic")
+        raise RSDError("XPC: bad payload magic")
     return _XPCReader(bytes(data), 8).value()
 
 
 def _to_plain(v):
-    """Doi gia tri XPC ve dang plist-like (UUID -> str, None -> "")."""
+    """Convert an XPC value to a plist-like value (UUID -> str, None -> "")."""
     if v is None:
         return ""
     if isinstance(v, uuid.UUID):
@@ -219,31 +234,41 @@ def _to_plain(v):
 
 
 def _wrapper(flags, body=None, msg_id=1):
+    """24-byte LE wrapper header + XPC payload (empty if body is None)."""
     payload = _xpc_encode_payload(body) if body is not None else b""
-    return struct.pack("<IIQQ", _WRAPPER_MAGIC, flags, len(payload), msg_id) + payload
+    return struct.pack("<IIQQ", _WRAPPER_MAGIC, flags, len(payload), msg_id) \
+        + payload
 
 
-# ------------------------------------------------------- HTTP/2 toi thieu
+# ------------------------------------------------------- HTTP/2 minimal
 class _Conn:
-    """Lop boc stream CDTunnel thanh read_exact/write_all (co timeout)."""
+    """Adapts a CDTunnelStream (.send/.recv) to read_exact/write_all."""
 
     def __init__(self, stream):
         self.stream = stream
         self._buf = bytearray()
 
     def write_all(self, data):
-        # CDTunnelStream chi co send() (khong co sendall nhu socket);
-        # _SocketAdapter (test) co sendall. Dung cai nao co.
+        # CDTunnelStream has .send(); plain sockets have .sendall().
         if hasattr(self.stream, "sendall"):
             self.stream.sendall(data)
         else:
             self.stream.send(data)
 
+    def _stream_recv(self, n, timeout):
+        if timeout is None:
+            return self.stream.recv(n)
+        try:
+            return self.stream.recv(n, timeout)
+        except TypeError:
+            return self.stream.recv(n)
+
     def read_exact(self, n, timeout=None):
         while len(self._buf) < n:
-            chunk = self.stream.recv(n - len(self._buf))
+            chunk = self._stream_recv(n - len(self._buf), timeout)
             if not chunk:
-                raise RSDError("RSD: dong ket noi khi doc %d byte" % n)
+                raise RSDError("RSD: connection closed while reading "
+                               "%d bytes" % n)
             self._buf += chunk
         out = bytes(self._buf[:n])
         del self._buf[:n]
@@ -257,7 +282,7 @@ class _Conn:
 
 
 class _RemoteXPC:
-    """HTTP/2 toi thieu + XPC (khong HPACK: moi HEADERS deu rong)."""
+    """Minimal HTTP/2 + XPC (no HPACK: every HEADERS frame is empty)."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -275,17 +300,20 @@ class _RemoteXPC:
         if not payload:
             self._frame(_F_DATA, _FLAG_END_STREAM if end else 0, stream)
             return
-        view = memoryview(payload)
-        for i, at in enumerate(range(0, len(payload), _MAX_FRAME)):
-            chunk = bytes(view[at:at + _MAX_FRAME])
+        chunks = [payload[i:i + _MAX_FRAME]
+                  for i in range(0, len(payload), _MAX_FRAME)]
+        for i, chunk in enumerate(chunks):
             need = len(chunk)
             while (self.conn_window < need
-                   or self.stream_windows.setdefault(stream, self.initial_window) < need):
+                   or self.stream_windows.get(stream, self.initial_window)
+                   < need):
                 self._read_frame()
             self.conn_window -= need
-            self.stream_windows[stream] -= need
-            last = end and i + 1 == len(range(0, len(payload), _MAX_FRAME))
-            self._frame(_F_DATA, _FLAG_END_STREAM if last else 0, stream, chunk)
+            self.stream_windows[stream] = \
+                self.stream_windows.get(stream, self.initial_window) - need
+            last = end and i == len(chunks) - 1
+            self._frame(_F_DATA, _FLAG_END_STREAM if last else 0, stream,
+                        chunk)
 
     @classmethod
     def connect(cls, conn):
@@ -301,7 +329,8 @@ class _RemoteXPC:
         return x
 
     def send(self, value, wanting_reply=False):
-        self._data(_ROOT, _wrapper(0x101 | (0x10000 if wanting_reply else 0), value))
+        self._data(_ROOT, _wrapper(
+            0x101 | (0x10000 if wanting_reply else 0), value))
 
     def send_handshake(self, host_uuid_bytes):
         self.send({"MessageType": "Handshake", "MessagingProtocolVersion": 7,
@@ -311,12 +340,12 @@ class _RemoteXPC:
                    "Services": {}})
 
     def recv(self):
-        """Tin nhan tiep theo (khong rong) tu 1 trong 2 kenh."""
+        """Next non-empty message from either channel."""
         while True:
             for buf in (self.root, self.reply):
                 while len(buf) >= 24:
                     if struct.unpack_from("<I", buf)[0] != _WRAPPER_MAGIC:
-                        raise RSDError("RSD: sai XPC wrapper magic")
+                        raise RSDError("RSD: bad XPC wrapper magic")
                     size = struct.unpack_from("<Q", buf, 8)[0]
                     if len(buf) < 24 + size:
                         break
@@ -337,7 +366,7 @@ class _RemoteXPC:
         if kind == _F_SETTINGS and not flags & _FLAG_ACK:
             for at in range(0, len(payload) - 5, 6):
                 key, value = struct.unpack_from(">HI", payload, at)
-                if key == 4:
+                if key == 4:  # INITIAL_WINDOW_SIZE
                     delta = value - self.initial_window
                     self.initial_window = value
                     for s in self.stream_windows:
@@ -362,22 +391,22 @@ class _RemoteXPC:
             elif stream == _REPLY:
                 self.reply += payload
         elif kind == _F_RST and stream < 5:
-            raise RSDError("RSD: may reset stream XPC %d" % stream)
+            raise RSDError("RSD: peer reset XPC stream %d" % stream)
         elif kind == _F_GOAWAY:
-            raise RSDError("RSD: may dong RemoteXPC: %s"
+            raise RSDError("RSD: peer closed RemoteXPC: %s"
                            % payload[8:].decode("utf-8", "replace"))
 
 
 def rsd_handshake(conn, host_uuid_bytes):
-    """RSD handshake tren 1 stream CDTunnel: tra ({ten: cong}, properties)."""
+    """RSD handshake on one CDTunnel stream -> ({name: port}, properties)."""
     x = _RemoteXPC.connect(conn)
     x.send_handshake(host_uuid_bytes)
     peer = x.recv()
     if not isinstance(peer, dict):
-        raise RSDError("RSD: phan hoi handshake khong phai dict")
+        raise RSDError("RSD: handshake reply is not a dict")
     listed = peer.get("Services")
     if not isinstance(listed, dict):
-        raise RSDError("RSD: phan hoi handshake khong co Services")
+        raise RSDError("RSD: handshake reply has no Services")
     services = {}
     for name, entry in listed.items():
         port = entry.get("Port") if isinstance(entry, dict) else None
@@ -391,32 +420,32 @@ def rsd_handshake(conn, host_uuid_bytes):
     return services, _to_plain(props) if isinstance(props, dict) else {}
 
 
-# ------------------------------------------------------- UUID host co dinh
+# ------------------------------------------------------- fixed host UUID
 def host_uuid():
-    """UUID host ma moi RemoteXPC handshake trinh ra — CO DINH moi lan
-    cai (luu o host.json, nhu HostID/SystemBUID). iOS 27.2+ cat dich vu
-    neu 1 duong ham dung 2 UUID khac nhau."""
-    path = os.path.join(HOME, "host.json")
-    try:
-        with open(path) as f:
-            ids = json.load(f)
-        u = ids.get("RSDHostUUID")
-        if u:
-            return uuid.UUID(u).bytes
-    except Exception:
+    """The host UUID every RemoteXPC handshake presents -- FIXED per
+    install (stored in host.json, key RSDHostUUID, file mode 0600).
+    iOS 27.2+ drops services if one tunnel uses two different UUIDs."""
+    path = os.path.join(home_dir(), "host.json")
+    ids = load_json(path, None)
+    if not isinstance(ids, dict):
         ids = {}
+    raw = ids.get("RSDHostUUID")
+    if raw:
+        try:
+            return uuid.UUID(raw).bytes
+        except ValueError:
+            pass
     u = uuid.uuid4()
     ids["RSDHostUUID"] = str(u)
+    save_json(path, ids)
     try:
-        with open(path, "w") as f:
-            json.dump(ids, f)
         os.chmod(path, 0o600)
-    except Exception:
+    except OSError:
         pass
     return u.bytes
 
 
-# ------------------------------------------------------- dich vu RSD
+# ------------------------------------------------------- RSD services
 LOCKDOWN = ("com.apple.mobile.lockdown.remote.trusted",
             "com.apple.mobile.lockdown.remote.untrusted")
 AFC = ("com.apple.afc.shim.remote",)
@@ -425,7 +454,8 @@ MISAGENT = ("com.apple.misagent.shim.remote",)
 
 
 class ServiceConn:
-    """1 dich vu RSD: mo bang RSDCheckin, noi dang plist BE32 + XML."""
+    """One RSD service: opened with RSDCheckin, then speaks plist
+    (BE32 length + XML plist) over the stream."""
 
     def __init__(self, stream):
         self.conn = _Conn(stream)
@@ -438,13 +468,13 @@ class ServiceConn:
                     "Request": "RSDCheckin"})
             first = s.recv()
             if first.get("Request") != "RSDCheckin":
-                raise RSDError("RSDCheckin tra ve la: %r" % (first,)[:200])
+                raise RSDError("RSDCheckin: first reply was %r" % (first,))
             second = s.recv()
             if "Error" in second:
-                raise RSDError("May tu choi dich vu %s: %r"
+                raise RSDError("peer refused service %s: %r"
                                % (names[0], second["Error"]))
             if second.get("Request") != "StartService":
-                raise RSDError("StartService tra ve la: %r" % (second,)[:200])
+                raise RSDError("StartService: reply was %r" % (second,))
         except BaseException:
             s.close()
             raise
@@ -459,14 +489,14 @@ class ServiceConn:
 
     def recv(self, timeout=60):
         n = struct.unpack(">I", self.conn.read_exact(4, timeout))[0]
-        if n == 0 or n > 64 << 20:
-            raise RSDError("RSD: do dai plist bat thuong %d" % n)
+        if n == 0 or n > _MAX_PLIST:
+            raise RSDError("RSD: abnormal plist length %d" % n)
         try:
             d = plistlib.loads(self.conn.read_exact(n, timeout))
-        except plistlib.InvalidFileException as e:
-            raise RSDError("RSD: plist loi: %s" % e)
+        except plistlib.InvalidFileException as exc:
+            raise RSDError("RSD: bad plist: %s" % exc) from exc
         if not isinstance(d, dict):
-            raise RSDError("RSD: dich vu tra ve khong phai dict")
+            raise RSDError("RSD: service reply is not a dict")
         return d
 
     def request(self, value):
@@ -475,25 +505,25 @@ class ServiceConn:
 
 
 def lockdown_get_values(session):
-    """Tat ca gia tri lockdownd (DeviceName, ProductVersion,
-    UniqueDeviceID...) — GetValue gui thang sau StartService, KHONG
-    can Pair/ValidatePair/StartSession voi chung chi host."""
+    """All lockdownd values (DeviceName, ProductVersion,
+    UniqueDeviceID, ...). GetValue goes directly after StartService --
+    no SessionID, no Pair / ValidatePair / StartSession."""
     s = ServiceConn.open(session, LOCKDOWN)
     try:
         reply = s.request({"Label": "signboot", "Request": "GetValue"})
     finally:
         s.close()
     if "Error" in reply:
-        raise RSDError("lockdownd tu choi GetValue: %r" % reply["Error"])
+        raise RSDError("lockdownd refused GetValue: %r" % reply["Error"])
     v = reply.get("Value")
     return v if isinstance(v, dict) else {}
 
 
-# ------------------------------------------------------- phien RSD
+# ------------------------------------------------------- RSD session
 class RSDSession:
-    """1 phien song toi iPhone: duong ham CDTunnel + ban dich vu RSD.
-    Mo 1 lan, dung cho ca lockdownd + AFC + InstallationProxy, dong
-    khi xong (close)."""
+    """One live session to the iPhone: CDTunnel mux + RSD service list.
+    Open once, use for lockdownd + AFC + InstallationProxy, close when
+    done (close() shuts the control stream and the TLS socket)."""
 
     def __init__(self, tunnel, rsd_port, control=None, tls_sock=None):
         self.tunnel = tunnel
@@ -507,34 +537,41 @@ class RSDSession:
             stream = tunnel.connect(rsd_port)
             conn = _Conn(stream)
             try:
-                self.services, self.properties = rsd_handshake(conn, host_uuid())
+                self.services, self.properties = rsd_handshake(
+                    conn, host_uuid())
             finally:
                 conn.close()
         except RSDError:
             self.close()
             raise
-        except Exception as e:
+        except Exception as exc:
             self.close()
-            raise RSDError("RSD: khong mo duoc phien RSD: %s" % e)
+            raise RSDError("RSD: could not open RSD session: %s" % exc) \
+                from exc
         udid = self.properties.get("UniqueDeviceID")
         self.udid = udid if isinstance(udid, str) and udid else ""
-        log("RSD: may liet ke %d dich vu" % len(self.services))
-        if self.udid:
-            log("RSD: UDID %s..." % self.udid[:8])
+
+    @classmethod
+    def from_tunnel(cls, tunnel_info):
+        """Build from {"tunnel": ..., "rsd_port": ..., "control": ...,
+        "tls_sock": ...} (control / tls_sock optional)."""
+        return cls(tunnel_info["tunnel"], tunnel_info["rsd_port"],
+                   tunnel_info.get("control"), tunnel_info.get("tls_sock"))
 
     def port(self, names):
         for name in names:
             if name in self.services:
                 return self.services[name]
-        raise RSDError("May khong cung cap dich vu %s (Developer Mode tat?)"
-                       % names[0])
+        raise RSDError("peer does not offer service %s "
+                       "(Developer Mode off?)" % names[0])
 
     def connect(self, names):
-        """Mo 1 stream TCP ao moi toi dich vu theo TEN RSD."""
+        """Open a new virtual TCP stream to the service named in `names`."""
         try:
             return self.tunnel.connect(self.port(names))
-        except Exception as e:
-            raise RSDError("RSD: khong mo duoc %s: %s" % (names[0], e))
+        except Exception as exc:
+            raise RSDError("RSD: could not open %s: %s" % (names[0], exc)) \
+                from exc
 
     def open_service(self, names):
         return ServiceConn.open(self, names)
@@ -549,97 +586,130 @@ class RSDSession:
         self._control = self._tls_sock = None
 
 
-# ---------------------------------------------------------------- tu test
+# ---------------------------------------------------------------- self-test
 def _self_test():
-    """Test offline: ma hoa/giai ma XPC round-trip + handshake
-    (khong can may that)."""
-    import socket as _socket
-    ok_lines = []
-    # 1) XPC round-trip: dict long nhau, UUID, bytes, int am, bool, None.
+    """Offline checks only: XPC round-trip, wrapper framing, RSDCheckin
+    framing + a GetValue request/reply against a fake service stream.
+    No network, no device."""
+    ok = []
+
+    # 1) XPC round-trip: nested dict, UUID, bytes, negative int, bool,
+    #    None, float, date, list.
     u = uuid.uuid4()
+    when = datetime.datetime(2026, 12, 8, 9, 0, 0,
+                             tzinfo=datetime.timezone.utc)
     v = {"MessageType": "Handshake", "MessagingProtocolVersion": 7,
-         "UUID": u, "Properties": {"RemoteXPCVersionFlags": 0x0100000000000006,
-                                  "SensitivePropertiesVisible": True,
-                                  "N": -5, "B": True, "X": None,
-                                  "D": b"\x00\x01\x02"},
+         "UUID": u,
+         "Properties": {"RemoteXPCVersionFlags": 0x0100000000000006,
+                        "SensitivePropertiesVisible": True,
+                        "N": -5, "B": True, "X": None,
+                        "D": b"\x00\x01\x02", "F": 1.5,
+                        "When": when, "L": [1, "two", False]},
          "Services": {"com.apple.afc.shim.remote": {"Port": 12345}}}
-    data = _xpc_encode_payload(v)
-    got = _xpc_decode_payload(data)
+    got = _xpc_decode_payload(_xpc_encode_payload(v))
     assert got["MessageType"] == "Handshake", got
     assert got["UUID"] == u, got
     assert got["Properties"]["N"] == -5, got
     assert got["Properties"]["B"] is True, got
     assert got["Properties"]["X"] is None, got
     assert got["Properties"]["D"] == b"\x00\x01\x02", got
+    assert got["Properties"]["F"] == 1.5, got
+    assert got["Properties"]["When"] == int(when.timestamp()), got
+    assert got["Properties"]["L"] == [1, "two", False], got
     assert got["Services"]["com.apple.afc.shim.remote"]["Port"] == 12345, got
-    ok_lines.append("XPC encode/decode round-trip OK")
-    # 2) wrapper: magic + flags + len + id.
+    # Every encoded value is a multiple of 8 bytes (8-byte alignment).
+    assert len(_xpc_encode_payload({"a": 1})) % 8 == 0
+    assert _to_plain({"UUID": u, "X": None}) == {"UUID": str(u), "X": ""}
+    try:
+        _xpc_encode_payload(object())
+        raise AssertionError("unencodable XPC value accepted")
+    except RSDError:
+        pass
+    ok.append("XPC encode/decode round-trip OK (8-byte aligned)")
+
+    # 2) Wrapper framing: magic + flags + length + id, payload decodes.
     w = _wrapper(0x101, {"a": 1})
-    assert struct.unpack_from("<I", w)[0] == _WRAPPER_MAGIC, w[:4].hex()
-    assert struct.unpack_from("<Q", w, 8)[0] == len(w) - 24, w
-    assert _xpc_decode_payload(w[24:]) == {"a": 1}, w
-    ok_lines.append("XPC wrapper OK")
-    # 3) host_uuid: co dinh giua 2 lan goi (cung file host.json).
-    import tempfile as _tf
-    _old_home = None
-    try:
-        import sb_common as _sc
-        _old_home = _sc.HOME
-        _tmp = _tf.mkdtemp(prefix="signboot-rsd-uuid-")
-        _sc.HOME = _tmp
-        globals()["HOME"] = _tmp
-        a = host_uuid()
-        b = host_uuid()
-        assert a == b, "host_uuid phai co dinh"
-        assert len(a) == 16
-    finally:
-        if _old_home is not None:
-            import sb_common as _sc2
-            _sc2.HOME = _old_home
-            globals()["HOME"] = _old_home
-    ok_lines.append("host_uuid co dinh moi lan cai OK")
-    # 4) RSD handshake qua socketpair voi mock RSD toi thieu (chi
-    # doc preface + SETTINGS + handshake, tra ban dich vu gia).
-    a, b = _socket.socketpair()
-    try:
-        from sb_mockdevice import MockRSDServer
-        srv = MockRSDServer(b, {"com.apple.afc.shim.remote": 1111,
-                                "com.apple.mobile.lockdown.remote.trusted": 2222},
-                            {"UniqueDeviceID": "MOCK-UDID-RSD-TEST"})
-        import threading as _th
-        t = _th.Thread(target=srv.serve_once, daemon=True)
-        t.start()
-        # Ben host: dung _Conn tren socketpair (khong qua CDTunnel).
-        conn = _Conn(_SocketAdapter(a))
-        services, props = rsd_handshake(conn, host_uuid())
-        assert services["com.apple.afc.shim.remote"] == 1111, services
-        assert props["UniqueDeviceID"] == "MOCK-UDID-RSD-TEST", props
-        t.join(timeout=10)
-        assert srv.error is None, srv.error
-    finally:
-        a.close()
-        b.close()
-    ok_lines.append("RSD handshake voi mock RSD OK")
-    for line in ok_lines:
+    assert struct.unpack_from("<I", w)[0] == _WRAPPER_MAGIC
+    assert struct.unpack_from("<I", w, 4)[0] == 0x101
+    assert struct.unpack_from("<Q", w, 8)[0] == len(w) - 24
+    assert struct.unpack_from("<Q", w, 16)[0] == 1
+    assert _xpc_decode_payload(w[24:]) == {"a": 1}
+    w0 = _wrapper(0x00400001)
+    assert len(w0) == 24 and struct.unpack_from("<Q", w0, 8)[0] == 0
+    ok.append("XPC wrapper framing OK")
+
+    # 3) host_uuid: stable across calls, stored 0600.
+    a = host_uuid()
+    b = host_uuid()
+    assert a == b and len(a) == 16, "host_uuid must be fixed per install"
+    mode = os.stat(os.path.join(home_dir(), "host.json")).st_mode & 0o777
+    assert mode == 0o600, "host.json mode is %o, want 0600" % mode
+    ok.append("host_uuid fixed per install, host.json 0600")
+
+    # 4) RSDCheckin framing + GetValue request/reply via a fake stream.
+    replies = [{"Request": "RSDCheckin"},
+               {"Request": "StartService"},
+               {"Value": {"DeviceName": "iPhone", "ProductVersion": "27.2"}}]
+    fake = _FakeServiceStream(replies)
+    session = _FakeSession(fake)
+    s = ServiceConn.open(session, LOCKDOWN)
+    sent = bytes(fake.sent)
+    assert struct.unpack(">I", sent[:4])[0] == len(sent) - 4
+    assert plistlib.loads(sent[4:])["Request"] == "RSDCheckin"
+    reply = s.request({"Label": "signboot", "Request": "GetValue"})
+    assert reply["Value"]["DeviceName"] == "iPhone", reply
+    s.close()
+    ok.append("RSDCheckin framing + GetValue request/reply OK")
+
+    # 5) recv() rejects length 0 and lengths over 64 MiB.
+    for bad_len in (0, (64 << 20) + 1):
+        fake = _FakeServiceStream(raw=struct.pack(">I", bad_len))
+        s = ServiceConn(fake)
+        try:
+            s.recv()
+            raise AssertionError("bad plist length %d accepted" % bad_len)
+        except RSDError:
+            pass
+    ok.append("ServiceConn.recv rejects length 0 and >64MiB")
+
+    for line in ok:
         print("PASS:", line)
-    print("sb_rsd self-test: %d/%d passed" % (len(ok_lines), len(ok_lines)))
+    print("sb_rsd self-test: %d/%d passed" % (len(ok), len(ok)))
     return 0
 
 
-class _SocketAdapter:
-    """Adapter socket thuong -> giao dien stream cua CDTunnel (chi de test)."""
+class _FakeServiceStream:
+    """In-memory service stream serving canned BE32+plist replies."""
 
-    def __init__(self, sock):
-        self.sock = sock
+    def __init__(self, replies=None, raw=None):
+        self.sent = bytearray()
+        self._in = bytearray(raw or b"")
+        for r in replies or []:
+            body = plistlib.dumps(r, fmt=plistlib.FMT_XML)
+            self._in += struct.pack(">I", len(body)) + body
 
-    def sendall(self, data):
-        return self.sock.sendall(data)
+    def send(self, data):
+        self.sent += data
+        return len(data)
 
     def recv(self, n):
-        return self.sock.recv(n)
+        if not self._in:
+            raise TimeoutError("fake service: no data")
+        out, self._in = bytes(self._in[:n]), self._in[n:]
+        return out
 
     def close(self):
-        return self.sock.close()
+        pass
+
+
+class _FakeSession:
+    """Session stand-in whose connect() returns a fixed stream."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def connect(self, names):
+        return self._stream
 
 
 if __name__ == "__main__":

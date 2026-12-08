@@ -1,4 +1,4 @@
-# sb_installer.py — signboot v11.4: cai IPA da ky len iPhone qua RSD.
+# sb_installer.py — SignBoot v12: cai IPA da ky len iPhone qua RSD.
 #
 # Luong (theo siboot device/services.py, chi hoc PHUONG PHAP, code viet
 # lai 100% cua SignDev):
@@ -11,17 +11,15 @@
 #      hoi (Request=RSDCheckin roi Request=StartService) -> noi dang
 #      plist BE32 + XML.
 #   2) AFC: header 40 byte "CFA6LPAA" + entire_len + this_len +
-#      packet_num + operation (4x u64 little-endian — v11.3 SAI: dung
-#      header 32 byte (3x u64) nen may doc lenh sai); FileOpen:
-#      mode (u64) TRUOC roi moi duong dan (v11.3 SAI: duong dan truoc,
-#      mode sau); FileClose operation = 0x14 (v11.3 SAI: 0x13); Write
-#      tung chunk 1 MiB. Upload len /PublicStaging/signboot-<hex12>.ipa
-#      (ten ngau nhien, tranh dung ten cu).
+#      packet_num + operation (4x u64 little-endian); FileOpen:
+#      mode (u64) TRUOC roi moi duong dan; FileClose operation = 0x14;
+#      Write tung chunk 1 MiB. Upload len
+#      /PublicStaging/signboot-<hex12>.ipa (ten ngau nhien, tranh dung
+#      ten cu).
 #   3) InstallationProxy: gui plist {"Command": "Install",
 #      "ClientOptions": {"PackageType": "Developer"}, "PackagePath": ...}
 #      (do dai 4 byte big-endian + plist), doc tien trinh cho toi khi
-#      Status == "Complete". Xong thi XOA file IPA tren may (v11.3 de
-#      lai).
+#      Status == "Complete". Xong thi XOA file IPA tren may.
 #
 # GHI CHU THAN THAT: code nay da tu test offline voi mock server
 # (xem signboot.py --selftest), nhung CHUA test tren iPhone that.
@@ -33,9 +31,12 @@ import socket
 import struct
 import uuid
 
-import sb_rsd
-from sb_common import SignBootError, log, ok, warn
-from sb_rsd import AFC as RSD_AFC, INSTALL as RSD_INSTALL
+try:
+    from .sb_common import SignBootError, log, ok, warn
+    from .sb_rsd import AFC as RSD_AFC, INSTALL as RSD_INSTALL
+except ImportError:  # chay doc lap khi test
+    from sb_common import SignBootError, log, ok, warn
+    from sb_rsd import AFC as RSD_AFC, INSTALL as RSD_INSTALL
 
 # --- AFC ---
 AFC_MAGIC = b"CFA6LPAA"
@@ -469,3 +470,24 @@ def selftest_installer(tmpdir):
     except SignBootError as e:
         assert "Pair-Setup" in str(e), str(e)
     return True
+
+
+# ---------------------------------------------------------------- Tu test (v12)
+
+def _self_test():
+    """Test offline: upload AFC + Install + xoa file qua mock server
+    (khong can iPhone). Tra 0 neu dat."""
+    import shutil as _shutil
+    import tempfile as _tempfile
+    tmpdir = _tempfile.mkdtemp(prefix="sb_installer_test_")
+    try:
+        assert selftest_installer(tmpdir) is True
+        print("sb_installer self-test: AFC upload + Install + xoa "
+              "file (mock) OK")
+        return 0
+    finally:
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_test())
