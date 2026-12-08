@@ -173,7 +173,15 @@ def _run_flow(ipa_path=None, check_only=False, web=False,
         _set_step(2, "Ghép nối iPhone (Pair-Setup)")
         from signboot.sb_rppairing import rppairing_lockdown
         from signboot.sb_rsd import lockdown_get_values
-        session = rppairing_lockdown(pairing_server)
+        # on_paired: web nhay sang buoc 3 NGAY khi da co pairing
+        # (truoc khi tim cong + Pair-Verify) — v12.2 chi nhay buoc
+        # sau khi ca _lockdown_once tra ve nen web dung im o
+        # Pair-Setup trong luc tim cong.
+        session = rppairing_lockdown(
+            pairing_server,
+            on_paired=lambda: _set_step(
+                3, "Xác nhận lại + mở đường hầm "
+                   "(Pair-Verify → TLS → CDTunnel)"))
         _vlog("phien RPPairing mo, UDID tam: %s"
               % getattr(session, "udid", ""))
         _set_step(3, "Xác nhận lại + mở đường hầm "

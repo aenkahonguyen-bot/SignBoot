@@ -1,4 +1,14 @@
-# SignBoot 12.2 — Hướng dẫn
+# SignBoot 12.3 — Hướng dẫn
+
+## v12.3 sửa kẹt sau khi ghép nối xong (12:04, 08/12)
+
+- **Lỗi chính — Pair-Setup xong mà luồng đứng im:** máy thật ghép nối xong lúc 12:03:11 ("pairing saved") nhưng tới 12:03:38 web vẫn hiện "Ghép nối iPhone (Pair-Setup)", không load gì nữa. Có 3 lỗi chồng nhau, đã sửa hết:
+  - `set_paired()` đổi `step=3` nhưng KHÔNG đổi `step_title`, dòng quảng bá cũ cũng giữ nguyên — web mãi hiện tiêu đề Pair-Setup. Giờ `set_paired()` đổi luôn tiêu đề thành "Đã ghép nối — đang xác nhận lại…" và xóa dòng quảng bá cũ.
+  - `_run_flow` chỉ nhảy bước 3 SAU KHI cả `_lockdown_once` (tìm cổng + Pair-Verify + TLS + CDTunnel) trả về. Giờ có callback `on_paired`: web nhảy bước 3 NGAY khi đã có pairing, trước khi tìm cổng.
+  - `find_rppairing_port()` quét thầm lặng tới **90 giây** (16.383 cổng) mà không in một dòng nào nếu cổng 49152 đóng — đúng khoảng im lặng em thấy. Giờ quét tối đa 20 giây, log to từng giai đoạn (thử cổng 49152, đang quét đã thử N cổng, quét xong), và nếu 49152 im lặng hẳn (VPN có vấn đề) thì dừng ngay với hướng dẫn kiểm tra VPN thay vì quét vô ích.
+- **Lỗi rõ thay vì treo:** timeout khi đọc RPPairing (30 giây) giờ thành lỗi tiếng Việt rõ ràng, không còn traceback thô; lỗi không tìm thấy cổng cũng nói rõ 3 điểm cần kiểm tra (LocalDevVPN, Wi-Fi, Chế độ nhà phát triển) và nhắc file pairing vẫn còn, không cần Pair lại.
+- **Test mới (chạy qua TCP thật, không còn socketpair):** máy giả RPPairing trên 127.0.0.1:49152 trả lời knock + Pair-Verify M1–M3 — tìm cổng + Pair-Verify < 2 giây; M2 báo lỗi thì hiện lỗi rõ trong < 5 giây; quét không thấy máy thì hết trong hạn + có log bắt đầu/kết thúc; `on_paired` chạy trước `_lockdown_once`.
+- **Chưa test trên iPhone thật — Pair-Verify trở đi vẫn chỉ mock-proven.** Chạy thử từ đầu: xóa `Documents/.signboot`, chạy lệnh 1 dòng, mở Cài đặt > Chế độ nhà phát triển và đợi mục Pair hiện (không cần bấm nút web trước), rồi bấm Pair — lần này sau khi ghép nối xong, web phải nhảy sang "Đã ghép nối — đang xác nhận lại…" trong 1–2 giây.
 
 ## v12.2 sửa hết lỗi để chạy lại từ đầu (10:16, 08/12)
 

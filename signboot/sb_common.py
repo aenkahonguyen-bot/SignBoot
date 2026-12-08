@@ -16,7 +16,7 @@ import uuid
 # thay boot id doi (tab cu tro vao server moi).
 BOOT_ID = uuid.uuid4().hex
 
-VERSION = "12.2.0"
+VERSION = "12.3.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
@@ -358,10 +358,16 @@ class State:
             self.pin = pin
 
     def set_paired(self):
-        """Ghep noi xong: xoa PIN, nhay len buoc 3 ngay."""
+        """Ghep noi xong: xoa PIN, xoa dong quang ba cu, nhay len
+        buoc 3 ngay CA TIEU DE — web phai thoat khoi chu
+        "Ghép nối iPhone (Pair-Setup)" ngay luc nay, khong doi toi
+        khi rppairing_lockdown() tra ve (loi v12.2: step doi nhung
+        step_title giu nguyen)."""
         with self._lock:
             self.pin = ""
             self.step = 3
+            self.step_title = "Đã ghép nối — đang xác nhận lại…"
+            self.advertising = ""
             self.paired = True
 
     def set_advertising(self, text):
@@ -569,6 +575,19 @@ def _self_test():
         except TimeoutError as e:
             assert "5 phút" in str(e)
         print("PASS: State._wait (cancel + timeout)")
+        # set_paired: web phai thoat khoi chu Pair-Setup NGAY (loi
+        # v12.2: step doi 3 nhung step_title giu nguyen, dong quang
+        # ba cu van hien).
+        stp = State()
+        stp.set_step(2, "Ghép nối iPhone (Pair-Setup)")
+        stp.set_advertising("Đang quảng bá signboot-x.local — mở "
+                            "Cài đặt để Pair")
+        stp.set_paired()
+        assert stp.step == 3 and stp.paired is True
+        assert "Pair-Setup" not in stp.step_title, stp.step_title
+        assert "quảng bá" not in stp.advertising, stp.advertising
+        assert stp.pin == ""
+        print("PASS: set_paired doi ca step_title + xoa quang ba")
         # Log file + held + resume: dung SIGNBOOT_HOME tam de khong
         # viet vao ~/.signboot that.
         global _LOG_PATH, _LOG_PATH_TRIED
@@ -615,5 +634,5 @@ def _self_test():
             _LOG_PATH_TRIED = False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print("sb_common self-test: 5/5 passed")
+    print("sb_common self-test: 6/6 passed")
     return 0

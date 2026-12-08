@@ -345,32 +345,62 @@ def _remember_port(port):
         pass
 
 
-def find_rppairing_port():
+def find_rppairing_port(scan_deadline=20.0, scan_ports=None):
     """Find the RPPairing port on 10.7.0.1: saved port, then 49152,
-    then a parallel scan of 49153-65535 (32 threads, at most 90s,
-    0.3s per knock, skipping 62078). Returns the port or None."""
+    then a scan of the rest (32 threads, at most scan_deadline
+    seconds — v12.2 quet toi 90 giay ma KHONG IN GI DONG NAO nen
+    web/terminal dung im nhu treo). Moi giai doan deu log to qua
+    _log (len web log + siboot.log) de user thay may dang lam gi.
+    Neu 49152 im lang (connect timeout) thi VPN co van de — tra
+    None ngay, khong quet vo ich. scan_ports: chi de test."""
     first = [p for p in (_saved_port(), RPPAIRING_PORT) if p]
     for port in first:
         result = _knock(port, 5)
+        _log("RPPairing: thử cổng %d — %s"
+             % (port, {"answered": "máy trả lời",
+                       "closed": "đóng (không có gì nghe)",
+                       "silent": "không trả lời"}[result]))
         if result == "answered":
+            _log("RPPairing: cổng %d trả lời" % port)
+            _remember_port(port)
             return port
         if result == "silent":
+            _log("RPPairing: %s:%d không trả lời — kiểm tra "
+                 "LocalDevVPN đã Connect chưa, rồi chạy lại"
+                 % (RPPAIRING_HOST, port))
             return None
+    _log("RPPairing: cổng %d đóng — đang quét các cổng khác "
+         "(tối đa %.0f giây)…" % (RPPAIRING_PORT, scan_deadline))
     started = time.monotonic()
-    ports = [p for p in range(RPPAIRING_PORT + 1, 65536)
-             if p != 62078 and p not in first]
+    ports = (list(scan_ports) if scan_ports is not None
+             else [p for p in range(RPPAIRING_PORT + 1, 65536)
+                   if p != 62078 and p not in first])
+    tried = 0
+    last_log = 0.0
     with ThreadPoolExecutor(32) as pool:
         for at in range(0, len(ports), 32):
-            if time.monotonic() - started > 90:
+            if time.monotonic() - started > scan_deadline:
                 break
             chunk = ports[at:at + 32]
             results = list(pool.map(lambda p: (p, _knock(p)), chunk))
+            tried += len(chunk)
+            now = time.monotonic()
+            if now - last_log >= 5.0:
+                last_log = now
+                _log("RPPairing: đang quét cổng… đã thử %d cổng "
+                     "(%.0f giây)" % (tried, now - started))
             found = next((p for p, k in results if k == "answered"), None)
             if found:
+                _log("RPPairing: tìm thấy cổng %d" % found)
                 _remember_port(found)
                 return found
             if all(k == "silent" for _, k in results):
+                _log("RPPairing: các cổng đều im lặng — kiểm tra "
+                     "LocalDevVPN")
                 return None
+    _log("RPPairing: quét xong %.0f giây, không thấy cổng nào — "
+         "kiểm tra LocalDevVPN + Chế độ nhà phát triển"
+         % (time.monotonic() - started))
     return None
 
 
@@ -383,13 +413,18 @@ class RPPairingSocket:
         self.port = port if port is not None else find_rppairing_port()
         if not self.port:
             raise SignBootError(
-                "no RPPairing port found on %s (tried 49152-65535). "
-                "Make sure LocalDevVPN is Connected and Developer Mode "
-                "is on." % RPPAIRING_HOST)
+                "Không tìm thấy cổng RPPairing trên %s — máy đã Pair "
+                "nhưng không nối được qua LocalDevVPN. Kiểm tra: "
+                "1) LocalDevVPN đang Connect, 2) iPhone đang mở "
+                "Wi-Fi, 3) Chế độ nhà phát triển đang bật, rồi chạy "
+                "lại. File pairing vẫn còn, không cần Pair lại."
+                % RPPAIRING_HOST)
         self.sock = socket.create_connection((RPPAIRING_HOST, self.port),
                                              timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(30)
+        _log("RPPairing: đã nối %s:%d — đang gửi Pair-Verify"
+             % (RPPAIRING_HOST, self.port))
         self.seq = 0
         self.enc_seq = 0
         self.client_cipher_key = None
@@ -415,6 +450,14 @@ class RPPairingSocket:
             except (ConnectionResetError, BrokenPipeError,
                     ConnectionAbortedError) as exc:
                 raise SignBootError("RPPairing connection reset (%s)" % exc)
+            except socket.timeout:
+                # Timeout tho (socket.timeout) khong duoc de roi
+                # xuong dang traceback tho — phai thanh loi ro de
+                # web hien cho user thay vi treo im.
+                raise SignBootError(
+                    "RPPairing hết thời gian chờ trả lời (30 giây) — "
+                    "iPhone có thể đã ngắt kết nối, chạy lại để thử "
+                    "tiếp (file pairing vẫn còn, không cần Pair lại)")
             if not chunk:
                 raise SignBootError("RPPairing connection closed")
             buf += chunk
@@ -683,9 +726,13 @@ def _lockdown_once(pairing):
     # Kiem tra duong truoc khi go cong (siboot session.py route()):
     # Wi-Fi (en0) truoc, roi UDP echo toi 10.7.0.1 (LocalDevVPN).
     # Loi Wi-Fi va loi VPN khac nhau, khong dung chung 1 thong bao.
+    _log("Đã ghép nối xong — đang xác nhận lại với iPhone "
+         "(Pair-Verify)…")
+    _log("Đang kiểm tra đường tới iPhone (Wi-Fi + LocalDevVPN)…")
     problem = route()
     if problem is not None:
         raise SignBootError(problem)
+    _log("Đường tới iPhone OK — đang tìm cổng RPPairing…")
     try:
         sock = RPPairingSocket()
     except Exception as exc:
@@ -725,6 +772,7 @@ def _lockdown_once(pairing):
             if kind == "vpn":
                 raise SignBootError(_VPN_MSG % exc)
             raise
+        _log("Pair-Verify xong — đang mở cổng tunnel…")
         client_key, server_key = _derive_main_ciphers(shared_secret)
         sock.client_cipher_key = client_key
         sock.server_cipher_key = server_key
@@ -737,6 +785,7 @@ def _lockdown_once(pairing):
         if not port:
             raise SignBootError("createListener returned no port: %s"
                                 % str(resp)[:300])
+        _log("Đã mở cổng tunnel %d — đang bắt tay CDTunnel…" % port)
         tun_sock = socket.create_connection((RPPAIRING_HOST, port),
                                             timeout=15)
         tun_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -771,6 +820,7 @@ def _lockdown_once(pairing):
                 pass
             raise
         handed_off = True
+        _log("Đường hầm xong (RSD cổng %d) — đang lấy UDID…" % rsd_port)
         tunnel_info = {"tunnel": tunnel, "rsd_port": rsd_port,
                        "client_ip": client_ip, "server_ip": server_ip,
                        "mtu": mtu, "peer_udid": peer_udid}
@@ -785,13 +835,16 @@ def _lockdown_once(pairing):
                 pass
 
 
-def rppairing_lockdown(pairing_server=None):
+def rppairing_lockdown(pairing_server=None, on_paired=None):
     """Open an RSD session over RPPairing. Pair-Setup first if there is
     no saved device pairing; on a stale pairing, back it up, delete it
     and re-run Pair-Setup (at most 3 recoveries). VPN errors keep the
     file and raise with a checklist. pairing_server: an already
     started _PairSetupServer (advertising since tool start) to wait
-    for instead of starting a second one."""
+    for instead of starting a second one. on_paired: goi NGAY khi
+    da co pairing (truoc khi _lockdown_once bat dau quet cong) de
+    web nhay sang buoc xac nhan — v12.2 khong co callback nay nen
+    web dung o "Pair-Setup" suot thoi gian tim cong + Pair-Verify."""
     pairing = _load_pairing()
     if not pairing or not pairing.get("device_ed_public_b64"):
         if pairing_server is not None and not pairing_server.expired():
@@ -801,6 +854,11 @@ def rppairing_lockdown(pairing_server=None):
         else:
             _log("No saved device pairing — running Pair-Setup first")
             pairing = run_pair_setup(STATE)
+    if callable(on_paired):
+        try:
+            on_paired()
+        except Exception:
+            pass
     recoveries = 0
     while True:
         try:
@@ -1003,4 +1061,229 @@ def _self_test():
         PAIRING_FILE, PLIST_FILE = old_pair, old_plist
     print("sb_rppairing self-test: M1/M2 + route + createListener + "
           "pairing.plist OK")
+    # --- v12.3: tai hien dung kich ban may that 12:03 08/12 ---
+    # Pair-Setup xong, pairing da luu — luong phai toi Pair-Verify
+    # trong 2 giay va web phai thoat khoi chu "Pair-Setup", khong
+    # duoc dung im. Mock cu dung socketpair nen khong bao gio chay
+    # qua find_rppairing_port()/RPPairingSocket — test nay dung TCP
+    # that tren 127.0.0.1:49152 (may gia tra loi knock + Pair-Verify
+    # M1-M3 nhu iPhone that).
+    import base64 as _b64
+
+    def _frame(sock, obj):
+        data = json.dumps(obj, sort_keys=True,
+                          separators=(",", ":")).encode()
+        sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+
+    def _read_frame(sock):
+        hdr = b""
+        while len(hdr) < 11:
+            chunk = sock.recv(11 - len(hdr))
+            assert chunk, "may gia dong ket noi giua chung"
+            hdr += chunk
+        assert hdr[:9] == MAGIC
+        (n,) = struct.unpack(">H", hdr[9:11])
+        raw = b""
+        while len(raw) < n:
+            raw += sock.recv(n - len(raw))
+        return json.loads(raw.decode())
+
+    def _pairing_reply(tlv):
+        return {"message": {"plain": {"_0": {"event": {"_0": {
+            "pairingData": {"_0": {
+                "data": _b64.b64encode(tlv).decode(),
+                "kind": "verifyManualPairing",
+                "startNewSession": True}}}}}}}}
+
+    def _read_frame_or_none(sock):
+        hdr = b""
+        try:
+            while len(hdr) < 11:
+                chunk = sock.recv(11 - len(hdr))
+                if not chunk:
+                    return None
+                hdr += chunk
+        except OSError:
+            return None
+        if hdr[:9] != MAGIC:
+            return None
+        (n,) = struct.unpack(">H", hdr[9:11])
+        raw = b""
+        try:
+            while len(raw) < n:
+                chunk = sock.recv(n - len(raw))
+                if not chunk:
+                    return None
+                raw += chunk
+        except OSError:
+            return None
+        try:
+            return json.loads(raw.decode())
+        except Exception:
+            return None
+
+    def _fake_rp_server(port, mode, ready):
+        """May gia RPPairing tren TCP that: tra loi knock (handshake)
+        roi xu ly Pair-Verify. mode="ok": M2 (khong EncryptedData)
+        + M4; mode="m2-error": M2 bao loi. Chap nhan nhieu ket noi
+        (knock dong sau 9 byte, Pair-Verify mo ket noi moi)."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        deadline = time.time() + 5.0
+        while True:
+            try:
+                srv.bind(("127.0.0.1", port))
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.1)
+        srv.listen(4)
+        srv.settimeout(10)
+        ready.append(True)
+        try:
+            for _ in range(4):
+                try:
+                    conn, _addr = srv.accept()
+                except socket.timeout:
+                    return
+                conn.settimeout(5)
+                try:
+                    req = _read_frame_or_none(conn)
+                    if req is None or "handshake" not in json.dumps(req):
+                        continue
+                    try:
+                        _frame(conn, {"message": {"plain": {"_0": {
+                            "response": {"_1": {"handshake": {"_0": {
+                                "peerDeviceInfo": {
+                                    "udid": "FAKE-UDID-1234"}}}}}}}}})
+                    except OSError:
+                        continue  # knock: client dong ngay sau 9 byte
+                    req = _read_frame_or_none(conn)
+                    if req is None:
+                        continue  # knock: client dong sau 9 byte
+                    inner = req["message"]["plain"]["_0"]["event"]["_0"]
+                    m1 = _tlv_dict(_b64.b64decode(
+                        inner["pairingData"]["_0"]["data"]))
+                    assert m1.get(_T_STATE) == b"\x01"
+                    assert len(m1.get(_T_PUBLIC_KEY, b"")) == 32
+                    if mode == "m2-error":
+                        _frame(conn, _pairing_reply(tlv_encode(
+                            [(_T_STATE, b"\x02"),
+                             (_T_ERROR, b"\x02")])))
+                        return
+                    _x_priv, _x_pub = x25519_keypair()
+                    _frame(conn, _pairing_reply(tlv_encode(
+                        [(_T_STATE, b"\x02"),
+                         (_T_PUBLIC_KEY, _x_pub)])))
+                    req = _read_frame_or_none(conn)
+                    assert req is not None
+                    inner = req["message"]["plain"]["_0"]["event"]["_0"]
+                    m3 = _tlv_dict(_b64.b64decode(
+                        inner["pairingData"]["_0"]["data"]))
+                    assert m3.get(_T_STATE) == b"\x03"
+                    assert _T_ENCRYPTED_DATA in m3
+                    _frame(conn, _pairing_reply(tlv_encode(
+                        [(_T_STATE, b"\x04")])))
+                    return
+                finally:
+                    conn.close()
+        finally:
+            srv.close()
+
+    global RPPAIRING_HOST
+    _old_host = RPPAIRING_HOST
+    try:
+        RPPAIRING_HOST = "127.0.0.1"
+        # (a) Tim cong + Pair-Verify OK trong 2 giay.
+        ready = []
+        threading.Thread(target=_fake_rp_server,
+                         args=(49152, "ok", ready), daemon=True).start()
+        for _ in range(50):
+            if ready:
+                break
+            time.sleep(0.1)
+        assert ready, "may gia RPPairing khong mo duoc cong 49152"
+        _t0 = time.monotonic()
+        assert find_rppairing_port() == 49152
+        _dt = time.monotonic() - _t0
+        assert _dt < 2.0, "tim cong mat %.1fs (phai < 2s)" % _dt
+        pairing = {"identifier": "TEST-HOST-ID",
+                   "device_ed_public_b64": _b64.b64encode(b"D" * 32).decode(),
+                   "ed_private_seed_b64": _b64.b64encode(b"S" * 32).decode()}
+        _t0 = time.monotonic()
+        sock = RPPairingSocket(port=49152)
+        try:
+            sock.send_plain({"request": {"_0": {"handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": True},
+                "wireProtocolVersion": WIRE}}}}})
+            _reply = sock.recv_plain()
+            secret = pair_verify(sock, pairing)
+        finally:
+            sock.close()
+        assert len(secret) == 32
+        _dt = time.monotonic() - _t0
+        assert _dt < 2.0, "Pair-Verify mat %.1fs (phai < 2s)" % _dt
+        print("PASS: tim cong 49152 + Pair-Verify qua TCP that < 2s")
+        # (b) Pair-Verify loi phai no loi RO trong 5 giay, khong treo.
+        ready = []
+        threading.Thread(target=_fake_rp_server,
+                         args=(49152, "m2-error", ready),
+                         daemon=True).start()
+        for _ in range(50):
+            if ready:
+                break
+            time.sleep(0.1)
+        assert ready, "may gia M2-error khong mo duoc cong 49152"
+        _t0 = time.monotonic()
+        sock = RPPairingSocket(port=49152)
+        try:
+            sock.send_plain({"request": {"_0": {"handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": True},
+                "wireProtocolVersion": WIRE}}}}})
+            _reply = sock.recv_plain()
+            try:
+                pair_verify(sock, pairing)
+                raise AssertionError("M2 loi phai raise SignBootError")
+            except SignBootError as exc:
+                assert "M2 error" in str(exc), exc
+        finally:
+            sock.close()
+        _dt = time.monotonic() - _t0
+        assert _dt < 5.0, "M2 loi mat %.1fs moi bao (phai < 5s)" % _dt
+        print("PASS: Pair-Verify loi hien ro trong %.1fs" % _dt)
+        # (c) Quet khong thay may: phai het trong han + log ro (bat
+        # dau + ket thuc), khong quet im 90 giay nhu v12.2. Dong
+        # "đang quét cổng… đã thử N cổng" chi hien moi 5 giay trong
+        # luc quet dai — quet nhanh thi chi co dong bat dau/ket thuc.
+        _logs_before = len(STATE.logs)
+        _t0 = time.monotonic()
+        assert find_rppairing_port(scan_deadline=2.0,
+                                   scan_ports=range(49153, 49173)) is None
+        _dt = time.monotonic() - _t0
+        assert _dt < 5.0, "quet rong mat %.1fs (phai < 5s)" % _dt
+        _new_logs = " ".join(STATE.logs[_logs_before:])
+        assert "đang quét các cổng khác" in _new_logs, _new_logs[-500:]
+        assert "quét xong" in _new_logs, _new_logs[-500:]
+        print("PASS: quet khong thay may het trong %.1fs + co log "
+              "bat dau/ket thuc" % _dt)
+        # (d) on_paired chay TRUOC _lockdown_once: web nhay buoc 3
+        # ngay khi da co pairing, khong doi het tim cong.
+        _order = []
+        _old_load = _load_pairing
+        _old_once = _lockdown_once
+        try:
+            globals()["_load_pairing"] = lambda: dict(pairing)
+            globals()["_lockdown_once"] = lambda p: _order.append(
+                "lockdown") or "SESSION-GIA"
+            rppairing_lockdown(
+                on_paired=lambda: _order.append("paired"))
+            assert _order == ["paired", "lockdown"], _order
+        finally:
+            globals()["_load_pairing"] = _old_load
+            globals()["_lockdown_once"] = _old_once
+        print("PASS: on_paired chay truoc _lockdown_once")
+    finally:
+        RPPAIRING_HOST = _old_host
+    print("sb_rppairing self-test: them 4 test v12.3 OK")
     return 0
