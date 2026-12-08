@@ -96,13 +96,40 @@ def _tcp_probe(host, port, timeout=3.0):
     return True
 
 
+def check_localdev_detail(host=RPPAIRING_HOST, rppairing_port=49152,
+                          lockdown_port=62078):
+    """(rp_open, lockdown_open): cong nao cua LocalDevVPN dang tra
+    loi. Chi mo ket noi TCP roi dong ngay — KHONG gui bat ky byte
+    nao (gui QueryType vao cong RPPairing bi reset)."""
+    return (_tcp_probe(host, rppairing_port),
+            _tcp_probe(host, lockdown_port))
+
+
 def check_localdev(host=RPPAIRING_HOST, rppairing_port=49152,
                    lockdown_port=62078):
     """True neu noi duoc toi RPPairing (49152) hoac lockdownd (62078)
     qua LocalDevVPN. Chi mo ket noi TCP roi dong ngay — KHONG gui
     bat ky byte nao (gui QueryType vao cong RPPairing bi reset)."""
-    return (_tcp_probe(host, rppairing_port)
-            or _tcp_probe(host, lockdown_port))
+    rp_open, ld_open = check_localdev_detail(host, rppairing_port,
+                                             lockdown_port)
+    return rp_open or ld_open
+
+
+def _localdev_warning(rp_open, ld_open):
+    """Canh bao khi chi lockdownd (62078) tra loi ma RPPairing
+    (49152) khong mo: VPN noi duoc nhung may chua mo cong
+    Pair-Verify — kiem tra buoc 1 chi tra True/False chung chung
+    nen loi nay bi giau (loi may that 12:16 08/12: buoc 1 qua,
+    buoc 3 moi chet vi khong thay cong). Tra "" neu khong co gi
+    can canh bao."""
+    if not rp_open and ld_open:
+        return ("LocalDevVPN nối được qua lockdownd (62078) nhưng cổng "
+                "Pair-Verify (49152) chưa mở — bình thường trước khi "
+                "Pair; sau khi ghép nối xong máy sẽ mở cổng này và "
+                "luồng sẽ chờ tối đa 60 giây. Nếu sau đó vẫn không "
+                "nối được: kiểm tra LocalDevVPN đang Connect + Chế độ "
+                "nhà phát triển đang bật.")
+    return ""
 
 
 def _trigger_local_network_prompt(webui_port=None):
@@ -149,9 +176,13 @@ def _run_flow(ipa_path=None, check_only=False, web=False,
     web=False -> hoi o terminal. pairing_server: Pair-Setup server da
     chay tu luc mo tool (quang ba truoc ca khi bam nut)."""
     try:
-        # [1/7] Kiem tra LocalDevVPN
+        # [1/7] Kiem tra LocalDevVPN — bao ro cong nao tra loi
+        # (RPPairing 49152 / lockdownd 62078), khong dung chung 1
+        # True/False: chi 62078 mo ma 49152 dong thi buoc 1 van
+        # "qua" roi buoc 3 moi chet vi khong thay cong.
         _set_step(1, "Kiểm tra LocalDevVPN + mạng")
-        if not check_localdev():
+        rp_open, ld_open = check_localdev_detail()
+        if not rp_open and not ld_open:
             print("Chua noi duoc iPhone qua LocalDevVPN (10.7.0.1:49152 "
                   "va :62078 deu dong).")
             if check_only:
@@ -163,6 +194,10 @@ def _run_flow(ipa_path=None, check_only=False, web=False,
                     return 1
             else:
                 return 2
+        _warn = _localdev_warning(rp_open, ld_open)
+        if _warn:
+            print(_warn)
+            STATE.add_log(_warn)
         if check_only:
             print("Kiem tra xong.")
             return 0
@@ -415,6 +450,52 @@ def _self_test_check_localdev():
                               lockdown_port=59998), \
         "check_localdev phai False khi ca 2 cong deu dong"
     print("  ✓ check_localdev: connect-only, khong gui du lieu")
+    # v12.4: check_localdev_detail() bao ro cong nao mo — truong hop
+    # chi 62078 mo ma 49152 dong phai hien canh bao cu the (may that
+    # 12:16 08/12: buoc 1 qua, buoc 3 moi chet vi khong thay cong).
+    import time as _time2
+
+    def _listener():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5)
+        port = srv.getsockname()[1]
+
+        def _accept_loop():
+            end = _time2.monotonic() + 5
+            while _time2.monotonic() < end:
+                try:
+                    conn, _a = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            srv.close()
+        threading.Thread(target=_accept_loop, daemon=True).start()
+        return port
+    _rp = _listener()
+    _ld = _listener()
+    assert check_localdev_detail(host="127.0.0.1", rppairing_port=_rp,
+                                 lockdown_port=_ld) == (True, True)
+    assert check_localdev_detail(host="127.0.0.1", rppairing_port=59997,
+                                 lockdown_port=_ld) == (False, True)
+    assert check_localdev_detail(host="127.0.0.1", rppairing_port=_rp,
+                                 lockdown_port=59998) == (True, False)
+    assert check_localdev_detail(host="127.0.0.1", rppairing_port=59997,
+                                 lockdown_port=59998) == (False, False)
+    _w = _localdev_warning(False, True)
+    assert "49152" in _w and "62078" in _w, _w
+    assert _localdev_warning(True, True) == ""
+    assert _localdev_warning(True, False) == ""
+    assert _localdev_warning(False, False) == ""
+    print("  ✓ check_localdev_detail: bao ro tung cong + canh bao "
+          "62078-mo/49152-dong")
     return 0
 
 
@@ -594,9 +675,23 @@ def main():
     pairing_server = None
     try:
         from signboot.sb_pairsetup import start_pair_setup
-        pairing_server = start_pair_setup(STATE)
-        print("Dang quang ba de Pair — mo Cai dat > Che do nha phat "
-              "trien de thay muc Pair.")
+        try:
+            from signboot.sb_rppairing import has_saved_pairing
+        except ImportError:
+            from sb_rppairing import has_saved_pairing
+        if has_saved_pairing():
+            # Da co pairing: KHONG quang ba identity Pair-Setup moi
+            # — khong thi may lai hien muc Pair moi, user bam vao
+            # nhap PIN cho mot luot ghep noi ma luong chinh khong
+            # can; luong chinh that bai va thoat giua chung thi
+            # dien thoai ket o man hinh nhap PIN (may that 12:19
+            # 08/12). Luong se di thang toi cho cong + Pair-Verify.
+            print("Da co file pairing — khong quang ba Pair-Setup "
+                  "moi, chay thang toi xac nhan lai.")
+        else:
+            pairing_server = start_pair_setup(STATE)
+            print("Dang quang ba de Pair — mo Cai dat > Che do nha "
+                  "phat trien de thay muc Pair.")
     except Exception as e:
         print("Chua quang ba duoc luc mo tool (%s: %s) — se thu lai o "
               "buoc ghep noi." % (type(e).__name__, e))

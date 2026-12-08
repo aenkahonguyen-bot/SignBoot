@@ -631,10 +631,21 @@ def _handle_conn(sock, addr, session):
                  % WIRE)
             raw = _recv_tlv(conn, M1_TIMEOUT)
             decoded = _tlv_dict(raw)
-            if decoded.get(_T_STATE) != b"\x01":
-                raise SignBootError("expected M1 after handshake, got "
-                                    "State=%s" % decoded.get(_T_STATE))
-            return _handle_m1(conn, session)
+            if decoded.get(_T_STATE) == b"\x01":
+                return _handle_m1(conn, session)
+            # Dien thoai co the mo ket noi moi cho M3/M5 va bat tay
+            # lai truoc: chap nhan ca 3 trang thai o day, khong duoc
+            # diet ket noi vi "expected M1" — truoc day M3 sau
+            # handshake bi diet, dien thoai doi M4 mai nen ket o man
+            # hinh nhap PIN (loi may that 12:19 08/12).
+            if decoded.get(_T_STATE) == b"\x03" and session.claim(
+                    "awaiting_m3", "m3_claimed"):
+                return _handle_m3(conn, session, raw)
+            if decoded.get(_T_STATE) == b"\x05" and session.claim(
+                    "awaiting_m5", "m5_claimed"):
+                return _handle_m5(conn, session, raw)
+            raise SignBootError("expected M1/M3/M5 after handshake, got "
+                                "State=%s" % decoded.get(_T_STATE))
         tlv = _extract_tlv(frame)
         if tlv is None:
             raise SignBootError("first frame was neither handshake nor "
@@ -981,3 +992,127 @@ def _self_test():
             os.environ["SIGNBOOT_HOME"] = old_home
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
+    # --- v12.4: M3/M5 sau handshake tren ket noi moi ---
+    # Dien thoai co the mo ket noi moi cho M3/M5 va bat tay lai
+    # truoc: truoc day tool diet ket noi vi "expected M1 after
+    # handshake", dien thoai doi M4 mai nen ket o man hinh nhap
+    # PIN (may that 12:19 08/12). Test dung socketpair that.
+    import base64 as _b64
+
+    def _send_frame(sock, obj):
+        data = json.dumps(obj, sort_keys=True,
+                          separators=(",", ":")).encode()
+        sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
+
+    def _recv_frame(sock):
+        hdr = b""
+        while len(hdr) < 11:
+            chunk = sock.recv(11 - len(hdr))
+            assert chunk, "tool dong ket noi giua chung"
+            hdr += chunk
+        assert hdr[:9] == MAGIC
+        (n,) = struct.unpack(">H", hdr[9:11])
+        raw = b""
+        while len(raw) < n:
+            raw += sock.recv(n - len(raw))
+        return json.loads(raw.decode())
+
+    def _hs_frame():
+        return {"message": {"plain": {"_0": {"request": {"_0": {
+            "handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": False},
+                "wireProtocolVersion": 26}}}}}}},
+            "originatedBy": "host", "sequenceNumber": 0}
+
+    def _pairing_frame2(tlv):
+        return {"message": {"plain": {"_0": {"event": {"_0": {
+            "pairingData": {"_0": {
+                "data": _b64.b64encode(tlv).decode(),
+                "startNewSession": False,
+                "kind": "setupManualPairing"}}}}}}}}
+
+    def _run_tool(sock, sess, errors):
+        try:
+            _handle_conn(sock, ("127.0.0.1", 1), sess)
+        except Exception as exc:  # noqa: BLE001 - tra ve main thread
+            errors.append(exc)
+
+    # (1) M3 sau handshake: proof sai -> M4 loi, khong diet ket noi.
+    _st = _FakeState()
+    _sess = _Session(_st)
+    _sess.issue_pin()
+    _sess.stage = "awaiting_m3"
+    _tool, _phone = socket.socketpair()
+    _phone.settimeout(10)
+    _errs = []
+    _th = threading.Thread(target=_run_tool, args=(_tool, _sess, _errs),
+                           daemon=True)
+    _th.start()
+    _send_frame(_phone, _hs_frame())
+    _resp = _recv_frame(_phone)
+    assert "response" in _resp["message"]["plain"]["_0"], _resp
+    _m3 = tlv_encode([(_T_STATE, b"\x03"),
+                      (_T_PUBLIC_KEY, bytes(range(32))),
+                      (_T_PROOF, bytes(range(32, 64)))])
+    _send_frame(_phone, _pairing_frame2(_m3))
+    _m4 = _recv_frame(_phone)
+    _m4_tlv = _tlv_dict(_extract_tlv(_m4))
+    assert _m4_tlv.get(_T_STATE) == b"\x04", _m4_tlv
+    assert _T_ERROR in _m4_tlv, _m4_tlv
+    _th.join(timeout=5)
+    assert not _errs, _errs
+    _phone.close()
+    print("PASS: M3 sau handshake duoc xu ly (M4 loi), khong diet "
+          "ket noi")
+    # (2) M5 sau handshake: thieu pubkey/signature -> chi canh bao,
+    # M6 gui, pairing luu.
+    _tmp3 = tempfile.mkdtemp(prefix="sb_pairsetup_hs5_")
+    _old_home3 = os.environ.get("SIGNBOOT_HOME")
+    os.environ["SIGNBOOT_HOME"] = _tmp3
+    try:
+        _st2 = _FakeState()
+        _sess2 = _Session(_st2)
+        _sess2.session_key = secrets.token_bytes(64)
+        _sess2.device_a = 999
+        _sess2.stage = "awaiting_m5"
+        _key2 = _cipher_key(_sess2.session_key)
+        _dev_info2 = {"accountID": "PEER-HS5", "name": "iPhone HS5",
+                      "model": "iPhone18,2",
+                      "remotepairing_udid": "UDID-HS5",
+                      "altIRK": bytes(range(16))}
+        _m5_plain = tlv_encode([(_T_IDENTIFIER, b"TLV-HS5"),
+                                (_T_INFO, opack_encode(_dev_info2))])
+        _m5_enc = chacha_encrypt(_key2, _nonce("PS-Msg05"), _m5_plain)
+        _m5 = tlv_encode([(_T_STATE, b"\x05"),
+                          (_T_ENCRYPTED_DATA, _m5_enc)])
+        _tool2, _phone2 = socket.socketpair()
+        _phone2.settimeout(10)
+        _errs2 = []
+        _th2 = threading.Thread(target=_run_tool,
+                                args=(_tool2, _sess2, _errs2),
+                                daemon=True)
+        _th2.start()
+        _send_frame(_phone2, _hs_frame())
+        _resp2 = _recv_frame(_phone2)
+        assert "response" in _resp2["message"]["plain"]["_0"], _resp2
+        _send_frame(_phone2, _pairing_frame2(_m5))
+        _m6 = _recv_frame(_phone2)
+        _m6_items = tlv_decode(_extract_tlv(_m6))
+        assert _m6_items[0][0] == _T_ENCRYPTED_DATA
+        assert _m6_items[1][0] == _T_STATE
+        assert dict(_m6_items)[_T_STATE] == b"\x06"
+        _th2.join(timeout=5)
+        assert not _errs2, _errs2
+        assert _st2.paired is True
+        with open(os.path.join(_tmp3, "pairing.plist"), "rb") as f:
+            _rec = plistlib.load(f)
+        assert _rec["peer_identifier"] == "PEER-HS5"
+        _phone2.close()
+        print("PASS: M5 sau handshake duoc xu ly (M6 gui, pairing luu)")
+    finally:
+        if _old_home3 is None:
+            os.environ.pop("SIGNBOOT_HOME", None)
+        else:
+            os.environ["SIGNBOOT_HOME"] = _old_home3
+        import shutil
+        shutil.rmtree(_tmp3, ignore_errors=True)

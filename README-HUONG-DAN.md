@@ -1,3 +1,13 @@
+# SignBoot 12.4 — Hướng dẫn
+
+## v12.4 sửa cổng Pair-Verify không thấy + kẹt màn hình nhập PIN (12:16–12:19, 08/12)
+
+- **Lỗi chính — cổng 49152 không thấy ngay sau khi ghép nối xong:** máy thật ghép nối xong, tới bước xác nhận lại thì báo \"Không tìm thấy cổng RPPairing trên 10.7.0.1\" và cả lượt chạy thất bại. Nguyên nhân: iOS mở cổng nghe RPPairing chậm sau khi Pair-Setup xong, mà v12.3 gõ 49152 đúng 1 lần không thấy là quét ngay các cổng khác (không bao giờ gõ lại 49152) rồi thất bại sau 20 giây. Giờ sau khi ghép nối xong, luồng **chờ và gõ lại cổng 49152 mỗi 2 giây trong tối đa 60 giây** (có log tiến độ ra terminal + nhật ký web, không im lặng), chỉ khi hết 60 giây mới quét các cổng khác rồi mới báo lỗi rõ.
+- **Bước 1 kiểm tra VPN nói dối:** trước đây bước 1 chỉ trả True/False chung — chỉ cổng lockdownd 62078 mở mà 49152 đóng thì bước 1 vẫn \"qua\", tới bước 3 mới chết. Giờ bước 1 báo rõ cổng nào mở (RPPairing 49152 / lockdownd 62078), và khi chỉ 62078 mở thì hiện cảnh báo cụ thể ngay từ đầu.
+- **Kẹt màn hình nhập PIN (12:19):** user nhập xong 6 số mà màn hình PIN không nhúc nhích. Tìm ra 2 lỗi: (1) điện thoại có thể mở kết nối mới cho M3/M5 và bắt tay lại trước — trước đây tool diệt kết nối vì \"expected M1 after handshake\", điện thoại đợi M4 mãi. Giờ sau handshake chấp nhận cả M1, M3 và M5. (2) Chạy lại khi đã có file pairing thì tool vẫn quảng bá identity Pair-Setup mới — máy lại hiện mục Pair mới, user bấm vào nhập PIN cho một lượt ghép nối mà luồng chính không cần, luồng chính thất bại và thoát giữa chừng thì điện thoại kẹt ở màn hình PIN. Giờ đã có pairing thì không quảng bá Pair-Setup mới nữa, luồng đi thẳng tới chờ cổng + Pair-Verify. Đường M3→M4→M6 đã rà soát: M4 gửi ngay sau khi kiểm tra xong (không có ghi file/tạo khóa ở giữa), M6 gửi trước khi ghi file pairing.
+- **Test mới:** cổng 49152 mở muộn 10 giây sau ghép nối — luồng chờ và tìm thấy; chỉ 62078 mở mà 49152 không mở — hiện cảnh báo cụ thể; chạy lại khi đã có file pairing — bỏ qua Pair-Setup (không PIN mới), đi thẳng Pair-Verify; M3/M5 sau handshake trên kết nối mới — xử lý đúng, không diệt kết nối.
+- **Chưa test trên iPhone thật — Pair-Verify trở đi vẫn chỉ mock-proven.** Chạy thử: kiểm tra LocalDevVPN đang Connect, rồi chạy lại lệnh 1 dòng (không cần hủy ghép nối, không cần xóa thư mục, không cần nhập PIN mới — file pairing vẫn còn).
+
 # SignBoot 12.3 — Hướng dẫn
 
 ## v12.3 sửa kẹt sau khi ghép nối xong (12:04, 08/12)
