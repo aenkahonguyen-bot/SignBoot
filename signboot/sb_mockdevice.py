@@ -6,6 +6,12 @@
 #   LUONG THAT cua host (sb_pairing.connect_lockdown) trong 1 lan chay,
 #   khong can iPhone that; send_m5 co the ky theo 3 material (spec /
 #   host_pub / legacy / bad) de test M5; test (15) tron luong, (16) M5.
+# v11.4 (2026-12-08): MockRPPairingServer noi theo dung dang MAY THAT
+#   (siboot): Pair-Verify qua event LONG trong message.plain, TLS-PSK
+#   identity RONG, CDTunnel handshake tra dia chi IPv6 + cong RSD,
+#   RSD (HTTP/2 + RemoteXPC) qua MockRSDServer, lockdownd/AFC/
+#   InstallationProxy la dich vu RSD rieng (khong con lockdownd tran
+#   62078); test (15) doi sang RSD API, test (23) tron chuoi day du.
 # v9.0 (2026-12-07): mock doi theo dang BariStore (forRequestIdentifier=0
 #   SO NGUYEN, KHONG correlationIdentifier) — tu choi dang echo v8.9;
 #   them test (7): M1 cham 20 giay tren CUNG ket noi (mo phong nhap
@@ -80,6 +86,317 @@ from sb_tlspsk import (TLSRecordLayer, _finished_verify_data,
 HANDSHAKE_DEADLINE = 5.0
 MOCK_DEVICE_IDENT = "MOCK-DEVICE-1"
 MOCK_MODEL = "iPhone18,2"
+
+# v11.4 — cong dich vu RSD cua mock (may that dung cong ngau nhien,
+# mock dung cong co dinh de test de doc): RSD 54232, lockdownd 2222,
+# AFC 1111, InstallationProxy 3333.
+MOCK_RSD_PORT = 54232
+MOCK_LOCKDOWN_PORT = 2222
+MOCK_AFC_PORT = 1111
+MOCK_PROXY_PORT = 3333
+MOCK_UDID = "MOCK-UDID-00000000000000000000000000000000"
+MOCK_SERVICES = {
+    "com.apple.afc.shim.remote": MOCK_AFC_PORT,
+    "com.apple.mobile.lockdown.remote.trusted": MOCK_LOCKDOWN_PORT,
+    "com.apple.mobile.lockdown.remote.untrusted": MOCK_LOCKDOWN_PORT,
+    "com.apple.mobile.installation_proxy.shim.remote": MOCK_PROXY_PORT,
+}
+MOCK_PROPERTIES = {
+    "UniqueDeviceID": MOCK_UDID,
+    "DeviceName": "Mock iPhone",
+    "ProductVersion": "27.0",
+    "ProductType": "iPhone18,2",
+}
+
+
+class _TunnelClosed(Exception):
+    """Duong ham CDTunnel chet giua chung (host dong phien / RST) —
+    ket thuc binh thuong, KHONG phai loi cua mock."""
+
+
+class _TunnelStream:
+    """Luong byte 2 chieu cho 1 ket noi TCP ao trong CDTunnel (mock):
+    feed() dua byte vao tu phia mang, recv(n) doc nhu socket,
+    sendall(data) goi ham gui cua mux. Dung cho ca MockRSDServer
+    va cac dich vu RSD."""
+
+    def __init__(self, send_fn):
+        self._send_fn = send_fn
+        self._buf = bytearray()
+        self._cond = threading.Condition()
+        self._eof = False
+
+    def feed(self, data):
+        with self._cond:
+            self._buf += data
+            self._cond.notify_all()
+
+    def sendall(self, data):
+        self._send_fn(bytes(data))
+
+    def send(self, data):
+        self.sendall(data)
+        return len(data)
+
+    def recv(self, n, timeout=None):
+        with self._cond:
+            deadline = None if timeout is None else time.time() + timeout
+            while not self._buf and not self._eof:
+                if deadline is None:
+                    self._cond.wait(10)
+                else:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        raise TimeoutError("mock tunnel stream: het %.1fs" % timeout)
+                    self._cond.wait(min(left, 10))
+            if not self._buf:
+                return b""
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+    def close(self):
+        with self._cond:
+            self._eof = True
+            self._cond.notify_all()
+
+
+class _SocketStream:
+    """Adapter socket thuong -> giao dien _TunnelStream (de
+    MockRSDServer dung duoc tren socketpair trong self-test cua
+    sb_rsd, khong can CDTunnel)."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def sendall(self, data):
+        return self._sock.sendall(data)
+
+    def send(self, data):
+        return self._sock.send(data)
+
+    def recv(self, n, timeout=None):
+        if timeout is not None:
+            self._sock.settimeout(timeout)
+        return self._sock.recv(n)
+
+    def close(self):
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class MockRSDServer:
+    """Mock RSD toi thieu: HTTP/2 + RemoteXPC handshake tren 1 stream
+    (socket thuong hoac _TunnelStream). Doc preface + SETTINGS +
+    handshake dict cua host, tra ban dich vu + Properties. Dung trong
+    self-test cua sb_rsd (qua socketpair) va trong MockRPPairingServer
+    (qua CDTunnel). Chi dung trong test — khong phai code chay that."""
+
+    def __init__(self, stream, services, properties):
+        if hasattr(stream, "sendall") and hasattr(stream, "recv"):
+            self.stream = stream
+        else:
+            self.stream = _SocketStream(stream)
+        self.services = dict(services)
+        self.properties = dict(properties)
+        self.error = None
+        self._buf = bytearray()
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.stream.recv(n - len(self._buf))
+            if not chunk:
+                raise SignBootError("mock RSD: dong ket noi khi doc %d byte" % n)
+            self._buf += chunk
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_frame(self):
+        hdr = self._read_exact(9)
+        n = int.from_bytes(hdr[:3], "big")
+        kind, flags = hdr[3], hdr[4]
+        sid = struct.unpack_from(">I", hdr, 5)[0] & 0x7FFFFFFF
+        payload = self._read_exact(n) if n else b""
+        return kind, flags, sid, payload
+
+    def _frame(self, kind, flags, sid, payload=b""):
+        self.stream.sendall(struct.pack(">I", len(payload))[1:]
+                            + bytes((kind, flags))
+                            + struct.pack(">I", sid) + payload)
+
+    def serve_once(self):
+        try:
+            self._serve()
+        except Exception as e:
+            self.error = e
+
+    def _serve(self):
+        from sb_rsd import _xpc_decode_payload, _xpc_encode_payload, _wrapper
+        preface = self._read_exact(24)
+        assert preface == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", preface
+        root_buf = bytearray()
+        handshake = None
+        while handshake is None:
+            kind, flags, sid, payload = self._read_frame()
+            if kind == 4 and not flags & 1:  # SETTINGS: tra ACK
+                self._frame(4, 1, 0)
+            elif kind == 0 and payload:  # DATA
+                if sid == 1:
+                    root_buf += payload
+                while len(root_buf) >= 24:
+                    size = struct.unpack_from("<Q", root_buf, 8)[0]
+                    if len(root_buf) < 24 + size:
+                        break
+                    body = bytes(root_buf[24:24 + size])
+                    del root_buf[:24 + size]
+                    if size:
+                        v = _xpc_decode_payload(body)
+                        if isinstance(v, dict) and v.get("MessageType") == "Handshake":
+                            handshake = v
+            # HEADERS / WINDOW_UPDATE / PING: bo qua (khong can tra).
+        reply = {"MessageType": "Handshake", "MessagingProtocolVersion": 7,
+                 "Services": {k: {"Port": v} for k, v in self.services.items()},
+                 "Properties": self.properties}
+        self._frame(4, 0, 0, struct.pack(">HIHI", 3, 100, 4, 1048576))
+        self._frame(1, 4, 1)
+        self._frame(0, 0, 1, _wrapper(0x101, reply))
+
+
+def _rsd_checkin_exchange(stream):
+    """Moi dich vu RSD bat dau bang RSDCheckin (BE32 plist): doc
+    request cua host, tra 2 phan hoi Request=RSDCheckin roi
+    Request=StartService. Tra ham doc tin BE32 tiep theo (de dich vu
+    dung lai sau khi checkin xong)."""
+    buf = bytearray()
+
+    def _read_msg():
+        while len(buf) < 4:
+            chunk = stream.recv(4096)
+            if not chunk:
+                raise SignBootError("mock RSD service: dong ket noi")
+            buf.extend(chunk)
+        n = struct.unpack(">I", bytes(buf[:4]))[0]
+        while len(buf) < 4 + n:
+            chunk = stream.recv(4096)
+            if not chunk:
+                raise SignBootError("mock RSD service: dong ket noi giua tin")
+            buf.extend(chunk)
+        msg = plistlib.loads(bytes(buf[4:4 + n]))
+        del buf[:4 + n]
+        return msg
+
+    def _send_msg(d):
+        body = plistlib.dumps(d, fmt=plistlib.FMT_XML)
+        stream.sendall(struct.pack(">I", len(body)) + body)
+
+    req = _read_msg()
+    assert req.get("Request") == "RSDCheckin", req
+    _send_msg({"Request": "RSDCheckin"})
+    _send_msg({"Request": "StartService"})
+    return _read_msg, _send_msg
+
+
+def _mock_lockdown_service(stream):
+    """Mock lockdownd qua RSD: RSDCheckin -> 2 phan hoi, GetValue ->
+    tra Value (ten may, iOS, UDID). Noi dang plist BE32 + XML."""
+    _read_msg, _send_msg = _rsd_checkin_exchange(stream)
+    while True:
+        try:
+            req = _read_msg()
+        except Exception:
+            return
+        if req.get("Request") == "GetValue":
+            _send_msg({"Request": "GetValue", "Value": dict(MOCK_PROPERTIES)})
+        else:
+            _send_msg({"Request": req.get("Request"), "Result": "Success"})
+
+
+def _mock_afc_service(stream, server):
+    """Mock AFC (40-byte header, mode-truoc, FileClose 0x14): nhan
+    MakeDir/FileOpen/Write/FileClose/Remove, ghi so byte nhan duoc
+    vao server.afc_received de test kiem tra."""
+    from sb_installer import (AFC_HEADER_SIZE, AFC_MAGIC,
+                              AFC_OP_DATA, AFC_OP_FILE_CLOSE,
+                              AFC_OP_FILE_OPEN, AFC_OP_FILE_OPEN_RESULT,
+                              AFC_OP_MAKE_DIR, AFC_OP_READ,
+                              AFC_OP_REMOVE, AFC_OP_STATUS,
+                              AFC_OP_WRITE)
+    server.afc_received.setdefault("bytes", 0)
+    server.afc_received.setdefault("path", "")
+    server.afc_received.setdefault("ops", [])
+    # Dich vu RSD nao cung bat dau bang RSDCheckin truoc khi noi
+    # dang dich vu (AFC) — host gui RSDCheckin len stream nay truoc.
+    _rsd_checkin_exchange(stream)
+
+    def _read_exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = stream.recv(n - len(buf))
+            if not chunk:
+                raise SignBootError("mock AFC: dong ket noi")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _reply(rop, payload=b"", num=0):
+        total = AFC_HEADER_SIZE + len(payload)
+        stream.sendall(AFC_MAGIC + struct.pack("<QQQQ", total, total, num, rop)
+                       + payload)
+
+    handle = 7
+    while True:
+        try:
+            hdr = _read_exact(AFC_HEADER_SIZE)
+        except Exception:
+            return
+        if hdr[:8] != AFC_MAGIC:
+            return
+        entire, _this, num, op = struct.unpack_from("<QQQQ", hdr, 8)
+        body = _read_exact(entire - AFC_HEADER_SIZE) if entire > AFC_HEADER_SIZE else b""
+        server.afc_received["ops"].append(op)
+        if op == AFC_OP_MAKE_DIR:
+            _reply(AFC_OP_STATUS, struct.pack("<Q", 0), num)
+        elif op == AFC_OP_REMOVE:
+            _reply(AFC_OP_STATUS, struct.pack("<Q", 0), num)
+        elif op == AFC_OP_FILE_OPEN:
+            # body = mode(u64) + duong dan — kiem tra mode o dau.
+            mode = struct.unpack_from("<Q", body, 0)[0] if len(body) >= 8 else -1
+            assert mode in (2, 3), "mock AFC: FileOpen mode phai o dau (nhan %d)" % mode
+            server.afc_received["path"] = body[8:].split(b"\x00")[0].decode("utf-8", "replace")
+            _reply(AFC_OP_FILE_OPEN_RESULT, struct.pack("<Q", handle), num)
+        elif op == AFC_OP_WRITE:
+            server.afc_received["bytes"] += len(body) - 8
+            _reply(AFC_OP_STATUS, struct.pack("<Q", 0), num)
+        elif op == AFC_OP_FILE_CLOSE:
+            assert op == 0x14, "mock AFC: FileClose phai la 0x14"
+            _reply(AFC_OP_STATUS, struct.pack("<Q", 0), num)
+        elif op == AFC_OP_READ:
+            _reply(AFC_OP_DATA, b"", num)
+        else:
+            _reply(AFC_OP_STATUS, struct.pack("<Q", 0), num)
+
+
+def _mock_proxy_service(stream, server):
+    """Mock InstallationProxy: nhan Install, tra Status Complete."""
+    server.proxy_received = {}
+    _read_msg, _send_msg = _rsd_checkin_exchange(stream)
+
+    while True:
+        try:
+            req = _read_msg()
+        except Exception:
+            return
+        if req.get("Command") == "Install":
+            server.proxy_received = {
+                "Command": "Install",
+                "PackagePath": req.get("PackagePath"),
+                "PackageType": (req.get("ClientOptions") or {}).get("PackageType"),
+            }
+            _send_msg({"Status": "Complete"})
+        else:
+            _send_msg({"Status": "Complete"})
 
 
 def default_pin_reader():
@@ -733,6 +1050,9 @@ class MockRPPairingServer:
         self.port = None
         self._err = None
         self._stop = threading.Event()
+        # v11.4: ket qua dich vu RSD de test (23) kiem tra.
+        self.afc_received = {"bytes": 0, "path": "", "ops": []}
+        self.proxy_received = {}
 
     # ---------- RPPairing framing ----------
     def _recv_frame(self, conn):
@@ -757,15 +1077,37 @@ class MockRPPairingServer:
         conn.sendall(MAGIC + struct.pack(">H", len(data)) + data)
 
     @staticmethod
+    def _nested_event_tlv(tlv_bytes):
+        """v11.4 — dang MAY THAT (siboot rppairing.py): pairingData nam
+        trong event LONG o message.plain._0.event._0.pairingData._0.data
+        (khong phai root-level event nhu code cu)."""
+        return {"message": {"plain": {"_0": {"event": {"_0": {
+            "pairingData": {"_0": {"data": base64.b64encode(
+                tlv_bytes).decode()}}}}}}},
+            "originatedBy": "device", "sequenceNumber": 0}
+
+    @staticmethod
     def _event_tlv(tlv_bytes):
         return {"event": {"_0": {"pairingData":
                                  base64.b64encode(tlv_bytes).decode()}}}
 
     @staticmethod
     def _unwrap_tlv(frame):
+        # v11.4: host moi gui dang LONG (siboot); chap nhan ca dang
+        # LONG, dang root-event cu, va dang truc tiep (de test cu).
+        try:
+            return base64.b64decode(
+                frame["message"]["plain"]["_0"]["event"]["_0"]
+                ["pairingData"]["_0"]["data"])
+        except Exception:
+            pass
         try:
             return base64.b64decode(
                 frame["event"]["_0"]["pairingData"])
+        except Exception:
+            pass
+        try:
+            return base64.b64decode(frame["pairingData"])
         except Exception:
             raise SignBootError("mock rppairing: frame khong co event pairingData")
 
@@ -801,7 +1143,7 @@ class MockRPPairingServer:
                             (TLV_SIGNATURE, sig)])
         enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PV-Msg02"),
                                         plain)
-        self._send_frame(conn, self._event_tlv(tlv_encode(
+        self._send_frame(conn, self._nested_event_tlv(tlv_encode(
             [(TLV_STATE, b"\x02"), (TLV_PUBLIC_KEY, dev_x_pub),
              (TLV_ENCRYPTED_DATA, enc)])))
         frame = self._recv_frame(conn)
@@ -817,7 +1159,7 @@ class MockRPPairingServer:
             host_x_pub + host_ident.encode() + dev_x_pub,
             m3[TLV_SIGNATURE])
         assert ok, "mock rppairing: chu ky M3 cua host khong khop"
-        self._send_frame(conn, self._event_tlv(tlv_encode(
+        self._send_frame(conn, self._nested_event_tlv(tlv_encode(
             [(TLV_STATE, b"\x04")])))
 
     # ---------- createListener ----------
@@ -890,7 +1232,9 @@ class MockRPPairingServer:
         transcript += _hs_msg(_HS_CLIENT_KEY_EXCHANGE, body)
         ident_len = struct.unpack(">H", body[:2])[0]
         ident = body[2:2 + ident_len].decode()
-        assert ident == self.identifier, ident
+        # v11.4 (siboot tls_psk.py): ClientKeyExchange identity la
+        # RONG (2 byte 0) — host cu gui identifier, host moi gui rong.
+        assert ident == "", ident
         rtype, payload = layer._read_record()
         assert rtype == _RT_CHANGE_CIPHER_SPEC and payload == b"\x01", \
             (rtype, payload)
@@ -910,30 +1254,110 @@ class MockRPPairingServer:
             _RT_HANDSHAKE, _hs_msg(_HS_FINISHED, fin)))
         return layer
 
-    # ---------- CDTunnel server ----------
-    def _cdtunnel_server(self, layer):
-        """TCP server 1 phia cho luong lockdownd: SYN -> SYN-ACK,
-        ACK, data -> ACK + tra loi plist (khi du 1 tin nhan day du)."""
-        server_isn = secrets.randbits(31)
-        client_isn = None
-        client_next = None
-        server_next = None
-        client_port = None
+    # ---------- CDTunnel server (v11.4: handshake + TCP mux + dich vu RSD) ----------
+    def _cdtunnel_handshake_server(self, layer):
+        """Doc clientHandshakeRequest (magic CDTunnel + BE16 len + JSON)
+        roi tra phan hoi: dia chi IPv6 2 dau + cong RSD + MTU."""
         buf = bytearray()
+        while len(buf) < 10:
+            chunk = layer.recv()
+            if not chunk:
+                raise SignBootError("mock cdtunnel: dong ket noi khi doi handshake")
+            buf += chunk
+        assert bytes(buf[:8]) == b"CDTunnel", bytes(buf[:8])
+        n = struct.unpack(">H", bytes(buf[8:10]))[0]
+        while len(buf) < 10 + n:
+            chunk = layer.recv()
+            if not chunk:
+                raise SignBootError("mock cdtunnel: dong ket noi giua handshake")
+            buf += chunk
+        req = json.loads(bytes(buf[10:10 + n]).decode())
+        assert req.get("type") == "clientHandshakeRequest", req
+        ans = {"clientParameters": {"address": "fd00::1/128",
+                                    "mtu": 16000},
+               "serverAddress": "fd00::2/128",
+               "serverRSDPort": MOCK_RSD_PORT, "mtu": 16000}
+        data = json.dumps(ans, separators=(",", ":")).encode()
+        layer.send(b"CDTunnel" + struct.pack(">H", len(data)) + data)
+        return bytes(buf[10 + n:])  # byte thua (neu co) — thuoc goi IPv6 sau
 
-        def _send_seg(flags, payload=b"", seq=None, ack=None):
-            seg = tcp_build(62078, client_port,
-                            server_isn if seq is None else seq,
-                            0 if ack is None else ack, flags, 65535,
+    def _cdtunnel_server(self, layer):
+        """v11.4 — TCP server NHIEU ket noi tren duong ham CDTunnel:
+        SYN -> SYN-ACK, data -> ACK + chuyen vao stream cua dich vu
+        theo cong dich (RSD / lockdownd / AFC / InstallationProxy),
+        FIN -> dong. Moi dich vu chay o thread rieng."""
+        leftover = self._cdtunnel_handshake_server(layer)
+        conns = {}
+        send_lock = threading.Lock()
+
+        def _send_raw(data):
+            # Duong ham chet giua chung (host dong phien, RST) thi
+            # bao _TunnelClosed de vong mux dung SACH, khong phai loi.
+            try:
+                with send_lock:
+                    layer.send(data)
+            except Exception as e:
+                raise _TunnelClosed(str(e))
+
+        def _send_seg(dst_port, src_port, seq, ack, flags, payload=b""):
+            seg = tcp_build(src_port, dst_port, seq, ack, flags, 65535,
                             payload,
                             _mss_option() if flags & FLAG_SYN else b"",
-                            src="::1", dst="::1")
-            layer.send(ipv6_build("::1", "::1", seg))
+                            src="fd00::2", dst="fd00::1")
+            _send_raw(ipv6_build("fd00::2", "fd00::1", seg))
+
+        class _ConnState:
+            def __init__(self, client_port, dst_port, client_isn):
+                self.client_port = client_port
+                self.dst_port = dst_port
+                self.client_next = (client_isn + 1) & 0xFFFFFFFF
+                self.server_isn = secrets.randbits(31)
+                self.server_next = (self.server_isn + 1) & 0xFFFFFFFF
+                self.stream = _TunnelStream(
+                    lambda data, cp=client_port: self._send_data(cp, data))
+                self.closed = False
+
+            def _send_data(self, cp, data):
+                if self.closed:
+                    return
+                _send_seg(cp, self.dst_port, self.server_next,
+                          self.client_next, FLAG_PSH | FLAG_ACK, data)
+                self.server_next = (self.server_next + len(data)) & 0xFFFFFFFF
+
+        def _start_service(conn):
+            try:
+                if conn.dst_port == MOCK_RSD_PORT:
+                    srv = MockRSDServer(conn.stream, MOCK_SERVICES,
+                                        MOCK_PROPERTIES)
+                    srv.serve_once()
+                    if srv.error is not None:
+                        raise srv.error
+                elif conn.dst_port == MOCK_LOCKDOWN_PORT:
+                    _mock_lockdown_service(conn.stream)
+                elif conn.dst_port == MOCK_AFC_PORT:
+                    _mock_afc_service(conn.stream, self)
+                elif conn.dst_port == MOCK_PROXY_PORT:
+                    _mock_proxy_service(conn.stream, self)
+            except _TunnelClosed:
+                pass  # host dong phien giua luc gui — dung sach
+            except Exception as e:
+                if not self._stop.is_set():
+                    self._err = self._err or e
+            finally:
+                conn.stream.close()
 
         while not self._stop.is_set():
-            raw = layer.recv()
+            try:
+                raw = layer.recv()
+            except Exception:
+                # Duong ham TLS dong (host xong viec, dong phien) —
+                # ket thuc binh thuong, khong phai loi.
+                break
             if not raw:
                 break
+            if leftover:
+                raw = leftover + raw
+                leftover = b""
             try:
                 pkt = ipv6_parse(raw)
                 if pkt["next_header"] != IPPROTO_TCP:
@@ -941,59 +1365,56 @@ class MockRPPairingServer:
                 seg = tcp_parse(pkt["payload"], pkt["src"], pkt["dst"])
             except Exception:
                 continue
-            if seg["dst_port"] != 62078:
-                continue
             client_port = seg["src_port"]
+            dst_port = seg["dst_port"]
             flags = seg["flags"]
             if flags & FLAG_RST:
-                break
-            if flags & FLAG_SYN and client_isn is None:
-                client_isn = seg["seq"]
-                client_next = (client_isn + 1) & 0xFFFFFFFF
-                server_next = (server_isn + 1) & 0xFFFFFFFF
-                _send_seg(FLAG_SYN | FLAG_ACK, seq=server_isn,
-                          ack=client_next)
+                conns.pop(client_port, None)
                 continue
-            if client_isn is None:
+            if flags & FLAG_SYN and client_port not in conns:
+                conn = _ConnState(client_port, dst_port, seg["seq"])
+                conns[client_port] = conn
+                try:
+                    _send_seg(client_port, dst_port, conn.server_isn,
+                              conn.client_next, FLAG_SYN | FLAG_ACK)
+                except _TunnelClosed:
+                    break
+                threading.Thread(target=_start_service, args=(conn,),
+                                 daemon=True).start()
                 continue
-            if seg["payload"]:
-                if seg["seq"] == client_next:
-                    buf += seg["payload"]
-                    client_next = (client_next
-                                   + len(seg["payload"])) & 0xFFFFFFFF
-                _send_seg(FLAG_ACK, seq=server_next, ack=client_next)
-                # Tra loi tung tin lockdownd day du trong buf.
-                while len(buf) >= 4:
-                    n = struct.unpack(">I", bytes(buf[:4]))[0]
-                    if len(buf) < 4 + n:
-                        break
-                    req = plistlib.loads(bytes(buf[4:4 + n]))
-                    del buf[:4 + n]
-                    resp = self._lockdownd_reply(req)
-                    data = (struct.pack(">I", len(resp)) + resp)
-                    _send_seg(FLAG_PSH | FLAG_ACK, data,
-                              seq=server_next, ack=client_next)
-                    server_next = (server_next + len(data)) & 0xFFFFFFFF
-            elif flags & FLAG_FIN:
+            conn = conns.get(client_port)
+            if conn is None:
+                continue
+            try:
+                if seg["payload"]:
+                    if seg["seq"] == conn.client_next:
+                        conn.stream.feed(seg["payload"])
+                        conn.client_next = (conn.client_next
+                                            + len(seg["payload"])) & 0xFFFFFFFF
+                    _send_seg(client_port, dst_port, conn.server_next,
+                              conn.client_next, FLAG_ACK)
+                if flags & FLAG_FIN:
+                    conn.client_next = (conn.client_next + 1) & 0xFFFFFFFF
+                    _send_seg(client_port, dst_port, conn.server_next,
+                              conn.client_next, FLAG_ACK)
+                    conn.stream.close()
+                    conn.closed = True
+                    conns.pop(client_port, None)
+            except _TunnelClosed:
                 break
-
-    @staticmethod
-    def _lockdownd_reply(req):
-        if req.get("MessageType") == "QueryType":
-            body = {"Type": "com.apple.mobile.lockdown",
-                    "Result": "Success",
-                    "UniqueDeviceID": "MOCK-UDID-00000000000000000000000000000000",
-                    "DeviceName": "Mock iPhone",
-                    "ProductVersion": "27.0",
-                    "ProductType": "iPhone18,2"}
-        else:
-            body = {"Result": "Success"}
-        return plistlib.dumps(body, fmt=plistlib.FMT_XML)
 
     # ---------- main ----------
     def serve(self):
         """Chay 1 luong day du tren 1 cong RPPairing. Tra port da mo
-        (127.0.0.1:port) truoc khi accept."""
+        (127.0.0.1:port) truoc khi accept.
+        v11.4: NHAN NHIEU ket noi lien tiep — nhu may that (listener
+        RPPairing luon mo): host mo 1 ket noi moi cho moi phien RSD
+        (pair() roi start_session() cho hoi thong tin, roi lai
+        start_session() cho cai). Moi ket noi chay tron chuoi
+        handshake -> Pair-Verify -> createListener -> TLS-PSK ->
+        CDTunnel -> RSD; host dong TLS thi quay lai accept ket noi
+        tiep. Het 30 giay khong co ket noi moi thi dung sach (khong
+        phai loi)."""
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
@@ -1001,25 +1422,37 @@ class MockRPPairingServer:
         self._srv.settimeout(30)
         self.port = self._srv.getsockname()[1]
         try:
-            conn, _addr = self._srv.accept()
-            conn.settimeout(15)
-            try:
-                self._handshake(conn)
-                self._pair_verify(conn)
-                client_key, server_key = _derive_main_ciphers(
-                    self.shared_secret)
-                self._create_listener(conn, client_key, server_key)
-                tls_conn, _a = self._tls_srv.accept()
-                tls_conn.settimeout(15)
-                layer = self._tls_psk_server(tls_conn)
-                self._cdtunnel_server(layer)
-            finally:
+            while not self._stop.is_set():
                 try:
-                    conn.close()
-                except Exception:
-                    pass
-        except Exception as e:
-            self._err = e
+                    conn, _addr = self._srv.accept()
+                except socket.timeout:
+                    break  # het 30 giay khong co ket noi moi — xong
+                except Exception as e:
+                    self._err = e
+                    break
+                conn.settimeout(15)
+                try:
+                    self._handshake(conn)
+                    self._pair_verify(conn)
+                    client_key, server_key = _derive_main_ciphers(
+                        self.shared_secret)
+                    self._create_listener(conn, client_key, server_key)
+                    tls_conn, _a = self._tls_srv.accept()
+                    tls_conn.settimeout(15)
+                    layer = self._tls_psk_server(tls_conn)
+                    self._cdtunnel_server(layer)
+                except Exception as e:
+                    self._err = e
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    break
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         finally:
             self._stop.set()
             for s in (self._srv, getattr(self, "_tls_srv", None)):
@@ -1084,7 +1517,8 @@ def _self_test():
     M1 tren cung ket noi (v9.0) + v9.8: tron luong Pair-Setup ->
     Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
     QueryType (15) + M5 candidate thu 2 / chu ky sai (16) + v9.9:
-    stale-pairing tu khoi phuc (17) + VPN tat bao ro, khong xoa file (18)."""
+    stale-pairing tu khoi phuc (17) + VPN tat bao ro, khong xoa file (18)
+    + v11.4: tron chuoi day du toi cai IPA (23)."""
     from sb_pairsetup import _make_session_ctx, _try_session
 
     # (1) Full M1-M6: PIN doc tu noi user thay (web STATE.pin) — chung
@@ -1687,10 +2121,12 @@ def _self_test():
     print("PASS: M3 voi dinh danh UUID host — host KHONG xoay dinh danh (luon Pair-Setup), chi doi k g384->g1 sau 2 lan that bai, M3 UUID luon M4 loi")
 
     # (15) v9.8 — TRON LUONG: Pair-Setup (mock nghiem ngat) ->
-    # Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> lockdownd
-    # QueryType, TRONG 1 LAN CHAY, KHONG can user bam them (chung minh
-    # auto-continue sau Pair-Setup — dung loi 20:53:30 tren may that:
-    # ghep xong roi khong thay gi nua).
+    # Pair-Verify -> createListener -> TLS-PSK -> CDTunnel -> RSD ->
+    # lockdownd GetValue, TRONG 1 LAN CHAY, KHONG can user bam them
+    # (chung minh auto-continue sau Pair-Setup — dung loi 20:53:30
+    # tren may that: ghep xong roi khong thay gi nua).
+    # v11.4: lockdownd tran 62078 + QueryType BO — host moi dung RSD
+    # (RemoteXPC handshake -> ban dich vu -> GetValue sau StartService).
     import tempfile as _tf
     import sb_pairing as _sbp
     import sb_rppairing as _sbrp
@@ -1744,21 +2180,21 @@ def _self_test():
         assert _srv15.port, "mock RPPairing server phai mo cong"
         _sbrp.find_rppairing_port = lambda: _srv15.port
         # Luong that cua host: doc file ghep noi -> Pair-Verify ->
-        # createListener -> TLS-PSK -> CDTunnel -> lockdownd.
-        _tun15 = _sbp.connect_lockdown()
+        # createListener -> TLS-PSK -> CDTunnel -> RSD -> GetValue.
+        _ses15 = _sbp.connect_lockdown()
         try:
-            _resp15 = _sbp._lockdown_send_recv(
-                _tun15, {"MessageType": "QueryType", "Label": "signboot"})
+            _info15 = _sbp.query_device_info(_ses15)
         finally:
-            _tun15.close()
-        assert _resp15.get("Type") == "com.apple.mobile.lockdown", _resp15
-        assert _resp15.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp15
+            _ses15.close()
+        assert _info15.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _info15
+        assert _info15.get("DeviceName") == "Mock iPhone", _info15
+        assert _info15.get("ProductVersion") == "27.0", _info15
         _t15s.join(timeout=15)
         assert _srv15._err is None, "mock RPPairing server loi: %r" % (_srv15._err,)
         print("PASS: TRON LUONG v9.8 — Pair-Setup -> Pair-Verify -> "
-              "createListener -> TLS-PSK -> CDTunnel -> lockdownd "
-              "QueryType (Type=com.apple.mobile.lockdown) trong 1 lan "
-              "chay, khong can user bam them")
+              "createListener -> TLS-PSK -> CDTunnel -> RSD -> lockdownd "
+              "GetValue (UDID=MOCK-UDID...) trong 1 lan chay, khong can "
+              "user bam them")
     finally:
         _sbrp.PAIRING_FILE = _old_pf
         _sbrp.RPPAIRING_HOST = _old_host
@@ -2107,12 +2543,10 @@ def _self_test():
                 "17: file hien tai phai la file moi"
         _tun17 = host17["tun"]
         try:
-            _resp17 = _sbp17._lockdown_send_recv(
-                _tun17, {"MessageType": "QueryType", "Label": "signboot"})
+            _info17 = _sbp17.query_device_info(_tun17)
         finally:
             _tun17.close()
-        assert _resp17.get("Type") == "com.apple.mobile.lockdown", _resp17
-        assert _resp17.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp17
+        assert _info17.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _info17
         _stale_srv17.close()
         print("PASS: STALE PAIRING v9.9 — file cu -> Pair-Verify bi dong ket noi (Broken pipe) -> tool TU sao luu + xoa file cu, quay lai Pair-Setup (PIN moi), ghep moi -> Pair-Verify moi -> createListener -> TLS-PSK -> CDTunnel -> lockdownd QueryType trong 1 lan chay, khong can user xoa file hay chay lai")
     finally:
@@ -2379,12 +2813,10 @@ def _self_test():
         assert len(_baks19) == 1, "19: phai co DUNG 1 file backup, nhan %s" % _baks19
         _tun19 = host19["tun"]
         try:
-            _resp19 = _sbp19._lockdown_send_recv(
-                _tun19, {"MessageType": "QueryType", "Label": "signboot"})
+            _info19 = _sbp19.query_device_info(_tun19)
         finally:
             _tun19.close()
-        assert _resp19.get("Type") == "com.apple.mobile.lockdown", _resp19
-        assert _resp19.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _resp19
+        assert _info19.get("UniqueDeviceID", "").startswith("MOCK-UDID"), _info19
         _stale_srv19.close()
         print("PASS: M5 LA + STALE v10.0 — file cu -> Broken pipe -> sao luu + xoa -> Pair-Setup moi (M5 material la, host CHI WARN + van luu file) -> Pair-Verify moi -> tron luong toi lockdownd QueryType trong 1 lan chay")
     finally:
@@ -2669,7 +3101,155 @@ def _self_test():
         pass
     print("PASS: KHOI PHUC SAU KHI NGU v11.0 — advertiser restart cung identity + listener tao lai cung cong + phien Pair giua chung van tron M1-M6")
 
-    print("sb_mockdevice self-test: 22/22 passed")
+    # (23) v11.4 — TRON CHUOI DAY DU: Pair-Setup -> Pair-Verify ->
+    # TLS-PSK (identity RONG) -> CDTunnel handshake -> RSD -> lockdownd
+    # GetValue (UDID) -> Apple ID (mock) -> chung chi (mock) -> ky IPA
+    # (mock) -> cai qua AFC + InstallationProxy (mock) TRONG 1 LAN
+    # CHAY. Chung minh toan bo luong that cua host chay duoc tu dau
+    # toi cuoi tren mock (may that van can test lai buoc Pair-Verify
+    # tro di — mock chi chung minh dang tin + luong dung).
+    import tempfile as _tf23
+    import zipfile as _zf23
+    import sb_pairing as _sbp23
+    import sb_rppairing as _sbrp23
+    import sb_installer as _sbi23
+    import sb_gsa as _gsa23
+    import sb_portal as _portal23
+    import sb_crypto as _crypto23
+    import sb_signer as _signer23
+    import sb_rsd as _rsd23
+    _tmp23 = _tf23.mkdtemp(prefix="signboot-v114-fullchain-")
+    _old_pf23 = _sbrp23.PAIRING_FILE
+    _old_host23 = _sbrp23.RPPAIRING_HOST
+    _old_find23 = _sbrp23.find_rppairing_port
+    _old_home23 = _rsd23.HOME
+    _old_sign_in23 = _gsa23.sign_in
+    _old_reg23 = _portal23.register_device
+    _old_req_cert23 = _portal23.request_certificate
+    _old_profile23 = _portal23.create_profile
+    _old_csr23 = _crypto23.make_key_and_csr
+    _old_save23 = _crypto23.save_cert_der
+    _old_p12_23 = _crypto23.export_p12
+    _old_sign_ipa23 = _signer23.sign_ipa
+    try:
+        from sb_webui import STATE as _STATE23
+        _STATE23.pin = "------"
+        _sbrp23.PAIRING_FILE = os.path.join(_tmp23, "rppairing.json")
+        import sb_pairsetup as _sbps23
+        _sbps23.PAIRING_FILE = os.path.join(_tmp23, "rppairing.json")
+        _sbrp23.RPPAIRING_HOST = "127.0.0.1"
+        _rsd23.HOME = _tmp23  # host.json (UUID RSD co dinh) vao thu muc tam
+        # 1) Pair-Setup (mock nghiem ngat).
+        ctx23 = _make_session_ctx("123456")
+        h23, m23s = socket.socketpair()
+        mock23 = StrictMockDevice(m23s, ctx23["identifier"], ctx23["alt_irk"])
+        stats23 = {"connections": 0, "last_step": "cho ket noi",
+                   "last_error": "", "probes": 0}
+        host23 = {}
+
+        def _host23():
+            host23["res"] = _try_session(
+                h23, ("127.0.0.1", 0), ctx23, stats=stats23,
+                msg_timeout=10, save=True)
+
+        t23 = threading.Thread(target=_host23, daemon=True)
+        t23.start()
+        assert mock23.run_full("123456"), \
+            [t2 for p, t2 in mock23.verdicts if not p]
+        t23.join(timeout=15)
+        assert isinstance(host23.get("res"), dict), host23
+        with open(os.path.join(_tmp23, "rppairing.json")) as _f23:
+            _pairing23 = json.load(_f23)
+        # 2) Mock may phia sau Pair-Setup.
+        _srv23 = MockRPPairingServer(_pairing23, mock23.dev_seed,
+                                     mock23.dev_pub)
+        _t23s = threading.Thread(target=_srv23.serve, daemon=True)
+        _t23s.start()
+        for _ in range(50):
+            if _srv23.port:
+                break
+            time.sleep(0.1)
+        assert _srv23.port, "mock RPPairing server phai mo cong"
+        _sbrp23.find_rppairing_port = lambda: _srv23.port
+        # 3) Pair-Verify -> TLS -> CDTunnel -> RSD -> GetValue lay UDID.
+        _udid23, _rec23 = _sbp23.pair()
+        assert _udid23 == MOCK_UDID, _udid23
+        # 4) Apple ID (mock) + chung chi (mock) — chi kiem tra giao
+        # dien goi (Apple that can test rieng tren may that).
+        _gsa23.sign_in = lambda e, p, a: {"is_paid": False,
+                                          "gs_token": "MOCK-GS",
+                                          "adsid": "MOCK-ADSID"}
+        _portal23.register_device = lambda s, a, u: "MOCK-DEVICE-ID"
+        _crypto23.make_key_and_csr = lambda cn: b"-----BEGIN CERTIFICATE REQUEST-----\nMOCK\n-----END CERTIFICATE REQUEST-----\n"
+        _portal23.request_certificate = lambda s, a, csr: ("MOCK-CERT-ID", b"MOCK-DER", "2030-01-01")
+        _crypto23.save_cert_der = lambda der: None
+        _portal23.create_profile = lambda s, a, b, c, d: b"MOCK-PROFILE"
+        _crypto23.export_p12 = lambda pw: None
+        _sess23 = _gsa23.sign_in("phu@example.com", "mat-khau-gia", {})
+        assert _sess23["is_paid"] is False
+        _dev23 = _portal23.register_device(_sess23, {}, _udid23)
+        _csr23 = _crypto23.make_key_and_csr("phu@example.com")
+        _cid23, _der23, _exp23 = _portal23.request_certificate(_sess23, {}, _csr23)
+        _crypto23.save_cert_der(_der23)
+        _prov23 = _portal23.create_profile(_sess23, {}, "com.hoang.signdev", _cid23, _dev23)
+        assert _prov23 == b"MOCK-PROFILE" and _dev23 == "MOCK-DEVICE-ID"
+        _crypto23.export_p12("123456")
+        # 5) IPA gia (zip toi thieu) + ky (mock: copy) + cai THAT qua
+        # AFC + InstallationProxy tren mock RSD.
+        _unsigned23 = os.path.join(_tmp23, "SignDev-unsigned.ipa")
+        with _zf23.ZipFile(_unsigned23, "w") as _z23:
+            _z23.writestr("Payload/SignDev.app/Info.plist",
+                          b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+                          b"<key>CFBundleIdentifier</key><string>com.hoang.signdev</string>"
+                          b"</dict></plist>")
+            _z23.writestr("Payload/SignDev.app/SignDev", b"MOCK-BINARY" * 1000)
+        _signed23 = os.path.join(_tmp23, "SignDev-signed.ipa")
+        _signer23.sign_ipa = lambda u, p, c, k, o, signer="auto": \
+            __import__("shutil").copyfile(u, o)
+        _signer23.sign_ipa(_unsigned23, "prov", "cert", "key", _signed23)
+        assert os.path.getsize(_signed23) == os.path.getsize(_unsigned23)
+        _ses23 = _sbp23.start_session()
+        try:
+            _info23 = _sbp23.query_device_info(_ses23)
+            assert _info23.get("UniqueDeviceID") == MOCK_UDID, _info23
+            _sbi23.install_signed_ipa(_ses23, _signed23, "com.hoang.signdev")
+        finally:
+            _ses23.close()
+        # Mock phai thay: AFC nhan du byte IPA len /PublicStaging/,
+        # proxy nhan Install PackageType Developer, roi xoa file tam.
+        assert _srv23.afc_received["bytes"] == os.path.getsize(_signed23), \
+            _srv23.afc_received
+        assert _srv23.afc_received["path"].startswith("/PublicStaging/signboot-"), \
+            _srv23.afc_received
+        assert _srv23.afc_received["path"].endswith(".ipa"), _srv23.afc_received
+        assert _srv23.proxy_received.get("Command") == "Install", _srv23.proxy_received
+        assert _srv23.proxy_received.get("PackageType") == "Developer", _srv23.proxy_received
+        assert _srv23.proxy_received.get("PackagePath") == _srv23.afc_received["path"], \
+            _srv23.proxy_received
+        _t23s.join(timeout=15)
+        assert _srv23._err is None, "mock RPPairing server loi: %r" % (_srv23._err,)
+        print("PASS: TRON CHUOI v11.4 — Pair-Setup -> Pair-Verify -> "
+              "TLS-PSK -> CDTunnel -> RSD -> GetValue (UDID) -> Apple ID "
+              "(mock) -> chung chi (mock) -> ky (mock) -> cai AFC+proxy "
+              "(%d byte, PackageType Developer) trong 1 lan chay"
+              % os.path.getsize(_signed23))
+    finally:
+        _sbrp23.PAIRING_FILE = _old_pf23
+        _sbrp23.RPPAIRING_HOST = _old_host23
+        _sbrp23.find_rppairing_port = _old_find23
+        _rsd23.HOME = _old_home23
+        _gsa23.sign_in = _old_sign_in23
+        _portal23.register_device = _old_reg23
+        _portal23.request_certificate = _old_req_cert23
+        _portal23.create_profile = _old_profile23
+        _crypto23.make_key_and_csr = _old_csr23
+        _crypto23.save_cert_der = _old_save23
+        _crypto23.export_p12 = _old_p12_23
+        _signer23.sign_ipa = _old_sign_ipa23
+        import sb_pairsetup as _sbps23b
+        _sbps23b.PAIRING_FILE = _old_pf23
+
+    print("sb_mockdevice self-test: 23/23 passed")
     return 0
 
 

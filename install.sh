@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 11.3.0
+# install.sh — signboot 11.4.0
 # v11.0: KHONG tai sb_mockdevice.py (mock iPhone chi co trong repo, khong ship cho khach) — goi cai nho hon, khong co nut Chan doan (mock) tren web.
 # v11.1 LUU Y: mock PHAI CO trong repo GitHub (cung phien ban voi host) vi workflow chay --selftest — chi khong SHIP trong goi cai, KHONG PHAI khong day len git (loi CI v11.0: day thieu mock v11.0 nen repo chay mock v10.0 k=g1 voi host v11.0 k=g384).
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
@@ -30,14 +30,14 @@ else
 fi
 BIN="$DEST/bin"
 
-echo "signboot 11.3.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 11.4.0 — cai dat (chi tai code Python cua SignDev)"
 echo "Thu muc cai dat: $DEST"
 mkdir -p "$DEST" "$BIN"
 
 echo "-> Dang tai signboot.py ..."
 curl -fsSL "$REPO_RAW/signboot.py" -o "$DEST/signboot.py"
 mkdir -p "$DEST/signboot"
-for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_opack.py sb_cryptolib.py sb_tlspsk.py sb_cdtunnel.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_keepalive.py sb_webui.py sb_signer.py sb_installer.py; do
+for f in __init__.py sb_common.py sb_anisette.py sb_gsa.py sb_portal.py sb_crypto.py sb_pairing.py sb_rppairing.py sb_rsd.py sb_opack.py sb_cryptolib.py sb_tlspsk.py sb_cdtunnel.py sb_siphash.py sb_mdns.py sb_pairsetup.py sb_keepalive.py sb_webui.py sb_signer.py sb_installer.py; do
   echo "-> Dang tai signboot/$f ..."
   curl -fsSL "$REPO_RAW/signboot/$f" -o "$DEST/signboot/$f"
 done

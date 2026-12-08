@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 11.3.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 11.4.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v11.0: 4 CACH LAM CUA SIBOOT (chi hoc y tuong, code 100% cua minh):
 # (1) SRP DANG DUY NHAT — k=g384 ngay tu M2, dinh danh luon
 # "Pair-Setup", M3 chi thu 1 dang (siboot-single), du phong duy nhat
@@ -264,7 +264,7 @@ def selftest():
             print("  ! CANH BAO: cryptography cu hon 3.4.8 — mot so API co the thieu, van thu chay tiep")
     except Exception as _e:
         print("  ! Khong doc duoc phien ban cryptography: %s" % _e)
-    import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui
+    import sb_cryptolib, sb_mdns, sb_keepalive, sb_pairsetup, sb_rppairing, sb_webui, sb_rsd
     assert sb_webui._self_test() == 0
     print("  ✓ Web UI v11.0: server 0.0.0.0 (mo bang 127.0.0.1) + the quyen Mang cuc bo (canh bao iOS chi hoi 1 lan) + /api/lan-url + /api/ping (CORS, dem lan_pings) + /api/permission-ok + PIN + POST Apple ID khong lo mat khau + set_paired (ghep xong xoa PIN khoi trang, an the PIN + nut Pair, /api/status tra pin='' + paired=true) + chi so buoc moi (2 Pair-Setup, 3 Pair-Verify/TLS, 4 UDID, 5 Apple ID, 6 chung chi, 7 ky+cai) + goi y 30 giay khong co M1 + canh bao may tam khong phan hoi sau nhieu lan M3 that bai OK")
     assert sb_cryptolib._self_test() == 0
@@ -277,6 +277,10 @@ def selftest():
     print("  ✓ Pair-Setup host v11.0: M2/M4/M6 long trong message.plain._0.event (dung khung may that) + M3 cho 120 giay (KHONG gui lai M2) + M3/M5 nhan tren BAT KY ket noi nao + M3 chi thu DANG DUY NHAT siboot-single (k=g384, dinh danh luon Pair-Setup) + M3 sai proof gui M4 loi + PIN moi + DOI TO HOP o M1 ke chi giua k=g384/g1 (khong xoay UUID) + SRP-3072 dung + PIN-o-M1 + cong ngau nhien + handshake + M1-M6 tron qua TCP that + B day 384 + attemptPairVerify tra 'pair-verify' + dong sau handshake tra 'closed-after-handshake' + dong sau M2 tra 'closed-after-m2' + log ket noi #N + M1 thang tren ket noi khac + log goi tin ra file + M5 thu 3 material chu ky (spec/host_pub/cu), sai thi CHI WARN + TIEP TUC luu file nhu v9.7 (HOI QUY v9.8) + dem tong M3 that bai + lich su to hop SRP + ghi thoi diem quang ba/M1 + set_paired cap nhat web/PiP ngay khi ghep xong OK")
     assert sb_rppairing._self_test() == 0
     print("  ✓ RPPairing v11.0: chi quet cong 49152-49156 (BO quet 49152-65535) + X25519/HKDF/SRP-3072 (N safe prime)/OPack + rppairing_lockdown tu chay tiep sau Pair-Setup (cap nhat buoc 2->3 tren web, khong doi nut bam) + TU KHOI PHUC stale-pairing (phan loai loi Pair-Verify stale/vpn/other + sao luu + xoa file cu + quay lai Pair-Setup, toi da 3 lan) + QUANG BA LAI VO HAN khi Pair-Setup that bai (khong dung sau 2 lan nhu v9.9) OK")
+    # v11.4: RSD + RemoteXPC (moi) — XPC round-trip + wrapper + UUID
+    # host co dinh + handshake voi mock RSD.
+    assert sb_rsd._self_test() == 0
+    print("  ✓ RSD v11.4: XPC encode/decode + wrapper + host_uuid co dinh + RSD handshake (HTTP/2 + RemoteXPC, ban dich vu + Properties) voi mock RSD OK")
     # 4e) v8.7: mock iPhone nghiem ngat — full M1-M6 vs host that +
     # test am (host sai dang, host cham) + run_diag.
     # v11.0: mock CHI CO TRONG REPO, KHONG SHIP trong goi cai (install.sh
@@ -378,12 +382,19 @@ def _run_flow(ipa_path, check_only, webui):
                 udid = _ask("Nhap UDID cua may (40 ky tu, lay tu udid.tech hoac SideStore)")
         if len(udid) != 40:
             warn("UDID nhap vao dai %d ky tu (chuan la 40) — Apple co the tu choi" % len(udid))
-        sock, session_id = sb_pairing.start_session()
-        info = sb_pairing.query_device_info(sock, session_id)
+        # v11.4 (theo siboot device/session.py): pair() da chay xong
+        # Pair-Setup -> Pair-Verify -> TLS -> CDTunnel -> RSD ->
+        # GetValue lay UDID (phien RSD cua pair() dong ngay sau do);
+        # mo phien RSD MOI de hoi ten may/iOS (GetValue thang sau
+        # StartService, khong Pair/StartSession kieu cu), roi dong.
+        session = sb_pairing.start_session()
+        try:
+            info = sb_pairing.query_device_info(session)
+        finally:
+            session.close()
         _log_device("%s • iOS %s" % (info.get("DeviceName") or "iPhone",
                                      info.get("ProductVersion") or "?"))
         ok("May: %s • iOS %s • UDID %s..." % (info.get("DeviceName"), info.get("ProductVersion"), str(info.get("UniqueDeviceID"))[:8]))
-        sock.close()
 
         # [5/7] Anisette + Dang nhap Apple ID + 2FA
         # v9.8: buoc [3/7] Pair-Verify/TLS/CDTunnel va [4/7] lay UDID
@@ -447,11 +458,17 @@ def _run_flow(ipa_path, check_only, webui):
         sb_signer.sign_ipa(ipa_path, os.path.join(HOME, "signdev.mobileprovision"),
                            cert_pem, sb_crypto.KEY_PATH, out_ipa)
 
-        sock, session_id = sb_pairing.start_session()
+        # v11.4: mo phien RSD MOI de cai (moi phien RSD la 1 ket noi
+        # CDTunnel moi; phien hoi thong tin may o buoc 2 da dong).
+        # install_signed_ipa(session, ipa, bundle_id): up len
+        # /PublicStaging/signboot-<hex12>.ipa qua AFC (header 40 byte,
+        # FileOpen mode-truoc) -> installation_proxy Install
+        # PackageType Developer -> xoa file tam tren may.
+        session = sb_pairing.start_session()
         try:
-            sb_installer.install_signed_ipa(sock, session_id, out_ipa, TARGET_BUNDLE_ID)
+            sb_installer.install_signed_ipa(session, out_ipa, TARGET_BUNDLE_ID)
         finally:
-            sock.close()
+            session.close()
         if ui is not None:
             ui.set_done()
         print("\nXONG! Vao Cai dat > Cai dat chung > VPN & Quan ly thiet bi >")
@@ -534,8 +551,18 @@ def main():
     # socket) thi chay luong terminal thay the, KHONG dung ca tool truoc
     # khi ghep noi bat dau.
     from sb_webui import STATE as _ui, auto_open_url, start_webui
+    from sb_webui import AlreadyRunning as _AlreadyRunning
     try:
         _server, _port, _url = start_webui()
+    except _AlreadyRunning as e:
+        # v11.4: da co ban SignBoot cu dang chay — KHONG chay them
+        # ban moi (2 ban = 2 cong, user coi nham tab cu mai) va KHONG
+        # roi ve luong terminal (cung lam roi luong cu). Dung lai,
+        # bao URL ban cu de mo tab do.
+        print("\nDA CO 1 ban SignBoot dang chay: %s" % e)
+        print("Mo tab web do ra dung tiep. Muon chay lai tu dau: tat tab")
+        print("a-Shell cu truoc, roi chay lai: python3 signboot.py")
+        return 1
     except Exception as e:
         print("Web UI khong mo duoc (%s: %s) — chay luong terminal thay the."
               % (type(e).__name__, e))

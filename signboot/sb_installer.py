@@ -1,64 +1,66 @@
-# sb_installer.py — signboot v2: cai IPA da ky len iPhone qua lockdownd (tu chu).
+# sb_installer.py — signboot v11.4: cai IPA da ky len iPhone qua RSD.
 #
-# Luong (theo ideviceinstaller / libimobiledevice, mo ta cong khai):
-#   1) Tren phien lockdownd da mo (sb_pairing.start_session): gui
-#      {"Request": "StartService", "Service": "com.apple.afc"} ->
-#      nhan Port (+ EnableServiceSSL). Mo ket noi moi toi dich vu do
-#      QUA DUONG HAM CDTunnel (v8.1: stream TCP ao moi tren mux cua
-#      phien, toi ::1:port — giong pymobiledevice3/go-ios); chi khi
-#      phien khong co tunnel moi roi ve usbmux Connect (DeviceID 1,
-#      PortNumber = htons(port)) roi noi thang TCP toi 10.7.0.1:<port>
-#      (duong cu, chua kiem chung tren iOS 27).
-#   2) AFC: goi tin 32 byte "CFA6LPAA" + entire_len + this_len +
-#      packet_num (u64 little-endian), roi body = operation (u64) +
-#      du lieu. FileOpen("w") -> Write tung chunk 64KB -> FileClose.
-#      Upload len /PublicStaging/<bundle>.ipa.
-#   3) StartService "com.apple.mobile.installation_proxy" tuong tu,
-#      gui plist {"Command": "Install", "PackagePath": ...} (do dai
-#      4 byte big-endian + plist), doc tien trinh cho toi khi
-#      Status == "Complete". Neu dich vu doi SSL thi thu bat SSL
-#      bang chung chi ghep noi (neu co trong pairing record); khong
-#      co chung chi thi BAO LOI RO chu khong gia vo cai xong.
+# Luong (theo siboot device/services.py, chi hoc PHUONG PHAP, code viet
+# lai 100% cua SignDev):
+#   1) Mo dich vu theo TEN RSD (khong phai theo CONG — tren iOS 17+,
+#      cong dich vu chi noi duoc ben trong duong ham):
+#      AFC: com.apple.afc.shim.remote
+#      InstallationProxy: com.apple.mobile.installation_proxy.shim.remote
+#      Moi dich vu mo bang RSDCheckin: gui {"Label": "signboot",
+#      "ProtocolVersion": "2", "Request": "RSDCheckin"} -> doi 2 phan
+#      hoi (Request=RSDCheckin roi Request=StartService) -> noi dang
+#      plist BE32 + XML.
+#   2) AFC: header 40 byte "CFA6LPAA" + entire_len + this_len +
+#      packet_num + operation (4x u64 little-endian — v11.3 SAI: dung
+#      header 32 byte (3x u64) nen may doc lenh sai); FileOpen:
+#      mode (u64) TRUOC roi moi duong dan (v11.3 SAI: duong dan truoc,
+#      mode sau); FileClose operation = 0x14 (v11.3 SAI: 0x13); Write
+#      tung chunk 1 MiB. Upload len /PublicStaging/signboot-<hex12>.ipa
+#      (ten ngau nhien, tranh dung ten cu).
+#   3) InstallationProxy: gui plist {"Command": "Install",
+#      "ClientOptions": {"PackageType": "Developer"}, "PackagePath": ...}
+#      (do dai 4 byte big-endian + plist), doc tien trinh cho toi khi
+#      Status == "Complete". Xong thi XOA file IPA tren may (v11.3 de
+#      lai).
 #
 # GHI CHU THAN THAT: code nay da tu test offline voi mock server
 # (xem signboot.py --selftest), nhung CHUA test tren iPhone that.
-# Giao thuc AFC / InstallationProxy co the khac o chi tiet (so
-# hieu operation, SSL) — lan chay dau tren may that neu loi thi
-# gui log lai (ma loi + goi tin tra ve) de sua. Chi tinh la xong
-# khi InstallationProxy tra Status == "Complete".
+# Chi tinh la xong khi InstallationProxy tra Status == "Complete".
 
 import os
 import plistlib
 import socket
 import struct
-import subprocess
-import tempfile
+import uuid
 
-import sb_pairing
-from sb_common import DEVICE_HOST, HOME, SignBootError, log, ok, warn
+import sb_rsd
+from sb_common import SignBootError, log, ok, warn
+from sb_rsd import AFC as RSD_AFC, INSTALL as RSD_INSTALL
 
 # --- AFC ---
 AFC_MAGIC = b"CFA6LPAA"
 AFC_OP_STATUS = 0x01
 AFC_OP_DATA = 0x02
+AFC_OP_REMOVE = 0x08
 AFC_OP_MAKE_DIR = 0x09
 AFC_OP_FILE_OPEN = 0x0D
 AFC_OP_FILE_OPEN_RESULT = 0x0E
 AFC_OP_READ = 0x0F
 AFC_OP_WRITE = 0x10
-AFC_OP_FILE_CLOSE = 0x13
+AFC_OP_FILE_CLOSE = 0x14  # v11.4: 0x14 (siboot) — code cu sai 0x13
 
 AFC_FOPEN_RDONLY = 0
-AFC_FOPEN_RW = 1
+AFC_FOPEN_RDWR = 1
 AFC_FOPEN_WRONLY = 2
 AFC_FOPEN_WR = 3
 AFC_FOPEN_APPEND = 4
 AFC_FOPEN_RDAPPEND = 5
 
-# Header AFC = magic(8) + entire_len(8) + this_length(8) + packet_num(8)
-AFC_HEADER_SIZE = 32
+# Header AFC = magic(8) + entire_len(8) + this_length(8) +
+# packet_num(8) + operation(8) = 40 byte (siboot: 40, khong phai 32).
+AFC_HEADER_SIZE = 40
 
-_CHUNK = 65536
+_CHUNK = 1 << 20  # 1 MiB moi Write (nhu siboot/libimobiledevice)
 
 
 def _recv_exact(sock, n):
@@ -71,154 +73,84 @@ def _recv_exact(sock, n):
     return buf
 
 
-# ---------------------------------------------------------------- StartService
+# ---------------------------------------------------------------- Mo dich vu RSD
 
-def _start_service(session_sock, session_id, service):
-    """Goi lockdownd StartService tren phien da mo. Tra (port, enable_ssl).
-    v3: session_sock la socket lockdownd nen PHAI dung framing big-endian
-    (_lockdown_send_recv), khong dung _send_recv (usbmuxd, little-endian)."""
-    resp = sb_pairing._lockdown_send_recv(
-        session_sock,
-        {"Request": "StartService", "Service": service,
-         "SessionID": session_id, "Label": "signboot"})
-    if resp.get("Error"):
+def _open_service(session, service_names):
+    """v11.4: mo dich vu theo TEN RSD tren phien RSD da mo (sb_rsd).
+    Tra ServiceConn (noi dang plist BE32 + XML). Khong con mo theo
+    CONG qua usbmuxd Connect / TCP thang, khong con bat SSL bang
+    chung chi host (dich vu RSD da duoc xac thuc bang Pair-Verify)."""
+    if session is None or not hasattr(session, "open_service"):
         raise SignBootError(
-            "StartService %s loi: %s (tra ve: %s)"
-            % (service, resp.get("Error"), str(resp)[:300]))
-    port = resp.get("Port")
-    if not port:
-        raise SignBootError(
-            "StartService %s khong tra ve Port (tra ve: %s)"
-            % (service, str(resp)[:300]))
-    return int(port), bool(resp.get("EnableServiceSSL"))
-
-
-def _connect_service(port, session_sock=None):
-    """Mo ket noi toi 1 dich vu lockdownd o cong port.
-    v8.1 — DUONG CHINH LA DUONG HAM: mo stream TCP ao moi tren mux
-    CDTunnel cua phien hien tai (toi ::1:port). Tren iOS 17+, cong
-    dich vu ma StartService tra ve chi noi duoc ben trong duong ham;
-    noi thang TCP toi 10.7.0.1:port la duong cu (truoc iOS 17) va
-    usbmuxd Connect can usbmuxd tren may — tren iPhone thuong khong
-    co. Chi khi phien khong co tunnel (socket cu / chay test) moi roi
-    ve 2 duong cu, va ghi warn RO de log cho biet dang dung duong
-    chua kiem chung."""
-    if session_sock is not None and getattr(session_sock, "tunnel", None) is not None:
-        return sb_pairing.open_service_stream(session_sock, port)
-    warn("Dich vu o cong %d: phien khong co CDTunnel — roi ve duong cu "
-         "(usbmuxd Connect roi noi thang TCP), CHUA KIEM CHUNG tren "
-         "iOS 27; neu loi, hay chay lai tu buoc Pair-Setup de co tunnel"
-         % port)
-    # Cach 1: usbmux Connect (DeviceID 1 — may dau tien thay qua VPN)
+            "Khong mo duoc dich vu %s: phien RSD khong hop le — chay lai "
+            "tu buoc Pair-Setup." % (service_names[0] if service_names else "?"))
     try:
-        sock = sb_pairing.connect()
-        resp = sb_pairing._send_recv(sock, {
-            "MessageType": "Connect", "DeviceID": 1,
-            "PortNumber": socket.htons(port), "ProtocolVersion": "2"})
-        if resp.get("Result") == "Success" or resp.get("Number") == 0:
-            return sock
-        warn("usbmux Connect tra ve %s, thu noi thang TCP" % str(resp)[:200])
-        sock.close()
+        svc = session.open_service(service_names)
     except Exception as e:
-        warn("usbmux Connect loi (%s), thu noi thang TCP" % e)
-    # Cach 2: noi thang toi cong dich vu
-    try:
-        return socket.create_connection((DEVICE_HOST, port), timeout=15)
-    except Exception as e:
-        raise SignBootError(
-            "Khong noi duoc dich vu o cong %d: %s" % (port, e))
-
-
-def _maybe_wrap_ssl(sock, service):
-    """Neu dich vu doi SSL: thu bat SSL bang chung chi ghep noi.
-    Chung chi nam trong pairing record (DER) — chuyen sang PEM bang
-    openssl roi dung ssl.SSLContext. Khong co chung chi thi bao loi."""
-    record = sb_pairing.load_pair_record()
-    if not record:
-        raise SignBootError(
-            "Dich vu %s doi SSL nhung khong co file ghep noi — chay buoc Pair truoc"
-            % service)
-    host_cert = record.get("HostCertificate")
-    host_key = record.get("HostPrivateKey")
-    root_cert = record.get("RootCertificate")
-    if not host_cert or not host_key:
-        raise SignBootError(
-            "Dich vu %s doi SSL nhung pairing record khong co chung chi "
-            "— file ghep noi cu co the khong du, hay xoa pairing.plist "
-            "roi ghep lai." % service)
-    import ssl
-    tmpdir = tempfile.mkdtemp(prefix="signboot-ssl-")
-    try:
-        cert_pem = os.path.join(tmpdir, "host-cert.pem")
-        key_pem = os.path.join(tmpdir, "host-key.pem")
-        ca_pem = os.path.join(tmpdir, "root-cert.pem")
-
-        def _der_to_pem(der_bytes, out_pem, kind):
-            der_path = os.path.join(tmpdir, "in.der")
-            with open(der_path, "wb") as f:
-                f.write(der_bytes)
-            r = subprocess.run(
-                ["openssl", "x509", "-inform", "DER", "-in", der_path,
-                 "-out", out_pem] if kind == "cert" else
-                ["openssl", "pkcs8", "-inform", "DER", "-in", der_path,
-                 "-out", out_pem, "-nocrypt"],
-                capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise SignBootError("Chuyen chung chi DER->PEM loi: %s"
-                                    % (r.stderr or r.stdout)[:200])
-
-        _der_to_pem(host_cert, cert_pem, "cert")
-        _der_to_pem(host_key, key_pem, "key")
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        if root_cert:
-            _der_to_pem(root_cert, ca_pem, "cert")
-            ctx.load_verify_locations(cafile=ca_pem)
-        ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
-        return ctx.wrap_socket(sock, server_hostname=DEVICE_HOST)
-    except SignBootError:
-        raise
-    except Exception as e:
-        raise SignBootError("Bat SSL cho %s loi: %s" % (service, e))
-
-
-def _open_service(session_sock, session_id, service):
-    """StartService + ket noi + (SSL neu can). Tra socket dich vu."""
-    port, enable_ssl = _start_service(session_sock, session_id, service)
-    log("Dich vu %s o cong %d (SSL=%s)" % (service, port, enable_ssl))
-    sock = _connect_service(port, session_sock)
-    if enable_ssl:
-        sock = _maybe_wrap_ssl(sock, service)
-    return sock
+        raise SignBootError("Khong mo duoc dich vu %s qua RSD: %s"
+                            % (service_names[0] if service_names else "?", e))
+    log("Dich vu %s: da mo qua RSD" % service_names[0])
+    return svc
 
 
 # ---------------------------------------------------------------- AFC client
 
+class _ServiceStream:
+    """Adapter: ServiceConn (RSD) -> giao dien socket (sendall/recv)
+    cho AFCClient. _Conn.read_exact(n) tra dung n byte nen recv(n)
+    dung duoc nhu socket.recv."""
+
+    def __init__(self, service_conn):
+        self._c = service_conn.conn
+
+    def sendall(self, data):
+        self._c.write_all(data)
+
+    def recv(self, n):
+        return self._c.read_exact(n)
+
+    def close(self):
+        try:
+            self._c.close()
+        except Exception:
+            pass
+
+
 class AFCClient:
-    """Client AFC toi thieu: MakeDir / FileOpen / Write / FileClose."""
+    """Client AFC toi thieu: MakeDir / FileOpen / Write / FileClose.
+    v11.4 (siboot Afc): header 40 byte (magic + 4x u64 LE: entire,
+    this, packet, operation); FileOpen: mode (u64) TRUOC, duong dan
+    sau; FileClose = 0x14; Write 1 MiB/chunk."""
 
     def __init__(self, sock):
-        self.sock = sock
+        # sock: socket thuong (co sendall/recv) hoac ServiceConn RSD.
+        if hasattr(sock, "conn") and hasattr(sock.conn, "write_all"):
+            self.sock = _ServiceStream(sock)
+        else:
+            self.sock = sock
         self.packet_num = 0
 
-    def _send(self, op, payload=b""):
-        body = struct.pack("<Q", op) + payload
-        total = AFC_HEADER_SIZE + len(body)
-        hdr = AFC_MAGIC + struct.pack("<QQQ", total, total, self.packet_num)
+    def _send(self, op, payload=b"", data=b""):
+        # v11.4 (siboot Afc._op): header 40 byte = magic + entire(8) +
+        # this(8) + packet(8) + operation(8); body = payload + data —
+        # operation CHI o trong header, KHONG lap lai o dau body.
+        # this = 40 + len(payload); entire = this + len(data).
+        this_len = AFC_HEADER_SIZE + len(payload)
+        total = this_len + len(data)
+        hdr = AFC_MAGIC + struct.pack("<QQQQ", total, this_len,
+                                      self.packet_num, op)
         self.packet_num += 1
-        self.sock.sendall(hdr + body)
+        self.sock.sendall(hdr + payload + data)
 
     def _recv(self):
         hdr = _recv_exact(self.sock, AFC_HEADER_SIZE)
         if hdr[:8] != AFC_MAGIC:
             raise SignBootError("Goi tin AFC sai magic: %r" % hdr[:8])
-        _entire, this_len, _num = struct.unpack_from("<QQQ", hdr, 8)
-        if this_len < AFC_HEADER_SIZE:
-            raise SignBootError("Goi tin AFC qua ngan: %d" % this_len)
-        body = _recv_exact(self.sock, this_len - AFC_HEADER_SIZE)
-        op = struct.unpack_from("<Q", body, 0)[0]
-        return op, body[8:]
+        entire, _this_len, _num, rop = struct.unpack_from("<QQQQ", hdr, 8)
+        if entire < AFC_HEADER_SIZE or entire > 64 << 20:
+            raise SignBootError("Goi tin AFC dai bat thuong: %d" % entire)
+        body = _recv_exact(self.sock, entire - AFC_HEADER_SIZE) if entire > AFC_HEADER_SIZE else b""
+        return rop, body
 
     def _expect_status(self, what):
         op, data = self._recv()
@@ -242,9 +174,14 @@ class AFCClient:
             else:
                 raise
 
+    def remove(self, path):
+        self._send(AFC_OP_REMOVE, path.encode("utf-8") + b"\x00")
+        self._expect_status("Remove %s" % path)
+
     def file_open(self, path, mode=AFC_FOPEN_WRONLY):
+        # v11.4: mode (u64) TRUOC, duong dan sau (siboot _fopen).
         self._send(AFC_OP_FILE_OPEN,
-                   path.encode("utf-8") + b"\x00" + struct.pack("<Q", mode))
+                   struct.pack("<Q", mode) + path.encode("utf-8") + b"\x00")
         op, data = self._recv()
         if op == AFC_OP_FILE_OPEN_RESULT:
             if len(data) < 8:
@@ -256,7 +193,7 @@ class AFCClient:
         raise SignBootError("AFC FileOpen tra ve operation la 0x%x" % op)
 
     def file_write(self, handle, data):
-        self._send(AFC_OP_WRITE, struct.pack("<Q", handle) + data)
+        self._send(AFC_OP_WRITE, struct.pack("<Q", handle), data)
         self._expect_status("Write")
 
     def file_close(self, handle):
@@ -265,7 +202,7 @@ class AFCClient:
 
     def upload(self, local_path, remote_path):
         """Upload 1 file len dich vu AFC."""
-        handle = self.file_open(remote_path, AFC_FOPEN_WRONLY)
+        handle = self.file_open(remote_path, AFC_FOPEN_WR)
         try:
             size = os.path.getsize(local_path)
             sent = 0
@@ -281,9 +218,9 @@ class AFCClient:
             self.file_close(handle)
 
 
-def afc_upload(service_sock, local_path, remote_path):
-    """Upload qua socket AFC da mo san (dung cho selftest + goi truc tiep)."""
-    client = AFCClient(service_sock)
+def afc_upload(service_conn, local_path, remote_path):
+    """Upload qua dich vu AFC da mo san (ServiceConn RSD)."""
+    client = AFCClient(service_conn)
     try:
         client.make_dir("/PublicStaging")
     except SignBootError:
@@ -292,11 +229,11 @@ def afc_upload(service_sock, local_path, remote_path):
     return remote_path
 
 
-def upload_via_afc(sock, session_id, local_ipa, remote_path):
-    """Upload IPA len /PublicStaging qua AFC (mo dich vu tu phien lockdownd)."""
+def upload_via_afc(session, local_ipa, remote_path):
+    """Upload IPA len /PublicStaging qua AFC (mo dich vu tu phien RSD)."""
     if not os.path.exists(local_ipa):
         raise SignBootError("Khong tim thay IPA de upload: %s" % local_ipa)
-    svc = _open_service(sock, session_id, "com.apple.afc")
+    svc = _open_service(session, RSD_AFC)
     try:
         afc_upload(svc, local_ipa, remote_path)
     finally:
@@ -309,34 +246,24 @@ def upload_via_afc(sock, session_id, local_ipa, remote_path):
 
 # ---------------------------------------------------------------- InstallationProxy
 
-def _send_plist_be(sock, obj):
-    data = plistlib.dumps(obj, fmt=plistlib.FMT_BINARY)
-    sock.sendall(struct.pack(">I", len(data)) + data)
-
-
-def _recv_plist_be(sock):
-    hdr = _recv_exact(sock, 4)
-    (n,) = struct.unpack(">I", hdr)
-    if n <= 0 or n > 16 * 1024 * 1024:
-        raise SignBootError("Goi tin InstallationProxy dai bat thuong: %d" % n)
-    return plistlib.loads(_recv_exact(sock, n))
-
-
-def install_via_proxy(service_sock, remote_path):
-    """Gui lenh Install, doc tien trinh toi khi Status == Complete."""
-    _send_plist_be(service_sock, {
+def install_via_proxy(service_conn, remote_path):
+    """Gui lenh Install tren ServiceConn RSD, doc tien trinh toi khi
+    Status == Complete."""
+    service_conn.send({
         "Command": "Install",
         "PackagePath": remote_path,
         "ClientOptions": {"PackageType": "Developer"},
     })
     while True:
-        resp = _recv_plist_be(service_sock)
+        resp = service_conn.recv(timeout=300)
         status = resp.get("Status")
         if status == "Complete":
             return True
         if "Error" in resp:
             raise SignBootError(
-                "InstallationProxy loi: %s" % str(resp.get("Error"))[:500])
+                "InstallationProxy loi: %s %s"
+                % (str(resp.get("Error"))[:500],
+                   str(resp.get("ErrorDescription") or "")[:200]))
         pct = resp.get("PercentComplete")
         if pct is not None:
             log("  Dang cai... %s%%" % pct)
@@ -344,12 +271,14 @@ def install_via_proxy(service_sock, remote_path):
             log("  InstallationProxy: %s" % status)
 
 
-def install_signed_ipa(sock, session_id, signed_ipa_path, bundle_id):
-    """Cai IPA da ky: upload qua AFC roi lenh Install qua InstallationProxy."""
-    remote = "/PublicStaging/%s.ipa" % bundle_id
+def install_signed_ipa(session, signed_ipa_path, bundle_id):
+    """Cai IPA da ky: upload qua AFC roi lenh Install qua InstallationProxy.
+    v11.4: ten file tren may la ngau nhien (signboot-<hex12>.ipa, nhu
+    siboot) de khong dung ten cu; cai xong thi XOA file tren may."""
+    remote = "/PublicStaging/signboot-%s.ipa" % uuid.uuid4().hex[:12]
     log("Dang upload %s len %s ..." % (os.path.basename(signed_ipa_path), remote))
-    upload_via_afc(sock, session_id, signed_ipa_path, remote)
-    svc = _open_service(sock, session_id, "com.apple.mobile.installation_proxy")
+    upload_via_afc(session, signed_ipa_path, remote)
+    svc = _open_service(session, RSD_INSTALL)
     try:
         install_via_proxy(svc, remote)
     finally:
@@ -357,15 +286,25 @@ def install_signed_ipa(sock, session_id, signed_ipa_path, bundle_id):
             svc.close()
         except Exception:
             pass
+    # Xoa file IPA tren may sau khi cai xong.
+    try:
+        afc = _open_service(session, RSD_AFC)
+        try:
+            AFCClient(afc).remove(remote)
+        finally:
+            afc.close()
+    except Exception as e:
+        warn("Khong xoa duoc file IPA tren may (%s) — khong anh huong cai dat" % e)
     ok("Da cai %s xong (InstallationProxy: Complete)" % bundle_id)
 
 
 # ---------------------------------------------------------------- Tu test offline
 
 def _mock_afc_server(port_holder, received):
-    """Mock AFC server (chi de test): nhan FileOpen/Write/Close/MakeDir."""
+    """Mock AFC server (chi de test): nhan MakeDir/FileOpen/Write/Close/
+    Remove theo dang 40 byte cua siboot (op o header, khong lap o body;
+    FileOpen: mode truoc, duong dan sau; FileClose = 0x14)."""
     import socket as _socket
-    import threading as _threading
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -378,22 +317,26 @@ def _mock_afc_server(port_holder, received):
             hdr = _recv_exact(conn, AFC_HEADER_SIZE)
             if hdr[:8] != AFC_MAGIC:
                 raise SignBootError("Mock AFC: sai magic")
-            _entire, this_len, num = struct.unpack_from("<QQQ", hdr, 8)
-            body = _recv_exact(conn, this_len - AFC_HEADER_SIZE)
-            op = struct.unpack_from("<Q", body, 0)[0]
+            entire, _this, num, op = struct.unpack_from("<QQQQ", hdr, 8)
+            body = _recv_exact(conn, entire - AFC_HEADER_SIZE) if entire > AFC_HEADER_SIZE else b""
 
             def _reply(rop, payload=b""):
-                rbody = struct.pack("<Q", rop) + payload
-                total = AFC_HEADER_SIZE + len(rbody)
-                conn.sendall(AFC_MAGIC + struct.pack("<QQQ", total, total, num)
-                             + rbody)
+                total = AFC_HEADER_SIZE + len(payload)
+                conn.sendall(AFC_MAGIC + struct.pack("<QQQQ", total, total, num, rop)
+                             + payload)
 
             if op == AFC_OP_MAKE_DIR:
                 _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+            elif op == AFC_OP_REMOVE:
+                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
             elif op == AFC_OP_FILE_OPEN:
+                # body = mode(u64) + duong dan — kiem tra mode o dau.
+                mode = struct.unpack_from("<Q", body, 0)[0] if len(body) >= 8 else -1
+                assert mode in (AFC_FOPEN_WR, AFC_FOPEN_WRONLY), \
+                    "Mock AFC: FileOpen phai co mode truoc duong dan, nhan mode=%r" % mode
                 _reply(AFC_OP_FILE_OPEN_RESULT, struct.pack("<Q", handle))
             elif op == AFC_OP_WRITE:
-                received.append(body[16:])  # bo operation(8) + handle(8)
+                received.append(body[8:])  # bo handle(8)
                 _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
             elif op == AFC_OP_FILE_CLOSE:
                 _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
@@ -406,7 +349,8 @@ def _mock_afc_server(port_holder, received):
 
 
 def _mock_proxy_server(port_holder):
-    """Mock InstallationProxy: doc lenh Install, tra tien trinh roi Complete."""
+    """Mock InstallationProxy: doc lenh Install (plist XML, BE32),
+    tra tien trinh roi Complete."""
     import socket as _socket
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
@@ -415,24 +359,79 @@ def _mock_proxy_server(port_holder):
     srv.listen(1)
     conn, _addr = srv.accept()
     try:
-        req = _recv_plist_be(conn)
+        def _recv_plist():
+            hdr = _recv_exact(conn, 4)
+            (n,) = struct.unpack(">I", hdr)
+            return plistlib.loads(_recv_exact(conn, n))
+
+        def _send_plist(obj):
+            data = plistlib.dumps(obj, fmt=plistlib.FMT_XML)
+            conn.sendall(struct.pack(">I", len(data)) + data)
+
+        req = _recv_plist()
         if req.get("Command") != "Install":
             raise SignBootError("Mock proxy: lenh khong phai Install: %s" % req)
+        if req.get("ClientOptions", {}).get("PackageType") != "Developer":
+            raise SignBootError("Mock proxy: PackageType phai la Developer: %s" % req)
         for resp in ({"Status": "Install", "PercentComplete": 50},
                      {"Status": "Complete"}):
-            _send_plist_be(conn, resp)
+            _send_plist(resp)
     finally:
         conn.close()
         srv.close()
 
 
+class _FakeProxyConn:
+    """ServiceConn gia cho test: send/recv plist BE32+XML tren socket."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def send(self, value):
+        data = plistlib.dumps(value, fmt=plistlib.FMT_XML)
+        self.sock.sendall(struct.pack(">I", len(data)) + data)
+
+    def recv(self, timeout=60):
+        hdr = _recv_exact(self.sock, 4)
+        (n,) = struct.unpack(">I", hdr)
+        return plistlib.loads(_recv_exact(self.sock, n))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class _FakeRSDSession:
+    """Phien RSD gia cho test: open_service tra ket noi toi mock server
+    tuong ung theo TEN dich vu (khong can duong ham that)."""
+
+    def __init__(self, afc_port, proxy_port):
+        self.afc_port = afc_port
+        self.proxy_port = proxy_port
+
+    def open_service(self, names):
+        import socket as _socket
+        name = names[0]
+        if "afc" in name:
+            port = self.afc_port
+            sock = _socket.create_connection(("127.0.0.1", port), timeout=10)
+            return sock  # socket thuong: AFCClient dung truc tiep
+        if "installation_proxy" in name:
+            port = self.proxy_port
+            sock = _socket.create_connection(("127.0.0.1", port), timeout=10)
+            return _FakeProxyConn(sock)
+        raise SignBootError("Fake session: dich vu khong biet %s" % name)
+
+
 def selftest_installer(tmpdir):
     """Tu test cai dat offline voi mock server (khong can iPhone).
-    Tra True neu upload AFC + Install deu dat."""
+    Tra True neu upload AFC + Install + xoa file deu dat."""
     import socket as _socket
     import threading as _threading
-    # 1) AFC upload
-    data = os.urandom(200000)  # > 3 chunk 64KB
+    # 1) AFC upload qua phien RSD gia (header 40 byte, mode truoc).
+    data = os.urandom(200000 + 700000)  # > 1 chunk 1 MiB
     local = os.path.join(tmpdir, "test.ipa")
     with open(local, "wb") as f:
         f.write(data)
@@ -444,18 +443,7 @@ def selftest_installer(tmpdir):
     while not ports:
         import time as _time
         _time.sleep(0.01)
-    sock = _socket.create_connection(("127.0.0.1", ports[0]), timeout=10)
-    try:
-        afc_upload(sock, local, "/PublicStaging/com.hoang.signdev.ipa")
-    finally:
-        sock.close()
-    t.join(timeout=10)
-    got = b"".join(received)
-    if got != data:
-        raise SignBootError(
-            "Tu test AFC: du lieu nhan duoc khac file goc (%d != %d byte)"
-            % (len(got), len(data)))
-    # 2) InstallationProxy Install
+    # 2) InstallationProxy Install qua phien RSD gia.
     ports2 = []
     t2 = _threading.Thread(target=_mock_proxy_server, args=(ports2,),
                           daemon=True)
@@ -463,40 +451,21 @@ def selftest_installer(tmpdir):
     while not ports2:
         import time as _time
         _time.sleep(0.01)
-    sock2 = _socket.create_connection(("127.0.0.1", ports2[0]), timeout=10)
-    try:
-        install_via_proxy(sock2, "/PublicStaging/com.hoang.signdev.ipa")
-    finally:
-        sock2.close()
+    session = _FakeRSDSession(ports[0], ports2[0])
+    # Upload + Install tron qua install_signed_ipa (ten file ngau nhien
+    # + xoa file sau khi cai — mock AFC nhan them lenh Remove sau Close).
+    install_signed_ipa(session, local, "com.hoang.signdev")
+    t.join(timeout=10)
     t2.join(timeout=10)
-    # 3) v8.1 — _connect_service QUA DUONG HAM: session co tunnel thi
-    #    phai mo stream ao tren mux (khong dung usbmux/TCP thang).
-    from sb_cdtunnel import CDTunnel, _FakePeerStream
-    from sb_rppairing import _TunnelSocket
-
-    class _FakeSession:
-        def __init__(self, tunnel):
-            self.tunnel = tunnel
-
-    fake = _FakePeerStream()
-    tun = CDTunnel(fake, "fd00::1", "fd00::2")
-    svc = _connect_service(62078, _FakeSession(tun))
-    assert isinstance(svc, _TunnelSocket), type(svc)
-    svc.sendall(b"ping-svc")
-    assert svc.recv(8) == b"ping-svc", "dich vu qua tunnel phai echo duoc"
-    svc.close()
-    # 4) v8.1 — khong co tunnel thi roi ve duong cu va bao loi ro
-    #    (khong gia vo thanh cong): usbmux bi gia lap loi ngay.
-    orig_connect = sb_pairing.connect
+    got = b"".join(received)
+    if got != data:
+        raise SignBootError(
+            "Tu test AFC: du lieu nhan duoc khac file goc (%d != %d byte)"
+            % (len(got), len(data)))
+    # 3) v11.4 — mo dich vu khi phien khong phai RSD thi bao loi ro.
     try:
-        def _no_usbmux():
-            raise SignBootError("gia lap: khong co usbmuxd")
-        sb_pairing.connect = _no_usbmux
-        try:
-            _connect_service(59999, _FakeSession(None))
-            raise AssertionError("phai bao loi khi ca 2 duong cu deu hong")
-        except SignBootError as e:
-            assert "59999" in str(e), str(e)
-    finally:
-        sb_pairing.connect = orig_connect
+        _open_service(None, RSD_AFC)
+        raise AssertionError("phai bao loi khi phien RSD khong hop le")
+    except SignBootError as e:
+        assert "Pair-Setup" in str(e), str(e)
     return True

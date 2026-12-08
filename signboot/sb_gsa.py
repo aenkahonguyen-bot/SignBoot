@@ -70,11 +70,9 @@ def _post_plist(url, body_obj, anisette):
         raise SignBootError("GSA HTTP %d: %s" % (e.code, body))
 
 
-def _srp_m1(user, password, salt, b_bytes):
-    """Tinh M1 theo SRP-6a. Tra (a_bytes, m1, m2_expected, s_key)."""
-    a = secrets.randbits(256)
-    A = pow(G, a, N)
-    a_bytes = _int_to_bytes(A)
+def _srp_m1_with_a(user, password, salt, b_bytes, a_secret, a_bytes):
+    """Tinh M1 theo SRP-6a voi a/A CHO TRUOC (a cua init). Tra (a_bytes, m1, m2_expected, s_key)."""
+    a = a_secret
     B = int.from_bytes(b_bytes, "big")
     k = int.from_bytes(_sha256(_int_to_bytes(N) + _int_to_bytes(G)), "big")
     x = int.from_bytes(_sha256(salt + _sha256(("%s:%s" % (user, password)).encode())), "big")
@@ -92,14 +90,27 @@ def _srp_m1(user, password, salt, b_bytes):
     return a_bytes, m1, m2_expected
 
 
+def _srp_m1(user, password, salt, b_bytes):
+    """Tinh M1 theo SRP-6a (tu tao a moi — chi dung cho test offline).
+    Luong that PHAI dung _srp_m1_with_a voi a cua init."""
+    a = secrets.randbits(256)
+    A = pow(G, a, N)
+    a_bytes = _int_to_bytes(A)
+    return _srp_m1_with_a(user, password, salt, b_bytes, a, a_bytes)
+
+
 def sign_in(email, password, anisette):
     """Tra session dict {email, dsid, gs_token_b64, cookies, team_id, team_name, is_paid}."""
     user = email.strip().lower()
-    a_bytes, m1_holder = None, None
-    # Buoc 1: GSA init
+    # v11.4 — SUA LOI NANG (double-a): code cu tao A RIENG cho init
+    # (a_secret) roi _srp_m1 lai tao a KHAC de tinh M1 — server tinh B
+    # tu A cua init, M1 tinh tu a khac thi khong bao gio khop, dang
+    # nhap luon loi M2/sai mat khau. Gio: tao a 1 LAN, dung chung cho
+    # init + M1.
     a_secret = secrets.randbits(256)
     A = pow(G, a_secret, N)
     a_bytes = _int_to_bytes(A)
+    # Buoc 1: GSA init
     init_body = {"Header": {"Version": "1.0.1"},
                  "Request": {"cpd": {"bootstrap": True, "icscre": True},
                              "A": a_bytes, "u": user, "o": "init"}}
@@ -116,8 +127,8 @@ def sign_in(email, password, anisette):
         if ec in (-20101, -20209):
             raise WrongPassword("Sai mat khau Apple ID (ec=%s)" % ec)
         raise SignBootError("GSA init tra ve thieu salt/B (ec=%s)" % ec)
-    # Buoc 2: SRP tinh M1
-    _, m1, m2_expected = _srp_m1(user, password, salt, b_bytes)
+    # Buoc 2: SRP tinh M1 — DUNG CHUNG a/A cua init.
+    _, m1, m2_expected = _srp_m1_with_a(user, password, salt, b_bytes, a_secret, a_bytes)
     # Buoc 3: GSA complete
     comp_body = {"Header": {"Version": "1.0.1"},
                  "Request": {"cpd": {"bootstrap": True, "icscre": True},

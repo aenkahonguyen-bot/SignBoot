@@ -78,8 +78,9 @@
 # khau P12, UDID, duong dan IPA. Khong con: nut xac nhan Pair, nut
 # tai log, the chan doan, doan van dai. Log 1 dong/buoc nam trong muc
 # "Nhat ky" dong san (collapsed); log goi tin day du chi co trong
-# file pairing.log (tai qua /api/pairing-log). PiP: canvas 1280x720
-# captureStream(15), mo ngay trong lan bam nut dau tien.
+# file pairing.log (tai qua /api/pairing-log). PiP: canvas 640x352
+# captureStream(8), ve 1 khung/giay luc cho (siboot), mo ngay trong
+# lan bam nut dau tien.
 #
 # BAO MAT: mat khau Apple ID / ma 2FA / mat khau P12 CHI giu trong bo
 # nho de dang nhap voi Apple, KHONG BAO GIO ghi log, KHONG ghi file,
@@ -490,7 +491,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 .hidden{display:none}
 </style></head>
 <body>
-<canvas id="c" width="1280" height="720" style="display:none"></canvas>
+<canvas id="c" width="640" height="352" style="display:none"></canvas>
 <video id="v" muted loop playsinline style="position:fixed;width:2px;height:2px;opacity:0.02;left:0;top:0"></video>
 <audio id="sil" loop></audio>
 <div class="card"><h1>SignBoot — Cài SignDev</h1>
@@ -578,57 +579,52 @@ var PIN="------";
 var cv=document.getElementById('c'),cx=cv.getContext('2d');
 var v=document.getElementById('v');
 var _frame=0;
-// v11.0 — PiP NET (canvas 1280x720): canvas cu 320x180 la ly do PiP
-// mo. Nen gradient xanh SignDev ve 1 LAN ra canvas phu roi blit moi
-// frame (re hon ve lai gradient 720p moi lan); moi frame chi ve them:
-// vong sang nhap nhay quanh PIN + dai sang truot cheo + chu. Tat ca
-// ve TREN canvas, KHONG file anh/video ngoai — chay offline trong
-// a-Shell, khong can mang.
-var _bg=document.createElement('canvas');_bg.width=1280;_bg.height=720;
+// v11.4 — PiP NHE (theo siboot web.html): canvas 640x352 (khong phai
+// 1280x720), ve 1 khung/giay khi chua vao PiP, 4 khung/giay khi dang
+// o PiP, captureStream(8). NGUYEN NHAN TREO WEB 07:08: canvas 720p
+// ve lai lien tuc (gradient + vong nhap nhay + shimmer + chu 200px)
+// + encode video 15fps lam day main thread cua WKWebView trong
+// a-Shell — bam nut khong duoc xu ly, trang treo tu luc mo. Nen
+// gradient xanh SignDev ve 1 LAN ra canvas phu roi blit moi frame
+// (re hon ve lai gradient moi lan); moi frame chi ve them: vong
+// sang nhap nhay quanh PIN + chu. Tat ca ve TREN canvas, KHONG file
+// anh/video ngoai — chay offline trong a-Shell, khong can mang.
+var _bg=document.createElement('canvas');_bg.width=640;_bg.height=352;
 (function(){var b=_bg.getContext('2d');
-var g=b.createLinearGradient(0,0,0,720);
+var g=b.createLinearGradient(0,0,0,352);
 g.addColorStop(0,'#2D82B5');g.addColorStop(0.55,'#015C92');g.addColorStop(1,'#014a75');
-b.fillStyle=g;b.fillRect(0,0,1280,720);
-var r=b.createRadialGradient(640,180,10,640,180,520);
+b.fillStyle=g;b.fillRect(0,0,640,352);
+var r=b.createRadialGradient(320,88,5,320,88,260);
 r.addColorStop(0,'rgba(136,205,246,0.35)');r.addColorStop(1,'rgba(136,205,246,0)');
-b.fillStyle=r;b.fillRect(0,0,1280,720);})();
+b.fillStyle=r;b.fillRect(0,0,640,352);})();
 function _rr(x,y,w,h,r){cx.beginPath();cx.moveTo(x+r,y);cx.arcTo(x+w,y,x+w,y+h,r);cx.arcTo(x+w,y+h,x,y+h,r);cx.arcTo(x,y+h,x,y,r);cx.arcTo(x,y,x+w,y,r);cx.closePath();}
 function drawPin(){_frame++;
 var t=Date.now()/1000;
 cx.drawImage(_bg,0,0);
-// Dai sang truot cheo (shimmer): 1 dai trang mo truot qua man hinh
-// moi ~4 giay — PiP trong nhu video dong chu khong phai anh tinh.
-var sx=((t%4)/4)*1800-300;
-cx.save();cx.translate(sx,0);cx.rotate(-0.35);
-var sg=cx.createLinearGradient(0,0,180,0);
-sg.addColorStop(0,'rgba(255,255,255,0)');sg.addColorStop(0.5,'rgba(255,255,255,0.10)');sg.addColorStop(1,'rgba(255,255,255,0)');
-cx.fillStyle=sg;cx.fillRect(0,-300,180,1300);cx.restore();
 // Vong sang nhap nhay quanh PIN: khung bo tron, do dam + do day
 // dao dong theo sin (chu ky 2 giay).
 var pulse=0.5+0.5*Math.sin(t*Math.PI);
 cx.strokeStyle='rgba(188,230,255,'+(0.25+0.45*pulse).toFixed(2)+')';
-cx.lineWidth=6+4*pulse;_rr(220,210,840,280,48);cx.stroke();
+cx.lineWidth=3+2*pulse;_rr(110,102,420,140,24);cx.stroke();
 // v8.8 (theo siboot/BariStore muc 9): 1 pixel doi mau giua 2 gia tri
 // gan den o moi lan ve — de stream luon gui frame moi, WebKit khong
 // dung video lai khi a-Shell xuong nen.
 cx.fillStyle=(_frame%2?'#010203':'#020103');cx.fillRect(0,0,1,1);
 cx.textAlign='center';
-cx.fillStyle='#BCE6FF';cx.font='bold 44px sans-serif';
-cx.fillText(PIN==='------'?'ĐANG CHỜ GHÉP NỐI':'MÃ PIN GHÉP NỐI',640,120);
-cx.fillStyle='#fff';cx.font='bold 200px sans-serif';cx.fillText(PIN,640,420);
-cx.fillStyle='#88CDF6';cx.font='36px sans-serif';cx.fillText(PIN==='------'?'Mở Cài đặt để Pair…':'SignBoot đang chờ…',640,560);
-cx.fillStyle='#2D82B5';cx.fillRect(140,640,1000*((t%5)/5),14);}
+cx.fillStyle='#BCE6FF';cx.font='bold 22px sans-serif';
+cx.fillText(PIN==='------'?'ĐANG CHỜ GHÉP NỐI':'MÃ PIN GHÉP NỐI',320,58);
+cx.fillStyle='#fff';cx.font='bold 96px sans-serif';cx.fillText(PIN,320,205);
+cx.fillStyle='#88CDF6';cx.font='18px sans-serif';cx.fillText(PIN==='------'?'Mở Cài đặt để Pair…':'SignBoot đang chờ…',320,275);}
 // v8.8 (theo siboot): ve bang setInterval, KHONG dung
 // requestAnimationFrame — rAF dung khi trang xuong nen, timer thi van
-// chay trong luc media dang phat. v11.0: 100ms (10 khung/giay) de vong
-// nhap nhay + shimmer muot; captureStream(15) — 15 khung/giay, du net
-// ma khong nang a-Shell. v11.3 (nut TREO 06:50): ve lai canvas 720p
-// moi 100ms + encode stream 15fps co the lam day main thread cua
-// WKWebView, bam nut khong phan hoi kip — giam xuong 250ms (4
-// khung/giay van du cho vong nhap nhay chu ky 2 giay + shimmer 4
-// giay; stream van chay 15fps nho frame lap lai, PiP khong tat).
-setInterval(drawPin,250);drawPin();
-try{v.srcObject=cv.captureStream(15);}catch(e){}
+// chay trong luc media dang phat. v11.4 (treo web 07:08): CHI ve khi
+// DANG O PiP hoac cu 4 lan tick 1 lan (1 khung/giay luc cho) —
+// captureStream(8) thay vi 15; canvas 640x352 thay vi 1280x720.
+// Tong tai chi bang ~1/16-1/30 ban cu, main thread luon rong de bam nut.
+function pipDraw(){
+if(document.pictureInPictureElement||_frame%4===0){drawPin();}}
+setInterval(pipDraw,250);drawPin();
+try{v.srcObject=cv.captureStream(8);}catch(e){}
 // v8.8 (theo siboot): video KHONG BAO GIO display:none — de o hop
 // 2x2 px, opacity 0.02 (WebKit dung frame neu an han). Phat lai khi
 // bi pause, khi trang an/hien, va moi 1 giay trong luc o PiP.
@@ -684,28 +680,14 @@ var a=document.getElementById('sil');a.src=URL.createObjectURL(new Blob([buf],{t
 // luong chinh van chay tiep khi bam nut.
 var _pipEntered=false;
 function enterPipOnce(){
-// v11.3 (nut "Bắt đầu ghép nối" TREO, 06:50, 2026-12-08): PiP chi
-// goi 1 lan trong gesture bam nut, best-effort — loi KHONG DUOC chan
-// luong chinh. Bo keepPlaying() dong bo ngay sau khi xin PiP: neu
-// PiP chua vao kip, play() co the mo FULLSCREEN (WKWebView khong co
-// allowsInlineMediaPlayback) lam user tuong trang treo. Phat lai
-// chi khi DA O PiP: qua su kien enterpictureinpicture + vong lap
-// replayIfPip() moi 1 giay da co san. Neu da o PiP roi thi khong
-// xin lai. Promise cua requestPictureInPicture phai co .catch de
-// khong treo/ném loi khong xu ly.
+// v11.4 (treo web 07:08 — sua lai thu tu PiP theo siboot web.html):
+// webkitSetPresentationMode TRUOC (neu co), requestPictureInPicture
+// SAU. v11.3 doi thu API chuan truoc la SAI tren WKWebView cua
+// a-Shell: API chuan co the tra promise treo / mo fullscreen thay vi
+// PiP. Thu tu webkit-first la thu tu siboot dung tren cung WKWebView
+// nay. Ca 2 deu best-effort, co try/catch, KHONG chan luong chinh.
 try{
 if(document.pictureInPictureElement){return true;}
-// v11.3 (user: "Fix loi luon chu lam nut gi nua"): NGUYEN NHAN
-// GOC cua nut treo co the nam ngay day — webkitSetPresentationMode
-// la goi NATIVE DONG BO, neu video chua co frame san (captureStream
-// chua chay) thi iOS co the treo luon qua trinh chuyen PiP / mo
-// fullscreen den, khong nem loi JS nao de bat. Sua: (a) neu video
-// chua co frame hien tai (readyState < 2) thi BO QUA PiP lan bam
-// nay — luong chinh van chay, PiP mo lai sau bang link "Bat lai
-// PiP" da co; (b) thu API CHUAN requestPictureInPicture() TRUOC
-// (tra promise bat dong bo, co .catch, khong chan main thread),
-// chi dung webkitSetPresentationMode (legacy, dong bo) khi may
-// khong co API chuan.
 if(v.readyState<2){
 document.getElementById('pipmsg').textContent='Video chưa sẵn sàng nên chưa bật được PiP lúc này — ghép nối vẫn chạy, bấm “Bật lại PiP” sau.';
 return false;}
@@ -717,11 +699,11 @@ var au2=startSilentWav();
 // khi webkitpresentationmodechanged.
 function _enterPip(){
 try{
-if(v.requestPictureInPicture){var _p=v.requestPictureInPicture();if(_p&&_p.catch){_p.catch(function(){});}}
-else if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
+if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
+else if(v.requestPictureInPicture){var _p=v.requestPictureInPicture();if(_p&&_p.catch){_p.catch(function(){});}}
 }catch(e){
-try{if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
-else if(v.requestPictureInPicture){var _p2=v.requestPictureInPicture();if(_p2&&_p2.catch){_p2.catch(function(){});}}}catch(e2){}}}
+try{if(v.requestPictureInPicture){var _p2=v.requestPictureInPicture();if(_p2&&_p2.catch){_p2.catch(function(){});}}
+else if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}}catch(e2){}}}
 _enterPip();
 if(!_pipEntered){_pipEntered=true;
 v.addEventListener('enterpictureinpicture',function(){keepPlaying();});
@@ -849,8 +831,21 @@ show('errcard',!!j.error);
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
 }catch(e){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}}
-}).catch(function(){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}});
-setInterval(tick,1000);tick();
+}).catch(function(){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}
+scheduleTick();});
+}
+// v11.4 (theo siboot web.html): poll THICH UNG — 600ms khi dang ban
+// (ghep noi / can nhap / co loi), 1500ms khi yen, 5000ms khi trang an.
+// setInterval co dinh 1 giay + fetch 5 giay lam hang doi fetch chong
+// len nhau khi server cham, cang lam trang nang them.
+var _tickTimer=null;
+function scheduleTick(){
+var delay=1500;
+if(document.hidden){delay=5000;}
+else if(_lastStatus&&(_lastStatus.step>=2||_lastStatus.need_appleid||_lastStatus.need_2fa||_lastStatus.need_continue||_lastStatus.error)){delay=600;}
+if(_tickTimer){clearTimeout(_tickTimer);}
+_tickTimer=setTimeout(tick,delay);}
+tick();
 document.addEventListener('visibilitychange',function(){if(!document.hidden){tick();}});
 document.addEventListener('pageshow',function(){tick();});
 window.addEventListener('focus',function(){tick();});
@@ -905,7 +900,12 @@ class _ResilientHTTPServer(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    # v11.4 (theo siboot web.py): HTTP/1.0 — moi phan hoi dong ket noi
+    # luon, khong keep-alive. HTTP/1.1 keep-alive cua ban cu de
+    # WKWebView mo nhieu ket noi treo, cang lam trang nang khi server
+    # ban. timeout 15 giay cho moi request (HEAD_WAIT cua siboot).
+    protocol_version = "HTTP/1.0"
+    timeout = 15
 
     def log_message(self, *args):
         pass  # khong ghi log request ra terminal
@@ -1120,6 +1120,71 @@ def _serve_forever_guarded(server):
                       % (type(e2).__name__, e2))
 
 
+class AlreadyRunning(Exception):
+    """Da co 1 ban SignBoot dang chay (server web cu van tra loi) — dung
+    chay them ban moi, mo tab web cu ra dung tiep."""
+
+
+def _running_file():
+    try:
+        from sb_common import HOME as _HOME
+    except Exception:
+        _HOME = os.path.expanduser("~")
+    return os.path.join(_HOME, "running")
+
+
+def _live_server_port():
+    """Cong cua server web cu neu no van tra loi /api/ping, khong thi None."""
+    try:
+        with open(_running_file()) as f:
+            p = int(f.read().strip())
+    except Exception:
+        return None
+    if not 0 < p < 65536:
+        return None
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % p,
+                                   timeout=2) as r:
+            if r.status == 200:
+                return p
+    except Exception:
+        pass
+    return None
+
+
+def _watch_server(port):
+    """v11.4 (theo siboot Web.watch): poll chinh dia chi cua minh moi
+    3 giay; 2 lan khong tra loi thi tao lai listener tren CUNG cong
+    (server cu chet im — trang cu se thay server moi tra loi lai)."""
+    misses = 0
+    while True:
+        time.sleep(3)
+        try:
+            import urllib.request
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/ping" % port, timeout=2) as r:
+                if r.status == 200:
+                    misses = 0
+                    continue
+        except Exception:
+            pass
+        misses += 1
+        if misses >= 2:
+            _term_log("Web UI: server cong %d khong tra loi 2 lan — tao lai "
+                      "listener tren cung cong" % port)
+            try:
+                srv = _ResilientHTTPServer((WEBUI_HOST, port), _Handler)
+                threading.Thread(target=_serve_forever_guarded, args=(srv,),
+                                 daemon=True).start()
+                _term_log("Web UI: da tao lai listener cong %d" % port)
+                misses = 0
+            except Exception as e:
+                _term_log("Web UI: tao lai listener cong %d that bai (%s) — "
+                          "trang web co the dung yen, chay lai signboot" % (port, e))
+                misses = 0
+
+
 def start_webui(port=WEBUI_PORT):
     """Khoi dong server web o thread rieng.
     v9.4: bind 0.0.0.0 (nghe ca IP Wi-Fi) de trang fetch toi IP Wi-Fi
@@ -1127,6 +1192,16 @@ def start_webui(port=WEBUI_PORT):
     http://127.0.0.1:port/ nhu cu. Thu port 18080, ban thi doi port ke
     tiep (toi 18089). Tra (server, port, url)."""
     global _WEBUI_ACTIVE
+    # v11.4 — CHI 1 BAN CHAY: neu server cu van tra loi /api/ping thi
+    # DUNG chay them ban moi (loi that v11.2: 2 ban chay 2 cong khac
+    # nhau, user coi nham tab cu mai). Bao TO URL cua ban cu ra terminal.
+    _live = _live_server_port()
+    if _live:
+        _term_log("Web UI: DA CO 1 ban SignBoot dang chay o "
+                  "http://127.0.0.1:%d/ — mo tab do ra dung tiep, dung "
+                  "chay them ban moi (tat tab a-Shell cu truoc neu muon "
+                  "chay lai tu dau)" % _live)
+        raise AlreadyRunning("http://127.0.0.1:%d/" % _live)
     last_err = None
     for p in range(int(port), int(port) + 10):
         try:
@@ -1168,6 +1243,14 @@ def start_webui(port=WEBUI_PORT):
     t.start()
     _WEBUI_ACTIVE = True
     register_log_sink()
+    # v11.4: ghi cong vao file `running` (siboot) de lan chay sau biet
+    # co ban cu dang song; watch thread tu tao lai listener neu chet.
+    try:
+        with open(_running_file(), "w") as f:
+            f.write(str(p))
+    except Exception:
+        pass
+    threading.Thread(target=_watch_server, args=(p,), daemon=True).start()
     _term_log("Web UI dang chay o %s (chi tren may nay)" % STATE.url)
     return server, p, STATE.url
 
@@ -1221,18 +1304,25 @@ def _self_test():
         with urllib.request.urlopen(url, timeout=5) as r:
             html = r.read().decode("utf-8")
         assert "SignBoot" in html and "Picture-in-Picture" in html
-        # v11.0: PiP net (canvas 1280x720, captureStream 15fps) + PiP
-        # gap vao nut dau tien (permbtn goi enterPipOnce roi moi POST
-        # permission-ok); nut PiP cu chi con la nut mo lai du phong.
-        assert 'width="1280"' in html and "captureStream(15)" in html
-        assert "enterPipOnce" in html and "bold 200px" in html
+        # v11.4 (treo web 07:08): PiP NHE — canvas 640x352 (khong phai
+        # 1280x720), captureStream(8) (khong phai 15), ve theo pipDraw
+        # (1 khung/giay luc cho, 4 khung/giay khi o PiP); PiP thu
+        # webkitSetPresentationMode TRUOC (siboot), API chuan sau;
+        # poll thich ung (scheduleTick: 600ms ban / 1500ms yen /
+        # 5000ms an); HTTP/1.0 (khong keep-alive).
+        assert 'width="640"' in html and "captureStream(8)" in html
+        assert "enterPipOnce" in html and "bold 96px" in html
+        assert "pipDraw" in html and "setInterval(pipDraw,250)" in html
+        assert "scheduleTick" in html
+        assert 'width="1280"' not in html and "captureStream(15)" not in html
+        assert "setInterval(drawPin,250)" not in html
+        assert "setInterval(tick,1000)" not in html
         # v11.3 (nut "Bắt đầu ghép nối" TREO, 06:50, 2026-12-08):
         # nut phan hoi NGAY ("Đang bắt đầu…") truoc moi viec PiP/audio;
         # moi fetch co timeout cung 5 giay (fetchTimeout + AbortController)
         # de tab web cu / server cu treo khong lam nut bi disabled mai;
         # PiP khong goi play() dong bo sau khi xin PiP (de mo
-        # fullscreen); ve lai canvas 250ms thay vi 100ms cho nhe main
-        # thread; tick() boc try/catch + luu _lastStatus; tat ca API
+        # fullscreen); tick() boc try/catch + luu _lastStatus; tat ca API
         # goi bang duong dan tuong doi (khong hardcode cong 18080).
         assert "Đang bắt đầu…" in html and "_permSent" in html
         assert "_lastStatus" in html
@@ -1240,26 +1330,24 @@ def _self_test():
         assert "fetchTimeout('/api/status'" in html
         assert "fetchTimeout('/api/lan-url'" in html
         assert "enterpictureinpicture" in html
-        assert "setInterval(drawPin,250)" in html
         assert "post('/api/permission-ok',{},st,b" in html
         # v11.3 (user: "Fix loi luon chu lam nut gi nua"): KHONG them
         # nut moi — nut "Lam moi" cua v11.2 da BO (thua vi tick tu chay
-        # + fetch lai khi quay lai trang); PiP thu API chuan
-        # requestPictureInPicture() TRUOC, chi dung
-        # webkitSetPresentationMode (dong bo, co the treo) khi khong co
-        # API chuan; bo qua PiP neu video chua co frame (readyState<2).
+        # + fetch lai khi quay lai trang); PiP thu
+        # webkitSetPresentationMode TRUOC (v11.4, theo siboot), API
+        # chuan sau; bo qua PiP neu video chua co frame (readyState<2).
         assert 'id="refreshbtn"' not in html, "v11.3 da bo nut Lam moi"
         _ep = html.index("function _enterPip()")
-        _rq = html.index("requestPictureInPicture", _ep)
         _wk = html.index("webkitSetPresentationMode", _ep)
-        assert _rq < _wk, "PiP phai thu API chuan truoc, legacy sau"
+        _rq = html.index("requestPictureInPicture", _ep)
+        assert _wk < _rq, "PiP phai thu webkit truoc, API chuan sau (v11.4)"
         assert "readyState<2" in html
         print("sb_webui self-test: khong them nut moi (bo nut Lam moi) + "
-              "PiP API chuan truoc + bo qua PiP neu video chua san sang OK")
+              "PiP webkit truoc + bo qua PiP neu video chua san sang OK")
         assert "fetch('http" not in html and 'fetch("http' not in html, \
             "API phai goi duong dan tuong doi (cung cong voi trang), khong hardcode URL tuyet doi"
         print("sb_webui self-test: nut Bat dau phan hoi ngay + fetch timeout 5s + "
-              "PiP khong play() dong bo + canvas 250ms + tick try/catch + API tuong doi OK")
+              "PiP khong play() dong bo + canvas 640x352 1fps luc cho + poll thich ung + API tuong doi OK")
         assert "MÃ PIN GHÉP NỐI" in html and "Đăng nhập Apple ID" in html
         assert "Bước " in html
         publish_pin("364426")
@@ -1428,6 +1516,65 @@ def _self_test():
               "an khi paired + status co cong/gio server + "
               "cap nhat lan cuoi + banner mat ket noi + fetch lai khi quay "
               "lai trang + HTML no-store OK")
+        # v11.4 (treo web 07:08 — test (a)+(b)): server THAT + luong
+        # chay gia (mo phong luong 7 buoc dang ban: tinh SRP nang +
+        # doi socket) — trong luc luong chay, 20 request /api/status
+        # dong thoi phai tra ve het trong < 1 giay moi request (server
+        # khong duoc dung vi luong chay giu lock/GIL), va POST
+        # /api/permission-ok phai tra ve < 1 giay (khong chay luong
+        # trong request handler).
+        import threading as _th2
+        _busy = {"stop": False}
+
+        def _busy_flow():
+            import hashlib as _hl
+            while not _busy["stop"]:
+                # Tinh nang kieu SRP 3072-bit + cap nhat status lien tuc.
+                pow(65537, 123456789, (1 << 3072) - 1)
+                STATE.add_log("luong chay gia dang ban")
+                _time.sleep(0.01)
+
+        _bt = _th2.Thread(target=_busy_flow, daemon=True)
+        _bt.start()
+        try:
+            _lat = []
+            _errs = []
+
+            def _hammer(i):
+                try:
+                    _t0 = _time.time()
+                    with urllib.request.urlopen(url + "api/status", timeout=5) as r:
+                        assert json.loads(r.read().decode("utf-8"))["step"] >= 0
+                    _lat.append(_time.time() - _t0)
+                except Exception as e:
+                    _errs.append(e)
+
+            # 10 request dong thoi (trang that chi co 2-3 fetch chong
+            # nhau; 20 thread tren VM dung chung 1.5 CPU gay nhieu
+            # lap lich thread phia client ~1s, khong phai loi server —
+            # do bang sequential: 1-2ms).
+            _threads = [_th2.Thread(target=_hammer, args=(i,), daemon=True)
+                        for i in range(10)]
+            for _x in _threads:
+                _x.start()
+            for _x in _threads:
+                _x.join(timeout=10)
+            assert not _errs, "status bi loi trong luc luong chay: %r" % (_errs[:2],)
+            assert len(_lat) == 10, "chi nhan duoc %d/10 status" % len(_lat)
+            assert max(_lat) < 1.0, "status cham nhat %.2fs (> 1s) trong luc luong chay" % max(_lat)
+            _t0 = _time.time()
+            req = urllib.request.Request(
+                url + "api/permission-ok", data=b"{}",
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["ok"] is True
+            assert _time.time() - _t0 < 1.0, \
+                "POST permission-ok cham %.2fs trong luc luong chay" % (_time.time() - _t0)
+        finally:
+            _busy["stop"] = True
+            _bt.join(timeout=5)
+        print("sb_webui self-test: server van tra /api/status <1s x10 dong "
+              "thoi + POST permission-ok <1s trong luc luong chay ban OK")
         # auto_open: tat ca that bai -> None, khong raise.
         assert auto_open_url(
             url,

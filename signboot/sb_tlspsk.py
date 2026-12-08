@@ -1,12 +1,17 @@
 """sb_tlspsk -- minimal TLS 1.2 PSK client (signboot v5 part).
 
-Cipher suite: TLS_PSK_WITH_AES_256_CBC_SHA384 (0x00AF), RFC 4279 / RFC 5246.
-Pure Python stdlib only. AES-256-CBC goes through the `openssl` CLI when it
-is available (checked at import); otherwise a compact pure-Python AES-256
-implementation in this same module is used. HMAC-SHA384 / PRF via hashlib.
+Cipher suites (the two iOS offers on the RemotePairing tunnel, siboot
+device/tls_psk.py): TLS_PSK_WITH_AES_256_CBC_SHA384 (0x00AF, preferred)
+and TLS_PSK_WITH_AES_128_CBC_SHA (0x008C). v11.4: offer BOTH (host cu
+chi gui 0x00AF) + PSK identity RONG (host cu gui identifier cua host —
+siboot gui "\\0\\0", may co the tu choi identity la vi unknown_psk_identity
+alert 115). Pure Python stdlib only. AES-256-CBC goes through the
+`openssl` CLI when it is available (checked at import); otherwise a
+compact pure-Python AES implementation in this same module is used.
+HMAC / PRF via hashlib (sha384 cho 0xAF, sha1/sha256 cho 0x8C).
 
 Usage:
-    layer = tls_psk_connect(sock, psk, psk_identity, server_name="example.com")
+    layer = tls_psk_connect(sock, psk)   # identity rong, nhu siboot
     layer.send(b"GET / HTTP/1.0\r\n\r\n")
     data = layer.recv()
 
@@ -37,8 +42,10 @@ class SignBootError(Exception):
 # ---------------------------------------------------------------- constants
 TLS_VERSION = b"\x03\x03"          # TLS 1.2
 PSK_SUITE = 0x00AF                 # TLS_PSK_WITH_AES_256_CBC_SHA384
-MAC_LEN = 48                       # HMAC-SHA384
-ENC_KEY_LEN = 32                   # AES-256
+# v11.4 (theo siboot device/tls_psk.py): suite -> (AES key bytes, MAC hash, PRF hash)
+SUITES = {0x00AF: (32, "sha384", "sha384"), 0x008C: (16, "sha1", "sha256")}
+MAC_LEN = 48                       # HMAC-SHA384 (suite 0x00AF, mac dinh)
+ENC_KEY_LEN = 32                   # AES-256 (suite 0x00AF, mac dinh)
 IV_LEN = 16
 VERIFY_DATA_LEN = 12
 MASTER_SECRET_LEN = 48
@@ -60,21 +67,26 @@ _HS_FINISHED = 20
 
 
 # ------------------------------------------------------------------- PRF
-def _p_hash(secret, seed, length):
-    """P_hash with HMAC-SHA384 (RFC 5246 section 5)."""
+def _p_hash(hash_name, secret, seed, length):
+    """P_hash with HMAC-<hash_name> (RFC 5246 section 5)."""
     out = b""
-    a = hmac.new(secret, seed, hashlib.sha384).digest()
+    a = hmac.new(secret, seed, hash_name).digest()
     while len(out) < length:
-        out += hmac.new(secret, a + seed, hashlib.sha384).digest()
-        a = hmac.new(secret, a, hashlib.sha384).digest()
+        out += hmac.new(secret, a + seed, hash_name).digest()
+        a = hmac.new(secret, a, hash_name).digest()
     return out[:length]
+
+
+def _prf(hash_name, secret, label, seed, length):
+    """TLS PRF voi hash cho truoc (sha384 cho 0xAF, sha256 cho 0x8C)."""
+    if length <= 0:
+        raise SignBootError("PRF: requested length must be > 0")
+    return _p_hash(hash_name, secret, label + seed, length)
 
 
 def prf_sha384(secret, label, seed, length):
     """TLS PRF (SHA-384 only, TLS 1.2) -> `length` bytes."""
-    if length <= 0:
-        raise SignBootError("PRF: requested length must be > 0")
-    return _p_hash(secret, label + seed, length)
+    return _prf("sha384", secret, label, seed, length)
 
 
 # ------------------------------------------------- AES-256 (openssl CLI)
@@ -280,6 +292,10 @@ class TLSRecordLayer:
         self._recv_encrypted = False
         self._write_mac = self._write_key = None
         self._read_mac = self._read_key = None
+        # v11.4: MAC hash/len theo suite da thoa thuan (mac dinh 0xAF:
+        # sha384/48); _install_keys cap nhat khi biet suite that.
+        self._mac_hash = "sha384"
+        self._mac_len = MAC_LEN
         self._hs_buf = bytearray()   # buffered handshake bytes
         self._app_buf = bytearray()  # buffered application data
         self._closed = False
@@ -314,12 +330,11 @@ class TLSRecordLayer:
 
     # -- record encrypt / decrypt -----------------------------------------
     def _mac(self, key, seq, rtype, fragment):
-        hdr = struct.pack(">QBH", seq, rtype, len(fragment))[:8] \
-            + bytes([rtype]) + TLS_VERSION + struct.pack(">H", len(fragment))
         # seq(8) + type(1) + version(2) + length(2) + fragment
+        # (giong siboot Keys._mac; hash theo suite da thoa thuan).
         return hmac.new(key, struct.pack(">Q", seq) + bytes([rtype])
                         + TLS_VERSION + struct.pack(">H", len(fragment))
-                        + fragment, hashlib.sha384).digest()
+                        + fragment, self._mac_hash).digest()
 
     def _encrypt_record(self, rtype, fragment):
         if not self._send_encrypted:
@@ -345,15 +360,15 @@ class TLSRecordLayer:
                 % len(payload))
         plain = _aes_cbc_decrypt(self._read_key, payload[:IV_LEN],
                                  payload[IV_LEN:])
-        if len(plain) < MAC_LEN + 1:
+        if len(plain) < self._mac_len + 1:
             raise SignBootError("record layer: decrypted record too short")
         pad_len = plain[-1]
-        if pad_len + 1 > len(plain) - MAC_LEN or pad_len > 255:
+        if pad_len + 1 > len(plain) - self._mac_len or pad_len > 255:
             raise SignBootError("record layer: bad CBC padding")
         if plain[-(pad_len + 1):] != bytes([pad_len]) * (pad_len + 1):
             raise SignBootError("record layer: bad CBC padding bytes")
         body = plain[:-(pad_len + 1)]
-        fragment, recv_mac = body[:-MAC_LEN], body[-MAC_LEN:]
+        fragment, recv_mac = body[:-self._mac_len], body[-self._mac_len:]
         expect = self._mac(self._read_mac, self._recv_seq, rtype, fragment)
         if not hmac.compare_digest(expect, recv_mac):
             raise SignBootError("record layer: HMAC-SHA384 verification failed")
@@ -400,9 +415,12 @@ class TLSRecordLayer:
                     % rtype)
             self._hs_buf += payload
 
-    def _install_keys(self, write_mac, write_key, read_mac, read_key):
+    def _install_keys(self, write_mac, write_key, read_mac, read_key,
+                      mac_hash="sha384", mac_len=MAC_LEN):
         self._write_mac, self._write_key = write_mac, write_key
         self._read_mac, self._read_key = read_mac, read_key
+        self._mac_hash = mac_hash
+        self._mac_len = mac_len
 
     # -- application data ---------------------------------------------------
     def send(self, data):
@@ -444,14 +462,17 @@ class TLSRecordLayer:
 
 # ------------------------------------------------------- ClientHello build
 def build_client_hello(client_random, server_name=None):
-    """Return (handshake_message_bytes, body) for the ClientHello."""
+    """Return (handshake_message_bytes, body) for the ClientHello.
+    v11.4 (theo siboot): gui CA 2 suite 0x00AF + 0x008C, KHONG gui
+    extension nao (mac dinh khong SNI — may RSD khong can SNI)."""
     if len(client_random) != 32:
         raise SignBootError("ClientHello: client_random must be 32 bytes")
     body = bytearray()
     body += TLS_VERSION
     body += client_random
     body += b"\x00"                                  # session id length 0
-    body += struct.pack(">H", 2) + struct.pack(">H", PSK_SUITE)
+    # 2 suite: 0x00AF (AES-256-CBC-SHA384, uu tien) + 0x008C (AES-128-CBC-SHA)
+    body += struct.pack(">H", 4) + struct.pack(">HH", 0x00AF, 0x008C)
     body += b"\x01\x00"                              # compression: null only
     exts = bytearray()
     if server_name:
@@ -465,7 +486,8 @@ def build_client_hello(client_random, server_name=None):
 
 
 def parse_server_hello(body):
-    """Parse a ServerHello body -> dict; raises SignBootError on mismatch."""
+    """Parse a ServerHello body -> dict; raises SignBootError on mismatch.
+    v11.4: chap nhan 0x00AF HOAC 0x008C (siboot chap nhan ca 2)."""
     if len(body) < 38:
         raise SignBootError("ServerHello: body too short (%d bytes)"
                             % len(body))
@@ -479,18 +501,21 @@ def parse_server_hello(body):
     if pos + 3 > len(body):
         raise SignBootError("ServerHello: truncated after session id")
     suite = struct.unpack(">H", body[pos:pos + 2])[0]
-    if suite != PSK_SUITE:
+    if suite not in SUITES:
         raise SignBootError(
-            "ServerHello: server chose cipher suite 0x%04x, not "
-            "TLS_PSK_WITH_AES_256_CBC_SHA384 (0x00af)" % suite)
+            "ServerHello: server chose cipher suite 0x%04x, khong phai "
+            "0x00af hoac 0x008c" % suite)
     if body[pos + 2] != 0:
         raise SignBootError("ServerHello: server chose non-null compression")
     return {"server_random": server_random, "cipher_suite": suite}
 
 
 # ------------------------------------------------------------- key schedule
-def derive_psk_keys(psk, client_random, server_random):
-    """RFC 4279 section 2 premaster + RFC 5246 key expansion (SHA-384).
+def derive_psk_keys(psk, client_random, server_random, suite=PSK_SUITE):
+    """RFC 4279 section 2 premaster + RFC 5246 key expansion.
+    v11.4: PRF/MAC/key-len theo suite (0xAF: sha384/48/32; 0x8C:
+    sha256/sha1/16). Key block = 2*mac_len + 2*key_len (siboot: khong
+    co IV trong key block — IV moi record la ngau nhien rieng).
 
     Returns dict with master_secret and the six key-block pieces.
 
@@ -505,19 +530,23 @@ def derive_psk_keys(psk, client_random, server_random):
     """
     if not psk:
         raise SignBootError("key schedule: PSK must not be empty")
+    key_len, mac_hash, prf_hash = SUITES[suite]
+    mac_len = len(hashlib.new(mac_hash).digest())
     premaster = (struct.pack(">H", len(psk)) + b"\x00" * len(psk)
                  + struct.pack(">H", len(psk)) + psk)
-    master = prf_sha384(premaster, b"master secret",
-                        client_random + server_random, MASTER_SECRET_LEN)
-    key_block = prf_sha384(master, b"key expansion",
-                           server_random + client_random,
-                           2 * MAC_LEN + 2 * ENC_KEY_LEN + 2 * IV_LEN)
+    master = _prf(prf_hash, premaster, b"master secret",
+                  client_random + server_random, MASTER_SECRET_LEN)
+    key_block = _prf(prf_hash, master, b"key expansion",
+                     server_random + client_random,
+                     2 * mac_len + 2 * key_len + 2 * IV_LEN)
     off = 0
-    keys = {"master_secret": master}
-    for name, size in (("client_mac_key", MAC_LEN),
-                       ("server_mac_key", MAC_LEN),
-                       ("client_enc_key", ENC_KEY_LEN),
-                       ("server_enc_key", ENC_KEY_LEN),
+    keys = {"master_secret": master, "suite": suite,
+            "mac_hash": mac_hash, "prf_hash": prf_hash,
+            "mac_len": mac_len, "key_len": key_len}
+    for name, size in (("client_mac_key", mac_len),
+                       ("server_mac_key", mac_len),
+                       ("client_enc_key", key_len),
+                       ("server_enc_key", key_len),
                        ("client_iv", IV_LEN),
                        ("server_iv", IV_LEN)):
         keys[name] = key_block[off:off + size]
@@ -525,27 +554,30 @@ def derive_psk_keys(psk, client_random, server_random):
     return keys
 
 
-def _finished_verify_data(master, transcript, label):
-    digest = hashlib.sha384(transcript).digest()
-    return prf_sha384(master, label, digest, VERIFY_DATA_LEN)
+def _finished_verify_data(master, transcript, label, prf_hash="sha384"):
+    digest = hashlib.new(prf_hash, transcript).digest()
+    return _prf(prf_hash, master, label, digest, VERIFY_DATA_LEN)
 
 
 # ------------------------------------------------------------------- connect
-def tls_psk_connect(sock, psk, psk_identity, server_name=None):
+def tls_psk_connect(sock, psk, psk_identity=None, server_name=None):
     """TLS 1.2 PSK handshake over an already-connected socket.
 
-    psk: bytes, psk_identity: str/bytes. Returns a TLSRecordLayer whose
-    send()/recv() carry application data. Raises SignBootError (naming the
-    exact step) if the handshake cannot complete -- never a fake stream.
+    psk: bytes. psk_identity: mac dinh None = gui identity RONG
+    (b"\\0\\0", nhu siboot — may RSD co the tu choi identity la vi
+    unknown_psk_identity alert 115). Returns a TLSRecordLayer whose
+    send()/recv() carry application data. Raises SignBootError (naming
+    the exact step) if the handshake cannot complete -- never a fake
+    stream.
     """
-    if isinstance(psk_identity, str):
+    if psk_identity is None:
+        psk_identity = b""
+    elif isinstance(psk_identity, str):
         psk_identity = psk_identity.encode()
-    if not psk_identity:
-        raise SignBootError("ClientKeyExchange: PSK identity must not be empty")
     layer = TLSRecordLayer(sock)
     transcript = bytearray()
 
-    # 1. ClientHello
+    # 1. ClientHello (2 suite, khong extension)
     client_random = os.urandom(32)
     hello_msg, _ = build_client_hello(client_random, server_name)
     transcript += hello_msg
@@ -553,11 +585,14 @@ def tls_psk_connect(sock, psk, psk_identity, server_name=None):
 
     # 2. ServerHello ... ServerHelloDone (Certificate tolerated / skipped)
     server_random = None
+    suite = None
     while True:
         mtype, body = layer.read_handshake_msg()
         transcript += _hs_msg(mtype, body)
         if mtype == _HS_SERVER_HELLO:
-            server_random = parse_server_hello(body)["server_random"]
+            parsed = parse_server_hello(body)
+            server_random = parsed["server_random"]
+            suite = parsed["cipher_suite"]
         elif mtype in (_HS_CERTIFICATE, _HS_SERVER_KEY_EXCHANGE):
             continue  # PSK servers may send none; tolerate if they do
         elif mtype == _HS_SERVER_HELLO_DONE:
@@ -568,16 +603,17 @@ def tls_psk_connect(sock, psk, psk_identity, server_name=None):
         else:
             raise SignBootError(
                 "handshake: unexpected handshake message type %d" % mtype)
-    if server_random is None:
+    if server_random is None or suite is None:
         raise SignBootError("handshake: no ServerHello received before "
                             "ServerHelloDone")
 
-    # 3. Key schedule (RFC 4279 section 2 premaster, SHA-384 PRF)
-    keys = derive_psk_keys(psk, client_random, server_random)
+    # 3. Key schedule (RFC 4279 section 2 premaster, PRF theo suite)
+    keys = derive_psk_keys(psk, client_random, server_random, suite)
     layer._install_keys(keys["client_mac_key"], keys["client_enc_key"],
-                        keys["server_mac_key"], keys["server_enc_key"])
+                        keys["server_mac_key"], keys["server_enc_key"],
+                        mac_hash=keys["mac_hash"], mac_len=keys["mac_len"])
 
-    # 4. ClientKeyExchange with the PSK identity
+    # 4. ClientKeyExchange with the PSK identity (mac dinh RONG).
     cke_body = struct.pack(">H", len(psk_identity)) + psk_identity
     cke_msg = _hs_msg(_HS_CLIENT_KEY_EXCHANGE, cke_body)
     transcript += cke_msg
@@ -588,7 +624,7 @@ def tls_psk_connect(sock, psk, psk_identity, server_name=None):
                     + struct.pack(">H", 1) + b"\x01")
     layer._send_encrypted = True
     fin = _finished_verify_data(keys["master_secret"], bytes(transcript),
-                                b"client finished")
+                                b"client finished", keys["prf_hash"])
     fin_msg = _hs_msg(_HS_FINISHED, fin)
     transcript += fin_msg
     layer._send_all(layer._encrypt_record(_RT_HANDSHAKE, fin_msg))
@@ -601,14 +637,15 @@ def tls_psk_connect(sock, psk, psk_identity, server_name=None):
             "type %d payload %s" % (rtype, payload.hex()))
     layer._recv_encrypted = True
 
-    # 7. Server Finished -- verify
-    mtype, body = layer.read_handshake_msg()
-    if mtype != _HS_FINISHED:
-        raise SignBootError(
-            "handshake: expected server Finished, got handshake type %d"
-            % mtype)
+    # 7. Server Finished -- verify (bo qua handshake message khac
+    # Finished neu co, nhu siboot).
+    while True:
+        mtype, body = layer.read_handshake_msg()
+        if mtype == _HS_FINISHED:
+            break
+        # tin handshake khac sau CCS: bo qua, doi Finished that.
     expect = _finished_verify_data(keys["master_secret"], bytes(transcript),
-                                   b"server finished")
+                                   b"server finished", keys["prf_hash"])
     if not hmac.compare_digest(expect, body):
         raise SignBootError("handshake: server Finished verify_data mismatch")
     return layer
@@ -647,6 +684,19 @@ def _self_test():
     assert msg[6:38] == rnd and msg[41:43] == struct.pack(">H", PSK_SUITE)
     assert b"localhost" in msg
     ok.append("ClientHello build/parse round-trip OK")
+    # v11.4 — ClientHello mac dinh (khong SNI) gui CA 2 suite 0xAF+0x8C.
+    msg2, _ = build_client_hello(rnd)
+    assert msg2[39:41] == struct.pack(">H", 4), msg2[39:41].hex()
+    assert msg2[41:45] == struct.pack(">HH", 0x00AF, 0x008C), msg2[41:45].hex()
+    assert b"localhost" not in msg2
+    ok.append("ClientHello mac dinh: 2 suite 0xAF+0x8C, khong SNI OK")
+    # v11.4 — ServerHello chap nhan ca 0x8C; key schedule 0x8C (sha1/sha256).
+    sh8c = TLS_VERSION + bytes([1]) * 32 + b"\x00" + struct.pack(">H", 0x008C) + b"\x00" + struct.pack(">H", 0)
+    assert parse_server_hello(sh8c)["cipher_suite"] == 0x008C
+    keys8c = derive_psk_keys(b"test-psk", bytes(32), bytes([1]) * 32, 0x008C)
+    assert keys8c["mac_len"] == 20 and keys8c["key_len"] == 16, keys8c
+    assert keys8c["mac_hash"] == "sha1" and keys8c["prf_hash"] == "sha256"
+    ok.append("ServerHello 0x008C + key schedule 0x8C (sha1/sha256) OK")
 
     # Key schedule lengths + premaster shape.
     keys = derive_psk_keys(b"test-psk", bytes(32), bytes([1]) * 32)

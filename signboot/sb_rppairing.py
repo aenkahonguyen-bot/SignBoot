@@ -284,32 +284,90 @@ _RPPAIRING_SCAN_PORTS = (49152, 49153, 49154, 49155, 49156)
 
 
 def find_rppairing_port(timeout=0.3):
-    """Tim cong RPPairing tren 10.7.0.1. Thu 49152 truoc; neu bi tu choi
-    thi thu tuan tu 49153-49156. Chi kiem tra cong co mo TCP khong —
-    cong mo chua chac la RPPairing: handshake sau do se loai cong sai
-    (magic check). Tra so port dau tien mo duoc, hoac None neu khong
-    thay cong nao trong 5 cong."""
-    def _probe(port):
+    """Tim cong RPPairing tren 10.7.0.1 (theo siboot device/session.py
+    endpoint): go cong bang handshake frame THAT (khong chi mo TCP) —
+    chi cong nao tra ve 9 byte dau "RPPairing" moi la dich vu
+    RemotePairing. Thu cong da luu, roi 49152, roi quet song song
+    49153-65535 (32 luong, toi da 90 giay), bo qua 62078; cong tim
+    duoc duoc luu lai. Tra so port, hoac None neu khong thay."""
+    def _knock(port, answer=0.3):
+        """ANSWERED / CLOSED / SILENT (nhu siboot knock)."""
         try:
-            s = socket.create_connection((RPPAIRING_HOST, port), timeout=timeout)
-            s.close()
-            return port
+            s = socket.create_connection((RPPAIRING_HOST, port), timeout=3)
+        except (ConnectionRefusedError, ConnectionResetError):
+            return "closed"
+        except OSError:
+            return "silent"
+        try:
+            body = json.dumps(
+                {"message": {"plain": {"_0": {"request": {"_0": {
+                    "handshake": {"_0": {
+                        "hostOptions": {"attemptPairVerify": True},
+                        "wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}}}}},
+                 "originatedBy": "host", "sequenceNumber": 0},
+                separators=(",", ":")).encode()
+            s.sendall(MAGIC + struct.pack(">H", len(body)) + body)
+            s.settimeout(answer)
+            head = b""
+            while len(head) < 9:
+                c = s.recv(9 - len(head))
+                if not c:
+                    return "closed"
+                head += c
+            return "answered" if head == MAGIC else "closed"
+        except OSError:
+            return "closed"
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _saved_port():
+        try:
+            with open(os.path.join(HOME, "device-port")) as f:
+                p = int(f.read().strip())
+            return p if 0 < p < 65536 and p != RPPAIRING_PORT else None
         except Exception:
             return None
 
-    try:
-        s = socket.create_connection((RPPAIRING_HOST, RPPAIRING_PORT), timeout=5)
-        s.close()
-        log("RPPairing: cong chuan %d mo" % RPPAIRING_PORT)
-        return RPPAIRING_PORT
-    except Exception as e:
-        log("RPPairing: cong chuan %d bi tu choi (%s) — thu 49153-49156..."
-            % (RPPAIRING_PORT, e))
-    for port in _RPPAIRING_SCAN_PORTS[1:]:
-        found = _probe(port)
-        if found is not None:
-            ok("RPPairing: tim thay cong mo %d (se thu handshake de chac chan)" % found)
-            return found
+    def _remember(port):
+        try:
+            with open(os.path.join(HOME, "device-port"), "w") as f:
+                f.write(str(port))
+            os.chmod(os.path.join(HOME, "device-port"), 0o600)
+        except Exception:
+            pass
+
+    first = [p for p in (_saved_port(), RPPAIRING_PORT) if p]
+    for port in first:
+        k = _knock(port, 5)
+        if k == "answered":
+            log("RPPairing: cong %d tra ve RPPairing" % port)
+            return port
+        if k == "silent":
+            log("RPPairing: cong %d im lang (LocalDevVPN khong chuyen) — dung tim" % port)
+            return None
+        log("RPPairing: cong %d bi tu choi" % port)
+    log("RPPairing: %d khong phai dich vu ghep noi — quet song song cac cong dong..." % RPPAIRING_PORT)
+    from concurrent.futures import ThreadPoolExecutor
+    started = time.monotonic()
+    ports = [p for p in range(RPPAIRING_PORT + 1, 65536)
+             if p != 62078 and p not in first]
+    with ThreadPoolExecutor(32) as pool:
+        for at in range(0, len(ports), 32):
+            if time.monotonic() - started > 90:
+                break
+            chunk = ports[at:at + 32]
+            results = list(pool.map(lambda p: (p, _knock(p, 0.3)), chunk))
+            found = next((p for p, k in results if k == "answered"), None)
+            if found:
+                log("RPPairing: dich vu ghep noi tra loi o cong %d" % found)
+                _remember(found)
+                return found
+            if all(k == "silent" for _, k in results):
+                log("RPPairing: tat ca cong deu im lang — LocalDevVPN khong chuyen")
+                return None
     return None
 
 
@@ -327,13 +385,23 @@ class RPPairingSocket:
         self.server_cipher_key = None
 
     def _send_json(self, obj):
-        data = json.dumps(obj).encode()
+        # v11.4 (theo siboot device/rppairing.py Control._send_raw):
+        # MOI envelope host gui deu mang "originatedBy": "host" + MOT
+        # bo dem sequenceNumber CHUNG, tang sau MOI lan gui (plain,
+        # event, encrypted). Code cu: plain/event khong co 2 truong
+        # nay, chi encrypted moi co sequenceNumber rieng (self.seq)
+        # — may that co the bo qua tin khong co seq.
+        envelope = dict(obj)
+        envelope["originatedBy"] = "host"
+        envelope["sequenceNumber"] = self.seq
+        data = json.dumps(envelope).encode()
         try:
             self.sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
         except OSError as e:
             # v9.1: may RST giua luc gui — doi thanh SignBootError 1 dong
             # (caller bat SignBootError san), KHONG de OSError tho ra.
             raise SignBootError("RPPairing gui that bai (dong ket noi: %s)" % e)
+        self.seq += 1
 
     def _exact(self, n):
         buf = b""
@@ -367,8 +435,62 @@ class RPPairingSocket:
         self._send_json({"message": {"plain": {"_0": obj}}})
 
     def send_event(self, obj):
-        # {"event": {"_0": obj}} — pairingData events (jkcoxson muc 8).
-        self._send_json({"event": {"_0": obj}})
+        # v11.4: KHONG con event o muc goc nua — pairingData phai long
+        # trong tin plain (siboot): message.plain._0.event._0.pairingData.
+        # Ham nay giu lai chi de code cu khong vo; dung send_pairing_data.
+        self.send_plain({"event": {"_0": obj}})
+
+    def send_pairing_data(self, tlv_bytes, new_session=True):
+        """v11.4 (theo siboot Control._pairing_data): gui TLV Pair-Verify
+        dang event LONG trong tin plain, kem kind + startNewSession:
+        message.plain._0.event._0.pairingData._0 = {data: b64,
+        kind: "verifyManualPairing", startNewSession: bool}.
+        Code cu gui {"event": {"_0": {"pairingData": b64}}} o muc goc,
+        khong co kind/startNewSession — may that co the bo qua."""
+        self.send_plain({"event": {"_0": {"pairingData": {"_0": {
+            "data": base64.b64encode(tlv_bytes).decode(),
+            "kind": "verifyManualPairing",
+            "startNewSession": bool(new_session)}}}}})
+
+    def _recv_pairing_data(self):
+        """v11.4 (theo siboot Control._recv_pairing_data): doc TLV
+        pairingData tu phan hoi cua may — dang chinh la
+        message.plain._0.event._0.pairingData._0.data; chap nhan them
+        dang cu (event o muc goc / pairingData thang) de mock cu va
+        may cu van doc duoc. Tra TLV da giai ma (dict)."""
+        reply = self.recv_json()
+        data = None
+        if isinstance(reply, dict):
+            msg = reply.get("message") or {}
+            plain = msg.get("plain") or {}
+            event = (plain.get("_0") or {}).get("event") or {}
+            pd = (event.get("_0") or {}).get("pairingData") or {}
+            inner = pd.get("_0") or {}
+            if isinstance(inner, dict):
+                data = inner.get("data")
+            elif isinstance(pd, str):
+                data = pd
+            if data is None:
+                # Dang cu: event o muc goc.
+                ev = reply.get("event") or {}
+                pd2 = (ev.get("_0") or {}).get("pairingData")
+                if isinstance(pd2, str):
+                    data = pd2
+                elif isinstance(pd2, dict):
+                    data = (pd2.get("_0") or {}).get("data") or pd2.get("data")
+            if data is None:
+                # Dang cu: pairingData thang trong plain.
+                pd3 = (plain.get("_0") or {}).get("pairingData")
+                if isinstance(pd3, str):
+                    data = pd3
+        if not isinstance(data, str):
+            raise SignBootError(
+                "Pair-Verify: khong co pairingData trong phan hoi: %s"
+                % json.dumps(reply)[:300])
+        try:
+            return tlv_decode(base64.b64decode(data))
+        except Exception as e:
+            raise SignBootError("Pair-Verify: TLV pairingData giai khong duoc: %s" % e)
 
     def _unwrap(self, msg):
         """Tra payload trong (plain / streamEncrypted / event)."""
@@ -396,15 +518,14 @@ class RPPairingSocket:
     def send_encrypted(self, obj):
         # jkcoxson muc 10: JSON bytes -> ChaCha20-Poly1305 (client key),
         # nonce = [enc_seq u64 LE][00 00 00 00], AAD rong, gui dang
-        # streamEncrypted + sequence_number hien tai.
+        # streamEncrypted. v11.4: sequenceNumber dung bo dem CHUNG
+        # (self.seq, tang trong _send_json) — khong tang rieng nua.
         if self.client_cipher_key is None:
             raise SignBootError("Gui request ma hoa khi chua co client cipher (chua Pair-Verify xong)")
         data = json.dumps(obj).encode()
         nonce = struct.pack("<Q", self.enc_seq) + b"\x00\x00\x00\x00"
         ct = chacha20_poly1305_encrypt(self.client_cipher_key, nonce, data)
-        self._send_json({"message": {"streamEncrypted": {"_0": base64.b64encode(ct).decode()}},
-                         "sequenceNumber": self.seq})
-        self.seq += 1
+        self._send_json({"message": {"streamEncrypted": {"_0": base64.b64encode(ct).decode()}}})
 
     def recv_encrypted(self):
         payload, enc = self._unwrap(self.recv_json())
@@ -567,10 +688,9 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
     log("Pair-Verify M1: gui Method=0, State=1, PublicKey X25519 tam")
     tlv = tlv_encode([(TLV_METHOD, b"\x00"), (TLV_STATE, b"\x01"),
                       (TLV_PUBLIC_KEY, x_pub)])
-    sock.send_event({"pairingData": _b64(tlv)})
+    sock.send_pairing_data(tlv, new_session=True)
     # M2: State=0x02, PublicKey may, EncryptedData.
-    payload = sock.recv_plain()
-    tlv2 = tlv_decode(_ub64(payload.get("pairingData", "")) if isinstance(payload, dict) else b"")
+    tlv2 = sock._recv_pairing_data()
     if TLV_ERROR in tlv2:
         raise SignBootError("Pair-Verify M2 bao loi: %s" % tlv2[TLV_ERROR])
     if tlv2.get(TLV_STATE) != b"\x02":
@@ -588,25 +708,30 @@ def pair_verify(sock, pairing, ed_priv_pem, ed_pub_raw):
     dev_sig = tlv2d.get(TLV_SIGNATURE)
     log("Pair-Verify M2 giai ma OK — may: %s" % (dev_ident or "?"))
     # Kiem tra chu ky M2 neu co khoa cong khai lau dai cua may.
+    # v11.4 (theo siboot: siboot KHONG kiem tra chu ky M2): sai thi
+    # CHI WARN roi tiep tuc — M4/createListener se la bai test that.
+    # Code cu nem loi chet o day khi chu ky khong khop.
     dev_ed_pub = _ub64(pairing.get("device_ed_public_b64") or "")
     if dev_sig and dev_ed_pub:
         material = dev_x_pub + dev_ident.encode() + x_pub
         if not ed25519_verify(dev_ed_pub, material, dev_sig):
-            raise SignBootError("Pair-Verify M2: chu ky cua may khong dung — may khong phai may da ghep noi")
-        ok("Chu ky M2 cua may dung")
+            warn("Pair-Verify M2: chu ky cua may khong khop — van thu tiep (siboot cung khong kiem tra M2)")
+        else:
+            ok("Chu ky M2 cua may dung")
     elif dev_sig:
         warn("Khong co khoa cong khai lau dai cua may de kiem tra chu ky M2 — bo qua buoc kiem tra (se biet o M4/createListener neu sai)")
     # M3: material = our_x_pub || identifier || device_x_pub, ky Ed25519.
-    log("Pair-Verify M3: gui Signature + Identifier")
+    # v11.4: thu tu TLV trong la IDENTIFIER truoc, SIGNATURE sau
+    # (siboot) — code cu gui nguoc (SIGNATURE truoc).
+    log("Pair-Verify M3: gui Identifier + Signature")
     material = x_pub + ident.encode() + dev_x_pub
     sig = ed25519_sign(ed_priv_pem, material)
-    m3_plain = tlv_encode([(TLV_SIGNATURE, sig), (TLV_IDENTIFIER, ident)])
+    m3_plain = tlv_encode([(TLV_IDENTIFIER, ident.encode()), (TLV_SIGNATURE, sig)])
     m3_enc = chacha20_poly1305_encrypt(enc_key, _pad_nonce("PV-Msg03"), m3_plain)
     tlv3 = tlv_encode([(TLV_STATE, b"\x03"), (TLV_ENCRYPTED_DATA, m3_enc)])
-    sock.send_event({"pairingData": _b64(tlv3)})
-    # M4: State=0x04 = thanh cong (co the la event hoac plain).
-    payload4 = sock.recv_plain()
-    tlv4 = tlv_decode(_ub64(payload4.get("pairingData", "")) if isinstance(payload4, dict) else b"")
+    sock.send_pairing_data(tlv3, new_session=False)
+    # M4: State=0x04 = thanh cong.
+    tlv4 = sock._recv_pairing_data()
     if TLV_ERROR in tlv4:
         raise SignBootError("Pair-Verify M4 bao loi: %s" % tlv4[TLV_ERROR])
     if tlv4.get(TLV_STATE) not in (b"\x04", b""):
@@ -675,7 +800,9 @@ def _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw):
         # khong duoc roi ve loi 4 diem chung. Chi co loi NHAN phan hoi
         # (recv) la van chi warn roi thu Pair-Verify tiep (nhu cu).
         try:
-            sock.send_plain({"request": {"_0": {"hostOptions": {"wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}})
+            sock.send_plain({"request": {"_0": {"handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": True},
+                "wireProtocolVersion": WIRE_PROTOCOL_VERSION}}}}})
         except Exception as e:
             kind = _classify_pair_error(e)
             if kind == "stale":
@@ -709,10 +836,13 @@ def _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw):
         client_key, server_key = _derive_main_ciphers(shared_secret)
         sock.client_cipher_key = client_key
         sock.server_cipher_key = server_key
-        # 4) createListener (request da ma hoa).
+        # 4) createListener (request da ma hoa). v11.4: kem "key" =
+        # base64(PSK) nhu siboot — code cu khong gui key.
         _set_step(3, "Đang mở đường hầm TLS tới RSD…")
-        log("createListener: gui request ma hoa (transportProtocolType=tcp)...")
-        sock.send_encrypted({"request": {"_0": {"createListener": {"transportProtocolType": "tcp"}}}})
+        log("createListener: gui request ma hoa (key=PSK, transportProtocolType=tcp)...")
+        sock.send_encrypted({"request": {"_0": {"createListener": {
+            "key": base64.b64encode(shared_secret).decode(),
+            "transportProtocolType": "tcp"}}}})
         resp = sock.recv_encrypted()
         log("createListener tra ve: %s" % str(resp)[:300])
         port = _find_port(resp)
@@ -726,15 +856,42 @@ def _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw):
         tun_sock = socket.create_connection((RPPAIRING_HOST, port), timeout=15)
         try:
             from sb_tlspsk import tls_psk_connect
-            from sb_cdtunnel import CDTunnel, cdtunnel_connect
-            log("TLS-PSK: handshake (TLS 1.2, suite 0x00AF, identity = identifier cua host)...")
-            tls = tls_psk_connect(tun_sock, shared_secret, pairing["identifier"])
-            log("TLS-PSK xong — mo CDTunnel toi RSD (moi stream la 1 ket noi TCP ao qua mux)...")
+            from sb_cdtunnel import CDTunnel, cdtunnel_handshake
+            log("TLS-PSK: handshake (TLS 1.2, suite 0x00AF/0x008C, identity RONG)...")
+            tls = tls_psk_connect(tun_sock, shared_secret)
+            log("TLS-PSK xong — CDTunnel handshake (clientHandshakeRequest)...")
+            # v11.4: GUI clientHandshakeRequest TRUOC khi gui goi IPv6
+            # nao (siboot session.py Tunnel): phan hoi cho dia chi
+            # IPv6 2 dau + cong RSD + MTU. Code cu BO QUA buoc nay nen
+            # may khong dinh tuyen goi IPv6 (khong biet cong RSD).
+            info = cdtunnel_handshake(_TLSStreamAdapter(tls))
+            import socket as _socket_mod
+            def _addr(v):
+                try:
+                    return _socket_mod.inet_pton(
+                        _socket_mod.AF_INET6, str(v).split("/")[0])
+                except Exception:
+                    return None
+            client_ip = _addr((info.get("clientParameters") or {}).get("address"))
+            server_ip = _addr(info.get("serverAddress"))
+            try:
+                rsd_port = int(info.get("serverRSDPort"))
+            except (TypeError, ValueError):
+                rsd_port = None
+            if not client_ip or not server_ip or not rsd_port:
+                raise SignBootError(
+                    "CDTunnel tra ve thieu thong tin: %s" % json.dumps(info)[:300])
+            mtu = (info.get("clientParameters") or {}).get("mtu") or 1280
+            log("CDTunnel xong: %s -> %s, cong RSD %d, MTU %d"
+                % (_socket_mod.inet_ntop(_socket_mod.AF_INET6, client_ip),
+                   _socket_mod.inet_ntop(_socket_mod.AF_INET6, server_ip),
+                   rsd_port, mtu))
             # v8.1: 1 ket noi TLS + mux cho TAT CA dich vu sau nay
             # (lockdownd + AFC + InstallationProxy) — khong mo TLS moi
             # cho moi dich vu (xem sb_cdtunnel.CDTunnel).
-            tunnel = CDTunnel(_TLSStreamAdapter(tls))
-            stream = tunnel.connect(62078)
+            tunnel = CDTunnel(_TLSStreamAdapter(tls),
+                              _socket_mod.inet_ntop(_socket_mod.AF_INET6, client_ip),
+                              _socket_mod.inet_ntop(_socket_mod.AF_INET6, server_ip))
         except Exception:
             try:
                 tun_sock.close()
@@ -743,7 +900,9 @@ def _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw):
             raise
         ok("CDTunnel toi RSD xong — lockdownd san sang")
         handed_off = True
-        return _TunnelSocket(stream, tunnel=tunnel)
+        return {"tunnel": tunnel, "rsd_port": rsd_port,
+                "client_ip": client_ip, "server_ip": server_ip,
+                "mtu": int(mtu), "control": sock, "tls_sock": tun_sock}
     finally:
         if not handed_off:
             try:
@@ -816,7 +975,17 @@ def rppairing_lockdown():
                 continue
             pairing, ed_priv_pem, ed_pub_raw = _get_or_create_identity()
         try:
-            return _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw)
+            # v11.4: _rppairing_lockdown_once tra thong tin duong ham
+            # (tunnel + cong RSD + dia chi IPv6); mo phien RSD o day
+            # (RemoteXPC handshake -> ban dich vu + UDID) roi tra
+            # RSDSession — caller dung session.open_service() de mo
+            # lockdownd/AFC/InstallationProxy, khong dung socket tran
+            # 62078 nua.
+            info = _rppairing_lockdown_once(pairing, ed_priv_pem, ed_pub_raw)
+            from sb_rsd import RSDSession
+            return RSDSession(info["tunnel"], info["rsd_port"],
+                              control=info.get("control"),
+                              tls_sock=info.get("tls_sock"))
         except _StalePairing as e:
             if stale_recoveries >= 3:
                 # Da khoi phuc 3 lan roi ma van loi — khong lap vo han.
@@ -1051,7 +1220,16 @@ def _self_test():
     try:
         globals()["PAIRING_FILE"] = os.path.join(_tmp99b, "rppairing.json")
         globals()["pair_setup_not_supported"] = _fail_setup99
-        globals()["_rppairing_lockdown_once"] = lambda *a, **k: "LOCKDOWN-OK"
+        # v11.4: _rppairing_lockdown_once tra dict thong tin duong ham;
+        # rppairing_lockdown() goi no vao RSDSession — moc ca 2 de test
+        # chi kiem tra luong thu lai (loi 2 lan, duoc lan 3), khong mo
+        # duong ham that.
+        globals()["_rppairing_lockdown_once"] = lambda *a, **k: {
+            "tunnel": "TUN", "rsd_port": 54232,
+            "control": None, "tls_sock": None}
+        import sb_rsd as _rsd99
+        _old_sess99 = _rsd99.RSDSession
+        _rsd99.RSDSession = lambda tunnel, port, control=None, tls_sock=None: "LOCKDOWN-OK"
         _res99 = rppairing_lockdown()
         assert _res99 == "LOCKDOWN-OK", _res99
         assert _tries99["n"] == 3, "phai thu Pair-Setup 3 lan (loi 2, duoc 1), nhan %d" % _tries99["n"]
@@ -1059,6 +1237,12 @@ def _self_test():
     finally:
         globals()["PAIRING_FILE"] = _old_pf99b
         globals()["pair_setup_not_supported"] = _old_ps99
+        globals()["_rppairing_lockdown_once"] = _old_once99
+        try:
+            import sb_rsd as _rsd99b
+            _rsd99b.RSDSession = _old_sess99
+        except Exception:
+            pass
         globals()["_rppairing_lockdown_once"] = _old_once99
     for line in ok_lines:
         print("PASS:", line)

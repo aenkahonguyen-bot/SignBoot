@@ -405,6 +405,45 @@ def cdtunnel_connect(tls_stream, local_ipv6, remote_ipv6, remote_port,
     return stream.connect(retries=retries, timeout=timeout)
 
 
+def cdtunnel_handshake(tls_stream, mtu=16000):
+    """v11.4 — CDTunnel handshake (theo siboot device/session.py Tunnel):
+    gui b"CDTunnel" + BE16(len) + JSON {"mtu": 16000, "type":
+    "clientHandshakeRequest"} len TLS stream, doc phan hoi cung dang
+    (magic + BE16 len + JSON) roi tra dict phan hoi do:
+    {"clientParameters": {"address": "fd00::.../128", "mtu": ...},
+     "serverAddress": "fd00::.../128", "serverRSDPort": <port>, ...}.
+    v11.3 TRO VE TRUOC: code cu KHONG GUI handshake nay — mo thang
+    CDTunnel roi gui goi IPv6 luon, may se khong dinh tuyen goi nao
+    (khong co dia chi client/server, khong biet cong RSD). Day la buoc
+    bat buoc truoc khi mo stream TCP ao nao. Tra dict phan hoi; loi thi
+    nem HandshakeError/CDTunnelError, KHONG gia vo thanh cong."""
+    import json as _json
+    req = _json.dumps({"mtu": mtu, "type": "clientHandshakeRequest"},
+                      separators=(",", ":")).encode()
+    tls_stream.send(b"CDTunnel" + struct.pack(">H", len(req)) + req)
+    buf = bytearray()
+    while len(buf) < 10:
+        chunk = tls_stream.recv(10 - len(buf))
+        if not chunk:
+            raise HandshakeError("CDTunnel: dong ket noi khi doi phan hoi handshake")
+        buf += chunk
+    if bytes(buf[:8]) != b"CDTunnel":
+        raise HandshakeError("CDTunnel: phan hoi khong co magic (nhan %r)" % bytes(buf[:8]))
+    n = struct.unpack(">H", bytes(buf[8:10]))[0]
+    while len(buf) < 10 + n:
+        chunk = tls_stream.recv(10 + n - len(buf))
+        if not chunk:
+            raise HandshakeError("CDTunnel: dong ket noi giua phan hoi handshake")
+        buf += chunk
+    try:
+        info = _json.loads(bytes(buf[10:10 + n]).decode())
+    except Exception as e:
+        raise HandshakeError("CDTunnel: phan hoi handshake khong phai JSON: %s" % e)
+    if not isinstance(info, dict):
+        raise HandshakeError("CDTunnel: phan hoi handshake khong phai dict: %r" % (info,))
+    return info
+
+
 class CDTunnel:
     """v8.1 — Bo dem ghep kenh (multiplexer) cho duong ham TLS-PSK.
 
