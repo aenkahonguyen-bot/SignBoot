@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# signboot 11.2.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
+# signboot 11.3.0 — tool RIENG cua SignDev, chi de cai SignDev lan dau.
 # v11.0: 4 CACH LAM CUA SIBOOT (chi hoc y tuong, code 100% cua minh):
 # (1) SRP DANG DUY NHAT — k=g384 ngay tu M2, dinh danh luon
 # "Pair-Setup", M3 chi thu 1 dang (siboot-single), du phong duy nhat

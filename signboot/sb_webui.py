@@ -500,8 +500,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.5;
 <div class="steps" id="steps"></div>
 <div class="note" id="srvinfo" style="text-align:center;margin-top:6px"></div>
 <div class="note" id="updated" style="text-align:center;margin-top:2px"></div>
-<div class="err hidden" id="connwarn" style="margin-top:8px">Trang mất kết nối với tool — bấm “Làm mới”.</div>
-<button id="refreshbtn" type="button" class="ghost" style="font-size:15px;padding:10px">Làm mới</button>
+<div class="err hidden" id="connwarn" style="margin-top:8px">Trang mất kết nối với tool — tải lại trang.</div>
 <div class="note" id="device" style="text-align:center;margin-top:8px"></div>
 </div>
 
@@ -623,8 +622,12 @@ cx.fillStyle='#2D82B5';cx.fillRect(140,640,1000*((t%5)/5),14);}
 // requestAnimationFrame — rAF dung khi trang xuong nen, timer thi van
 // chay trong luc media dang phat. v11.0: 100ms (10 khung/giay) de vong
 // nhap nhay + shimmer muot; captureStream(15) — 15 khung/giay, du net
-// ma khong nang a-Shell.
-setInterval(drawPin,100);drawPin();
+// ma khong nang a-Shell. v11.3 (nut TREO 06:50): ve lai canvas 720p
+// moi 100ms + encode stream 15fps co the lam day main thread cua
+// WKWebView, bam nut khong phan hoi kip — giam xuong 250ms (4
+// khung/giay van du cho vong nhap nhay chu ky 2 giay + shimmer 4
+// giay; stream van chay 15fps nho frame lap lai, PiP khong tat).
+setInterval(drawPin,250);drawPin();
 try{v.srcObject=cv.captureStream(15);}catch(e){}
 // v8.8 (theo siboot): video KHONG BAO GIO display:none — de o hop
 // 2x2 px, opacity 0.02 (WebKit dung frame neu an han). Phat lai khi
@@ -681,6 +684,31 @@ var a=document.getElementById('sil');a.src=URL.createObjectURL(new Blob([buf],{t
 // luong chinh van chay tiep khi bam nut.
 var _pipEntered=false;
 function enterPipOnce(){
+// v11.3 (nut "Bắt đầu ghép nối" TREO, 06:50, 2026-12-08): PiP chi
+// goi 1 lan trong gesture bam nut, best-effort — loi KHONG DUOC chan
+// luong chinh. Bo keepPlaying() dong bo ngay sau khi xin PiP: neu
+// PiP chua vao kip, play() co the mo FULLSCREEN (WKWebView khong co
+// allowsInlineMediaPlayback) lam user tuong trang treo. Phat lai
+// chi khi DA O PiP: qua su kien enterpictureinpicture + vong lap
+// replayIfPip() moi 1 giay da co san. Neu da o PiP roi thi khong
+// xin lai. Promise cua requestPictureInPicture phai co .catch de
+// khong treo/ném loi khong xu ly.
+try{
+if(document.pictureInPictureElement){return true;}
+// v11.3 (user: "Fix loi luon chu lam nut gi nua"): NGUYEN NHAN
+// GOC cua nut treo co the nam ngay day — webkitSetPresentationMode
+// la goi NATIVE DONG BO, neu video chua co frame san (captureStream
+// chua chay) thi iOS co the treo luon qua trinh chuyen PiP / mo
+// fullscreen den, khong nem loi JS nao de bat. Sua: (a) neu video
+// chua co frame hien tai (readyState < 2) thi BO QUA PiP lan bam
+// nay — luong chinh van chay, PiP mo lai sau bang link "Bat lai
+// PiP" da co; (b) thu API CHUAN requestPictureInPicture() TRUOC
+// (tra promise bat dong bo, co .catch, khong chan main thread),
+// chi dung webkitSetPresentationMode (legacy, dong bo) khi may
+// khong co API chuan.
+if(v.readyState<2){
+document.getElementById('pipmsg').textContent='Video chưa sẵn sàng nên chưa bật được PiP lúc này — ghép nối vẫn chạy, bấm “Bật lại PiP” sau.';
+return false;}
 var au=startSilentAudio();
 var au2=startSilentWav();
 // v8.8 (theo siboot/BariStore muc 9): PiP TRUOC, play() SAU — nguoc
@@ -689,25 +717,44 @@ var au2=startSilentWav();
 // khi webkitpresentationmodechanged.
 function _enterPip(){
 try{
-if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
-else if(v.requestPictureInPicture){v.requestPictureInPicture();}
+if(v.requestPictureInPicture){var _p=v.requestPictureInPicture();if(_p&&_p.catch){_p.catch(function(){});}}
+else if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
 }catch(e){
-try{if(v.requestPictureInPicture){v.requestPictureInPicture();}}catch(e2){}}}
-_enterPip();keepPlaying();
+try{if(v.webkitSetPresentationMode){v.webkitSetPresentationMode('picture-in-picture');}
+else if(v.requestPictureInPicture){var _p2=v.requestPictureInPicture();if(_p2&&_p2.catch){_p2.catch(function(){});}}}catch(e2){}}}
+_enterPip();
 if(!_pipEntered){_pipEntered=true;
+v.addEventListener('enterpictureinpicture',function(){keepPlaying();});
 v.addEventListener('webkitpresentationmodechanged',function(){
 try{if(v.webkitPresentationMode==='fullscreen'){_enterPip();}}catch(e){}});}
 document.getElementById('pipmsg').textContent='Đã bật PiP — giờ sang Cài đặt để Pair.'+((au||au2)?' Âm thanh im lặng đang chạy để giữ a-Shell sống khi sang Cài đặt.':' (Không bật được âm thanh im lặng — PiP vẫn giữ sống.)');
-return (au||au2);}
+return (au||au2);}catch(e){return false;}}
 document.getElementById('pip').onclick=function(){enterPipOnce();};
 function show(id,on){document.getElementById(id).classList.toggle('hidden',!on);}
-function post(path,data,msgEl,btn){
+// v11.3 (nut "Bắt đầu ghép nối" TREO, 06:50, 2026-12-08): fetch
+// KHONG BAO GIO duoc treo vo han — tab web cu (server cu bi treo/
+// tat, hoac bi iOS tam dung) lam fetch treo mai, nut bi disabled
+// mai, khong co thong bao nao. Moi fetch deu co timeout cung 5 giay
+// (AbortController, co san tu iOS 11.3); het gio thi bao loi ro rang
+// thay vi im lang. Neu trinh duyet qua cu khong co AbortController
+// thi dung fetch thuong (van tot hon treo).
+function fetchTimeout(url,opts,ms){
+ms=ms||5000;
+if(window.AbortController){
+var c=new AbortController();
+var t=setTimeout(function(){try{c.abort();}catch(e){}},ms);
+opts=opts||{};opts.signal=c.signal;
+return fetch(url,opts).then(function(r){clearTimeout(t);return r;},function(e){clearTimeout(t);throw e;});
+}
+return fetch(url,opts);}
+function post(path,data,msgEl,btn,onDone){
 if(btn){btn.disabled=true;}
-fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify(data||{})}).then(function(r){return r.json();}).then(function(j){
+fetchTimeout(path,{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(data||{})},5000).then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);}return r.json();}).then(function(j){
 if(btn){btn.disabled=false;}
 if(msgEl){msgEl.textContent=j.ok?'Đã nhận — đang chạy tiếp…':'Lỗi: '+(j.error||'không rõ');}
-}).catch(function(e){if(btn){btn.disabled=false;}if(msgEl){msgEl.textContent='Lỗi mạng: '+e;}});}
+if(onDone){try{onDone(true);}catch(e){}}
+}).catch(function(e){if(btn){btn.disabled=false;}if(msgEl){msgEl.textContent='Không liên lạc được với tool ('+(e&&e.name==='AbortError'?'hết 5 giây chờ':'lỗi mạng')+') — tải lại trang.';}if(onDone){try{onDone(false);}catch(e){}}});}
 document.getElementById('applebtn').onclick=function(){
 post('/api/appleid',{email:document.getElementById('email').value,
 password:document.getElementById('pw').value},
@@ -722,7 +769,30 @@ document.getElementById('udidbtn').onclick=function(){
 post('/api/udid',{udid:document.getElementById('udid').value},null,this);};
 document.getElementById('ipabtn').onclick=function(){
 post('/api/ipa',{path:document.getElementById('ipa').value},null,this);};
-document.getElementById('permbtn').onclick=function(){enterPipOnce();post('/api/permission-ok',{},null,this);}; // v11.0: 1 lan bam = xac nhan quyen + bat PiP + bat dau ghep noi
+// v11.3 (nut TREO 06:50): thu tu moi — (1) PHAN HOI NGAY: doi chu
+// nut thanh "Đang bắt đầu…" + disable TRUOC moi viec PiP/audio
+// (user thay phan hoi ngay lap tuc, khong tuong trang treo); (2) PiP
+// + am thanh best-effort trong chinh gesture nay (khong await, loi
+// thi bo qua, KHONG chan POST); (3) POST permission-ok co timeout 5
+// giay, hien loi ro o dong trang thai (msgEl = permstatus, khong
+// phai null) thay vi im lang; (4) neu luong da bat dau roi (tick gan
+// nhat thay need_permission=false) hoac da gui roi thi khong gui
+// lai — cho bam lai sau 10 giay neu chang co gi xay ra.
+var _permSent=false;
+var _lastStatus=null;
+document.getElementById('permbtn').onclick=function(){
+var b=this, st=document.getElementById('permstatus');
+if(_permSent){st.textContent='Đã gửi rồi — đang chờ tool phản hồi…';return;}
+if(_lastStatus&&!_lastStatus.need_permission){st.textContent='Đã bắt đầu rồi — đang ghép nối, không cần bấm lại.';return;}
+_permSent=true;
+var _old=b.textContent;b.disabled=true;b.textContent='Đang bắt đầu…';
+st.textContent='Đang bắt đầu ghép nối…';
+try{enterPipOnce();}catch(e){}
+post('/api/permission-ok',{},st,b,function(ok){
+if(ok){setTimeout(function(){_permSent=false;},10000);}
+else{_permSent=false;b.textContent=_old;}
+});
+}; // v11.0: 1 lan bam = xac nhan quyen + bat PiP + bat dau ghep noi
 // v11.0 (web gon): nut xac nhan Pair + nut tai log da bo — Pair chay
 // tu dong khi M1 toi (khong cho nut), log chi xem o muc Nhat ky dong.
 document.getElementById('yesbtn').onclick=function(){post('/api/continue',{answer:true},null,this);};
@@ -739,8 +809,10 @@ for(var i=1;i<=7;i++){var s=document.createElement('span');s.textContent='Bướ
 var _fails=0;
 function _pad2(n){return ('0'+n).slice(-2);}
 function tick(){
-fetch('/api/status').then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);}return r.json();}).then(function(j){
+fetchTimeout('/api/status',{},5000).then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);}return r.json();}).then(function(j){
+try{
 _fails=0;
+_lastStatus=j;
 document.getElementById('connwarn').classList.add('hidden');
 var _now=new Date();
 document.getElementById('updated').textContent='Cập nhật lần cuối '+_pad2(_now.getHours())+':'+_pad2(_now.getMinutes())+':'+_pad2(_now.getSeconds());
@@ -776,12 +848,16 @@ show('donecard',!!j.done);
 show('errcard',!!j.error);
 if(j.error){document.getElementById('errtext').textContent='Lỗi: '+j.error;}
 document.getElementById('log').textContent=(j.logs||[]).join('\\n')||'Đang chờ…';
+}catch(e){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}}
 }).catch(function(){_fails++;if(_fails>=3){document.getElementById('connwarn').classList.remove('hidden');}});
 setInterval(tick,1000);tick();
 document.addEventListener('visibilitychange',function(){if(!document.hidden){tick();}});
 document.addEventListener('pageshow',function(){tick();});
 window.addEventListener('focus',function(){tick();});
-document.getElementById('refreshbtn').onclick=function(){tick();};
+// v11.3: KHONG con nut "Lam moi" — user noi dung ("Fix loi luon
+// chu lam nut gi nua"): nut do thua vi tick() da tu chay moi 1 giay
+// + fetch lai ngay khi quay lai trang; banner mat ket noi gio bao
+// "tai lai trang" thay vi bao bam nut.
 // v9.4: vua mo trang la fetch ngay toi dia chi Wi-Fi cua may — truy
 // cap mang cuc bo TU TRINH DUYET (WKWebView) la cach iOS hien popup
 // xin quyen Mang cuc bo cho app chu (a-Shell mini), dung nhu siboot
@@ -789,9 +865,9 @@ document.getElementById('refreshbtn').onclick=function(){tick();};
 // nen khong bao gio hien popup — do la ly do v9.3 khong kich hoat duoc.
 (function(){
 var st=document.getElementById('permstatus');
-fetch('/api/lan-url').then(function(r){return r.json();}).then(function(j){
+fetchTimeout('/api/lan-url',{},5000).then(function(r){return r.json();}).then(function(j){
 if(!j.lan_url){st.textContent='Không xác định được IP Wi-Fi — kiểm tra Wi-Fi rồi tải lại trang.';return;}
-fetch(j.lan_url+'api/ping',{mode:'cors'}).then(function(){
+fetchTimeout(j.lan_url+'api/ping',{mode:'cors'},5000).then(function(){
 st.textContent='Đã gửi yêu cầu — thấy popup thì bấm CHO PHÉP rồi bấm “Bắt đầu ghép nối”.';
 }).catch(function(){
 st.textContent='Không tới được '+j.lan_url+' — popup vẫn có thể đã hiện, kiểm tra màn hình rồi bấm CHO PHÉP.';
@@ -1150,7 +1226,40 @@ def _self_test():
         # permission-ok); nut PiP cu chi con la nut mo lai du phong.
         assert 'width="1280"' in html and "captureStream(15)" in html
         assert "enterPipOnce" in html and "bold 200px" in html
-        assert "enterPipOnce();post('/api/permission-ok'" in html
+        # v11.3 (nut "Bắt đầu ghép nối" TREO, 06:50, 2026-12-08):
+        # nut phan hoi NGAY ("Đang bắt đầu…") truoc moi viec PiP/audio;
+        # moi fetch co timeout cung 5 giay (fetchTimeout + AbortController)
+        # de tab web cu / server cu treo khong lam nut bi disabled mai;
+        # PiP khong goi play() dong bo sau khi xin PiP (de mo
+        # fullscreen); ve lai canvas 250ms thay vi 100ms cho nhe main
+        # thread; tick() boc try/catch + luu _lastStatus; tat ca API
+        # goi bang duong dan tuong doi (khong hardcode cong 18080).
+        assert "Đang bắt đầu…" in html and "_permSent" in html
+        assert "_lastStatus" in html
+        assert "fetchTimeout" in html and "AbortController" in html
+        assert "fetchTimeout('/api/status'" in html
+        assert "fetchTimeout('/api/lan-url'" in html
+        assert "enterpictureinpicture" in html
+        assert "setInterval(drawPin,250)" in html
+        assert "post('/api/permission-ok',{},st,b" in html
+        # v11.3 (user: "Fix loi luon chu lam nut gi nua"): KHONG them
+        # nut moi — nut "Lam moi" cua v11.2 da BO (thua vi tick tu chay
+        # + fetch lai khi quay lai trang); PiP thu API chuan
+        # requestPictureInPicture() TRUOC, chi dung
+        # webkitSetPresentationMode (dong bo, co the treo) khi khong co
+        # API chuan; bo qua PiP neu video chua co frame (readyState<2).
+        assert 'id="refreshbtn"' not in html, "v11.3 da bo nut Lam moi"
+        _ep = html.index("function _enterPip()")
+        _rq = html.index("requestPictureInPicture", _ep)
+        _wk = html.index("webkitSetPresentationMode", _ep)
+        assert _rq < _wk, "PiP phai thu API chuan truoc, legacy sau"
+        assert "readyState<2" in html
+        print("sb_webui self-test: khong them nut moi (bo nut Lam moi) + "
+              "PiP API chuan truoc + bo qua PiP neu video chua san sang OK")
+        assert "fetch('http" not in html and 'fetch("http' not in html, \
+            "API phai goi duong dan tuong doi (cung cong voi trang), khong hardcode URL tuyet doi"
+        print("sb_webui self-test: nut Bat dau phan hoi ngay + fetch timeout 5s + "
+              "PiP khong play() dong bo + canvas 250ms + tick try/catch + API tuong doi OK")
         assert "MÃ PIN GHÉP NỐI" in html and "Đăng nhập Apple ID" in html
         assert "Bước " in html
         publish_pin("364426")
@@ -1273,6 +1382,20 @@ def _self_test():
         print("sb_webui self-test: the quyen Mang cuc bo + canh bao iOS chi "
               "hoi 1 lan + /api/lan-url + /api/ping (CORS, dem lan_pings) + "
               "/api/permission-ok OK")
+        # v11.3 (nut TREO 06:50): POST /api/permission-ok lan 2 van
+        # tra ok ngay (khong treo, khong doi), ca 2 lan deu < 2 giay —
+        # neu server treo o POST nay thi nut tren trang bi disabled mai.
+        import time as _time
+        for _i in (1, 2):
+            _t0 = _time.time()
+            req = urllib.request.Request(
+                url + "api/permission-ok", data=b"{}",
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["ok"] is True
+            assert _time.time() - _t0 < 2, \
+                "POST /api/permission-ok cham qua %.1fs — nut se treo" % (_time.time() - _t0)
+        print("sb_webui self-test: POST /api/permission-ok x2 tra ok ngay (<2s) — nut khong bi treo OK")
         # v11.2 (loi that IMG_6162, 06:03): ghep xong roi trang van
         # dung yen o buoc 2 — set_paired() phai day step len 3 NGAY
         # tai M6 (khong doi _rppairing_lockdown_once), the PIN phai an,
@@ -1287,11 +1410,14 @@ def _self_test():
         assert st4["paired"] is True and st4["pin"] == "", st4
         assert st4.get("server_port") == port, "status phai co server_port, nhan %r" % st4
         assert st4.get("server_started_at"), "status phai co server_started_at"
-        # Trang phai co nut Lam moi + dong cap nhat lan cuoi + banner
+        # Trang phai co dong cap nhat lan cuoi + banner
         # mat ket noi + fetch lai khi quay lai trang + an the PIN khi
-        # da paired; HTML khong duoc cache.
-        assert 'id="refreshbtn"' in html and 'id="updated"' in html
+        # da paired; HTML khong duoc cache. v11.3: nut "Lam moi" da bo
+        # (user: "Fix loi luon chu lam nut gi nua") — chi con dong
+        # "cap nhat lan cuoi" + banner bao "tai lai trang".
+        assert 'id="updated"' in html
         assert 'id="connwarn"' in html and 'id="srvinfo"' in html
+        assert 'id="refreshbtn"' not in html
         assert "visibilitychange" in html and "pageshow" in html
         assert "addEventListener('focus'" in html
         assert "show('pincard',!!j.pin&&!j.paired)" in html
@@ -1299,7 +1425,7 @@ def _self_test():
             assert "no-store" in (r.headers.get("Cache-Control") or ""), \
                 "trang phai co Cache-Control: no-store"
         print("sb_webui self-test: set_paired day buoc len 3 ngay + the PIN "
-              "an khi paired + status co cong/gio server + nut Lam moi + "
+              "an khi paired + status co cong/gio server + "
               "cap nhat lan cuoi + banner mat ket noi + fetch lai khi quay "
               "lai trang + HTML no-store OK")
         # auto_open: tat ca that bai -> None, khong raise.

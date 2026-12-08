@@ -1,3 +1,25 @@
+# v11.3 — Sửa nút "Bắt đầu ghép nối" bấm không phản hồi, trang treo luôn (06:50, 2026-12-08)
+
+## Có gì mới trong v11.3 (2026-12-08) — Bấm nút bắt đầu thì không thấy phản hồi, trang treo
+
+- **BÁO LỖI MÁY THẬT (06:50):** user mở web UI v11.2, bấm nút "Bắt đầu ghép nối" thì không thấy phản hồi gì, trang treo luôn. Không có log terminal hay ảnh chụp kèm theo — chẩn đoán từ code.
+- **NGUYÊN NHÂN GỐC (3 lớp, đều ở trang web):**
+  1. **Nút bị disable vĩnh viễn nếu fetch không trả lời:** `post()` disable nút rồi chỉ mở lại khi fetch xong — mà `fetch` KHÔNG có timeout. Nếu trang đang coi là tab web CŨ (server cũ bị iOS tạm dừng/treo, đúng lỗi cổng v11.2: server mới nhảy sang 18081–18089 còn tab cũ vẫn trỏ 18080) thì fetch treo mãi, nút xám mãi, không có thông báo nào (`msgEl=null` nên không hiện lỗi). `tick()` cũng fetch `/api/status` không timeout — fetch treo thì `_fails` không tăng, banner mất kết nối không bao giờ hiện, trang đứng im như treo.
+  2. **PiP chạy TRƯỚC khi POST, có thể mở fullscreen:** `enterPipOnce()` chạy đồng bộ trước POST; `keepPlaying()` gọi `v.play()` ngay sau khi xin PiP — nếu PiP chưa vào kịp, `play()` mở FULLSCREEN (WKWebView không có `allowsInlineMediaPlayback`, đúng lỗi v9.0) làm user tưởng trang treo. Promise của `requestPictureInPicture()` không có `.catch` nên lỗi không được xử lý.
+  3. **Main thread nặng:** vẽ lại canvas 1280×720 mỗi 100ms + encode stream 15fps có thể làm đầy main thread WKWebView, bấm nút không phản hồi kịp.
+- **SỬA (`sb_webui.py`, chỉ trang web + test) — KHÔNG THÊM NÚT MỚI (user 06:56: "Fix lỗi luôn chứ làm nút gì nữa"):**
+  - Nút phản hồi NGAY: bấm là đổi chữ thành "Đang bắt đầu…" + disable TRƯỚC mọi việc PiP/audio; PiP + âm thanh chỉ best-effort trong chính gesture (lỗi thì bỏ qua, không chặn POST).
+  - Mọi fetch có timeout cứng 5 giây (`fetchTimeout` + `AbortController`): `post()`, `tick()`, và 2 fetch kích hoạt Mạng cục bộ lúc mở trang. Hết giờ thì nút mở lại + hiện lỗi rõ "Không liên lạc được với tool (hết 5 giây chờ) — tải lại trang"; `tick()` treo thì banner mất kết nối hiện sau 3 lần lỗi (trước đây không bao giờ hiện vì fetch treo không tính là lỗi).
+  - Chống bấm trùng: nếu luồng đã bắt đầu (`need_permission=false` ở tick gần nhất) hoặc đã gửi rồi thì không POST lại; POST lỗi/timeout thì cho bấm lại.
+  - **NGUYÊN NHÂN GỐC CÓ THỂ NẰM Ở PiP:** `webkitSetPresentationMode` là gọi NATIVE ĐỒNG BỘ — nếu video chưa có frame sẵn (captureStream chưa chạy) thì iOS có thể treo luôn quá trình chuyển PiP / mở fullscreen đen, không ném lỗi JS nào để bắt. Sửa: thử API CHUẨN `requestPictureInPicture()` TRƯỚC (trả promise bất đồng bộ, có `.catch`, không chặn main thread), chỉ dùng `webkitSetPresentationMode` (legacy, đồng bộ) khi máy không có API chuẩn; nếu video chưa có frame hiện tại (`readyState<2`) thì BỎ QUA PiP lần bấm này — luồng chính vẫn chạy, PiP mở lại sau bằng link "Bật lại PiP" đã có từ trước. Bỏ `keepPlaying()` đồng bộ ngay sau khi xin PiP — phát lại chỉ khi ĐÃ Ở PiP (sự kiện `enterpictureinpicture` + vòng lặp `replayIfPip()` mỗi 1 giây đã có).
+  - Nút **"Làm mới" của v11.2 đã BỎ** — nó thừa vì `tick()` đã tự chạy mỗi 1 giây + fetch lại ngay khi quay lại trang; banner mất kết nối giờ bảo "tải lại trang" thay vì bảo bấm nút. Không thêm bất kỳ nút hay thành phần giao diện mới nào khác.
+  - Canvas vẽ lại 250ms thay vì 100ms (vẫn đủ cho vòng nhấp nháy 2 giây + shimmer 4 giây; stream vẫn 15fps nhờ frame lặp lại) để nhẹ main thread WKWebView.
+  - `tick()` bọc try/catch quanh phần cập nhật DOM + lưu trạng thái cuối (`_lastStatus`) để nút kiểm tra luồng đã bắt đầu chưa; mọi API gọi bằng đường dẫn tương đối (cùng cổng với trang, không hardcode 18080).
+- **GIỮ NGUYÊN từ v11.2:** step nhảy lên 3 ngay tại M6, no-store cache, hiện cổng + giờ server, SRP 1 dạng duy nhất, kích hoạt popup Mạng cục bộ bằng gói hỏi mDNS, quảng bá mù, khôi phục sau ngủ, M5 chỉ cảnh báo, PiP nét 1280×720, web gọn; mock vẫn chỉ ở repo để CI chạy test (đẩy đủ 23 file gồm `sb_mockdevice.py` lên git như v11.1).
+- **CHƯA TEST end-to-end trên iPhone thật** — chỉ kiểm tra offline (mock 22/22 + `--diag` 25/25 + `--selftest` exit 0 + test mới: nút phản hồi ngay + fetch timeout 5s + PiP API chuẩn trước + bỏ qua PiP nếu video chưa sẵn sàng + không thêm nút mới (bỏ nút Làm mới) + canvas 250ms + tick try/catch + API tương đối + POST /api/permission-ok x2 trả ok ngay <2s). Lần test tới trên máy thật: xóa `Documents/.signboot`, chạy lệnh 1 dòng, bấm nút "Bắt đầu ghép nối" — lần này nút PHẢI đổi chữ "Đang bắt đầu…" ngay khi bấm, dù PiP có lỗi hay server có chậm thì sau tối đa 5 giây cũng phải có phản hồi (chạy tiếp hoặc báo lỗi rõ); nếu vẫn treo thì chụp trang + log terminal gửi lại.
+
+---
+
 # v11.2 — Sửa trang web kẹt ở bước 2 sau khi ghép nối xong (06:03–06:10, 2026-12-08)
 
 ## Có gì mới trong v11.2 (2026-12-08) — Ghép nối THÀNH CÔNG nhưng trang web vẫn đứng yên bước 2

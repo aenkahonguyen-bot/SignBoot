@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — signboot 11.2.0
+# install.sh — signboot 11.3.0
 # v11.0: KHONG tai sb_mockdevice.py (mock iPhone chi co trong repo, khong ship cho khach) — goi cai nho hon, khong co nut Chan doan (mock) tren web.
 # v11.1 LUU Y: mock PHAI CO trong repo GitHub (cung phien ban voi host) vi workflow chay --selftest — chi khong SHIP trong goi cai, KHONG PHAI khong day len git (loi CI v11.0: day thieu mock v11.0 nen repo chay mock v10.0 k=g1 voi host v11.0 k=g384).
 # Chay trong a-Shell / a-Shell mini (iOS 27+):
@@ -30,7 +30,7 @@ else
 fi
 BIN="$DEST/bin"
 
-echo "signboot 11.2.0 — cai dat (chi tai code Python cua SignDev)"
+echo "signboot 11.3.0 — cai dat (chi tai code Python cua SignDev)"
 echo "Thu muc cai dat: $DEST"
 mkdir -p "$DEST" "$BIN"
 
