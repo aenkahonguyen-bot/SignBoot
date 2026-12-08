@@ -951,8 +951,15 @@ def _self_test():
     way.open()
     assert way.dests == [("127.0.0.1", MDNS_PORT)]
     real_port = way.sock.getsockname()[1]
-    assert real_port == MDNS_PORT, \
-        "socket quang ba khong bind duoc 5353: cong %s" % real_port
+    # 5353 co the bi chiem tren may chay test (vd. runner CI) — code
+    # that chay bang cong tam (bound_5353=False) nen chi khang dinh
+    # cong 5353 khi bind duoc that, khong rot oan khi cong bi chiem.
+    if way.bound_5353:
+        assert real_port == MDNS_PORT, \
+            "socket quang ba khong bind duoc 5353: cong %s" % real_port
+    else:
+        print("  (bo qua kiem tra cong 5353: cong dang bi chiem "
+              "tren may nay)")
     recorder = _Recorder()
     way.sock.close()
     way.sock = recorder
@@ -997,12 +1004,14 @@ def _self_test():
         q2 += struct.pack(">HH", 12, 1)
         assert not adv2._handle_datagram(q2, ("127.0.0.1", 59999),
                                          _Recorder())
-        # The advertiser thread survives blocked sends (EPERM here):
-        # it keeps running and records the failures instead of dying.
+        # Luong quang ba phai con song va da thu gui (thanh cong hay
+        # that bai tuy may chay: sandbox chan UDP thi failed>0, may
+        # thuong gui duoc thi sent>0). Chi yeu cau failed>0 se rot
+        # oan tren may gui duoc.
         time.sleep(1.5)
         assert adv2.is_alive(), "luong quang ba chet sau khi gui loi"
-        assert any(w.failed > 0 for w in adv2.ways), \
-            "luong quang ba khong ghi lai loi gui (sandbox chan UDP)"
+        assert any(w.sent > 0 or w.failed > 0 for w in adv2.ways), \
+            "luong quang ba khong thu gui gi sau 1.5 giay"
     finally:
         adv2.stop()
     # discover() smoke: returns a dict; Wi-Fi IP is None or a string,

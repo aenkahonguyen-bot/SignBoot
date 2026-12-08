@@ -1200,11 +1200,13 @@ def _self_test():
         except Exception:
             return None
 
-    def _fake_rp_server(port, mode, ready):
+    def _fake_rp_server(port, mode, ready, max_conn=4):
         """May gia RPPairing tren TCP that: tra loi knock (handshake)
         roi xu ly Pair-Verify. mode="ok": M2 (khong EncryptedData)
-        + M4; mode="m2-error": M2 bao loi. Chap nhan nhieu ket noi
-        (knock dong sau 9 byte, Pair-Verify mo ket noi moi)."""
+        + M4; mode="m2-error": M2 bao loi. Chap nhan toi da max_conn
+        ket noi (knock dong sau 9 byte, Pair-Verify mo ket noi moi).
+        max_conn=1 cho test (b): server tat ngay sau 1 ket noi,
+        khong de lai cong nghe lam test quet-rong (c) rot oan."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         deadline = time.time() + 5.0
@@ -1220,7 +1222,7 @@ def _self_test():
         srv.settimeout(10)
         ready.append(True)
         try:
-            for _ in range(4):
+            for _ in range(max_conn):
                 try:
                     conn, _addr = srv.accept()
                 except socket.timeout:
@@ -1304,9 +1306,11 @@ def _self_test():
         assert _dt < 2.0, "Pair-Verify mat %.1fs (phai < 2s)" % _dt
         print("PASS: tim cong 49152 + Pair-Verify qua TCP that < 2s")
         # (b) Pair-Verify loi phai no loi RO trong 5 giay, khong treo.
+        # max_conn=1: may gia tat ngay sau ket noi nay, khong de lai
+        # cong 49152 dang nghe lam test (c) rot oan.
         ready = []
         threading.Thread(target=_fake_rp_server,
-                         args=(49152, "m2-error", ready),
+                         args=(49152, "m2-error", ready, 1),
                          daemon=True).start()
         for _ in range(50):
             if ready:
@@ -1335,7 +1339,18 @@ def _self_test():
         # "đang quét cổng… đã thử N cổng" chi hien moi 5 giay trong
         # luc quet dai — quet nhanh thi chi co dong bat dau/ket thuc.
         # wait_deadline=0: bo qua vong cho 60 giay (da test rieng
-        # o (a2)) de test nay khong mat 1 phut.
+        # o (a2)) de test nay khong mat 1 phut. Truoc khi quet, doi
+        # cong 49152 dong han (may gia (b) vua tat, luong can 1
+        # tich tac de dong socket) — khong thi go 49152 se "tra
+        # loi" va test quet-rong rot oan tuy toc do may.
+        for _ in range(20):
+            try:
+                _probe = socket.create_connection(
+                    ("127.0.0.1", 49152), timeout=0.2)
+                _probe.close()
+            except OSError:
+                break
+            time.sleep(0.1)
         _logs_before = len(STATE.logs)
         _t0 = time.monotonic()
         assert find_rppairing_port(scan_deadline=2.0,

@@ -1,5 +1,6 @@
-# SignBoot 12.4.2 — Hướng dẫn
+# SignBoot 12.4.3 — Hướng dẫn
 
+## v12.4.3 xoa 7 file cu sot trong repo + sua test mdns cho dung may CI (08/12)
 ## v12.4.2 them nut Sao chep log trong web (08/12)
 ## v12.4.1 sua loi CI: tu cai cryptography truoc khi selftest (08/12)
 ## v12.4 sửa cổng Pair-Verify không thấy + kẹt màn hình nhập PIN (12:16–12:19, 08/12)
