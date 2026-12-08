@@ -75,9 +75,9 @@ def tlv_decode(data):
 
 # ---------- OPack ----------
 def _len_prefix(n, short_base, long_markers):
-    """Tien to do dai cho string/data: ngan (<32) 1 byte, dai hon thi
-    1 marker + do dai u8/u16/u32/u64 LE."""
-    if n < 32:
+    """Tien to do dai cho string/data: ngan (<=32) 1 byte, dai hon thi
+    1 marker + do dai u8/u16/u32/u64 LE (theo siboot opack.py _len)."""
+    if n <= 32:
         return bytes([short_base + n])
     if n < 256:
         return bytes([long_markers[0], n])
@@ -88,98 +88,76 @@ def _len_prefix(n, short_base, long_markers):
     return bytes([long_markers[3]]) + struct.pack("<Q", n)
 
 
-class _Encoder:
-    """Ma hoa OPack, ghi nho scalar da ma hoa de lan sau gap lai thi
-    gui pointer (back-reference) thay cho gia tri — giong phia giai ma."""
-
-    def __init__(self):
-        self.refs = []
-        self.index = {}
-
-    def _pointer(self, idx):
-        if idx <= 0x20:
-            return bytes([0xA0 + idx])
-        if idx < 256:
-            return b"\xc1" + bytes([idx])
-        if idx < 65536:
-            return b"\xc2" + struct.pack("<H", idx)
-        if idx < 2 ** 32:
-            return b"\xc3" + struct.pack("<I", idx)
-        return b"\xc4" + struct.pack("<Q", idx)
-
-    def _intern(self, key, encoded):
-        if key in self.index:
-            return self._pointer(self.index[key])
-        self.index[key] = len(self.refs)
-        self.refs.append(key)
-        return encoded
-
-    def encode(self, value):
-        if value is None:
-            return b"\x00"
-        if value is True:
-            return b"\x01"
-        if value is False:
-            return b"\x02"
-        if isinstance(value, int):
-            if value < 0:
-                raise CodecError("OPack: khong ma hoa duoc int am %d" % value)
-            if value <= 31:
-                return bytes([0x08 + value])
-            if value <= 0xFF:
-                return self._intern(("int", value), b"\x30" + bytes([value]))
-            if value <= 0xFFFFFFFF:
-                return self._intern(("int", value),
-                                    b"\x32" + struct.pack("<I", value))
-            if value <= 0xFFFFFFFFFFFFFFFF:
-                return self._intern(("int", value),
-                                    b"\x33" + struct.pack("<Q", value))
+def _encode(value, out):
+    """Ma hoa OPack, KHONG back-reference: moi gia tri viet day du
+    moi lan gap (encoder cua siboot khong bao gio intern — chi phia
+    giai ma moi giu bang tham chieu nguoc cho du lieu may gui)."""
+    if value is None:
+        out.append(0x00)
+    elif value is True:
+        out.append(0x01)
+    elif value is False:
+        out.append(0x02)
+    elif isinstance(value, int):
+        if value < 0:
+            raise CodecError("OPack: khong ma hoa duoc int am %d" % value)
+        if value <= 0x27:
+            out.append(0x08 + value)
+        elif value <= 0xFF:
+            out += bytes((0x30, value))
+        elif value <= 0xFFFF:
+            out += b"\x31" + struct.pack("<H", value)
+        elif value <= 0xFFFFFFFF:
+            out += b"\x32" + struct.pack("<I", value)
+        elif value <= 0xFFFFFFFFFFFFFFFF:
+            out += b"\x33" + struct.pack("<Q", value)
+        else:
             raise CodecError("OPack: int qua lon %d" % value)
-        if isinstance(value, float):
-            return self._intern(("float", value),
-                                b"\x36" + struct.pack(">d", value))
-        if isinstance(value, str):
-            data = value.encode("utf-8")
-            return self._intern(("str", value),
-                                _len_prefix(len(data), 0x40,
-                                            (0x61, 0x62, 0x63, 0x64)) + data)
-        if isinstance(value, (bytes, bytearray)):
-            data = bytes(value)
-            return self._intern(("bytes", data),
-                                _len_prefix(len(data), 0x70,
-                                            (0x91, 0x92, 0x93, 0x94)) + data)
-        if isinstance(value, (list, tuple)):
-            if len(value) < 15:
-                out = bytearray([0xD0 + len(value)])
-                for item in value:
-                    out += self.encode(item)
-                return bytes(out)
-            out = bytearray(b"\xdf")
+    elif isinstance(value, float):
+        out += b"\x36" + struct.pack("<d", value)
+    elif isinstance(value, str):
+        data = value.encode("utf-8")
+        out += _len_prefix(len(data), 0x40, (0x61, 0x62, 0x63, 0x64))
+        out += data
+    elif isinstance(value, (bytes, bytearray)):
+        data = bytes(value)
+        out += _len_prefix(len(data), 0x70, (0x91, 0x92, 0x93, 0x94))
+        out += data
+    elif isinstance(value, (list, tuple)):
+        if len(value) < 15:
+            out.append(0xD0 + len(value))
             for item in value:
-                out += self.encode(item)
-            return bytes(out) + b"\x03"
-        if isinstance(value, dict):
-            for k in value:
-                if not isinstance(k, str):
-                    raise CodecError("OPack: key dict phai la str, gap %s"
-                                     % type(k).__name__)
-            if len(value) < 15:
-                out = bytearray([0xE0 + len(value)])
-                for k, v in value.items():
-                    out += self.encode(k)
-                    out += self.encode(v)
-                return bytes(out)
-            out = bytearray(b"\xef")
+                _encode(item, out)
+        else:
+            out.append(0xDF)
+            for item in value:
+                _encode(item, out)
+            out.append(0x03)
+    elif isinstance(value, dict):
+        for k in value:
+            if not isinstance(k, str):
+                raise CodecError("OPack: key dict phai la str, gap %s"
+                                 % type(k).__name__)
+        if len(value) < 15:
+            out.append(0xE0 + len(value))
             for k, v in value.items():
-                out += self.encode(k)
-                out += self.encode(v)
-            return bytes(out) + b"\x03"
+                _encode(k, out)
+                _encode(v, out)
+        else:
+            out.append(0xEF)
+            for k, v in value.items():
+                _encode(k, out)
+                _encode(v, out)
+            out.append(0x03)
+    else:
         raise CodecError("OPack: khong ma hoa duoc kieu %s"
                          % type(value).__name__)
 
 
 def opack_encode(value):
-    return _Encoder().encode(value)
+    out = bytearray()
+    _encode(value, out)
+    return bytes(out)
 
 
 class _Reader:
@@ -231,24 +209,20 @@ def _decode(r):
         return False, False
     if m == 0x03:
         raise CodecError("OPack: gap terminator 0x03 o cho khong co collection")
-    if 0x08 <= m <= 0x27:
+    if 0x08 <= m <= 0x2F:
         return m - 8, False
-    if m == 0x30:
-        return r.byte(), True
-    if m == 0x32:
-        return struct.unpack("<I", r.take(4))[0], True
-    if m == 0x33:
-        return struct.unpack("<Q", r.take(8))[0], True
+    if 0x30 <= m <= 0x33:
+        return int.from_bytes(r.take(1 << (m - 0x30)), "little"), True
     if m == 0x35:
-        return struct.unpack(">f", r.take(4))[0], True
+        return struct.unpack("<f", r.take(4))[0], True
     if m == 0x36:
-        return struct.unpack(">d", r.take(8))[0], True
-    if 0x40 <= m <= 0x5F:
+        return struct.unpack("<d", r.take(8))[0], True
+    if 0x40 <= m <= 0x60:
         return r.take(m - 0x40).decode("utf-8"), True
     if m in (0x61, 0x62, 0x63, 0x64):
         n = {0x61: 1, 0x62: 2, 0x63: 4, 0x64: 8}[m]
         return r.take(int.from_bytes(r.take(n), "little")).decode("utf-8"), True
-    if 0x70 <= m <= 0x8F:
+    if 0x70 <= m <= 0x90:
         return r.take(m - 0x70), True
     if m in (0x91, 0x92, 0x93, 0x94):
         n = {0x91: 1, 0x92: 2, 0x93: 4, 0x94: 8}[m]
@@ -375,7 +349,9 @@ def _self_test():
               3.5, b"", b"\x00\xff"):
         assert opack_decode(opack_encode(x)) == x, repr(x)
     print("PASS: OPack round-trip (dict long, int lon, float, None, bool)")
-    # OPack: back-reference — vector pyatv + encoder tu tao pointer.
+    # OPack: back-reference — chi phia GIAI MA hieu pointer (vector
+    # pyatv + encoder tu tao pointer); encoder KHONG bao gio intern
+    # (nhu siboot): chuoi lap lai viet day du moi lan.
     raw = bytes.fromhex("E3416102416244746573744163A2")
     assert opack_decode(raw) == {"a": False, "b": "test", "c": "test"}
     assert opack_decode(bytes.fromhex("D443666F6F43626172A0A1")) == \
@@ -383,9 +359,29 @@ def _self_test():
     nested = {"model": "iPhone18,2", "name": "iPhone18,2",
               "altIRK": bytes(range(16)), "info": {"model": "iPhone18,2"}}
     assert opack_decode(opack_encode(nested)) == nested
-    # "iPhone18,2" xuat hien 3 lan: lan 2 va 3 phai la pointer 0xA1.
-    assert opack_encode(nested).count(b"\xa1") == 2
-    print("PASS: OPack back-reference (giai vector pyatv + ma hoa lap chuoi)")
+    # "iPhone18,2" xuat hien 3 lan: encoder viet day du ca 3 lan,
+    # khong dung pointer 0xA0-0xC4.
+    assert opack_encode(nested).count(b"iPhone18,2") == 3
+    assert b"\xa1" not in opack_encode(nested)
+    print("PASS: OPack back-reference (giai vector pyatv; encoder "
+          "khong intern)")
+    # OPack: cac lo giai ma da sua theo siboot — int nho toi 39
+    # (0x2F), u16 0x31, float/double little-endian, string/data dai
+    # 32 byte viet inline (0x60/0x90).
+    assert opack_decode(b"\x2f") == 39
+    assert opack_decode(b"\x31\xe8\x03") == 1000
+    assert opack_decode(b"\x30\xff") == 255
+    assert opack_decode(b"\x32\x70\x11\x01\x00") == 70000
+    assert opack_decode(b"\x35" + struct.pack("<f", 1.5)) == 1.5
+    assert opack_decode(b"\x36" + struct.pack("<d", 3.5)) == 3.5
+    assert opack_decode(opack_encode("x" * 32)) == "x" * 32
+    assert opack_encode("x" * 32)[0] == 0x60
+    assert opack_decode(opack_encode(bytes(range(32)))) == bytes(range(32))
+    assert opack_encode(bytes(range(32)))[0] == 0x90
+    assert opack_encode(39) == b"\x2f"
+    assert opack_encode(1000) == b"\x31\xe8\x03"
+    assert opack_encode(3.5) == b"\x36" + struct.pack("<d", 3.5)
+    print("PASS: OPack int 0-39 + u16 0x31 + float LE + inline 32")
     # SipHash-2-4: vector chuan RFC (key 00..0f, msg rong / 1 byte 0x00).
     key = bytes(range(16))
     assert siphash24(key, b"") == 0x726fdb47dd0e0e31, hex(siphash24(key, b""))
@@ -396,7 +392,7 @@ def _self_test():
     assert tag != host_auth_tag(bytes(range(15, -1, -1)),
                                 "ABCDEFGH-1234-5678-90AB-CDEF12345678")
     print("PASS: SipHash-2-4 vector chuan + host_auth_tag (6 byte, dao nguoc)")
-    print("sb_codec self-test: 4/4 passed")
+    print("sb_codec self-test: 5/5 passed")
     return 0
 
 

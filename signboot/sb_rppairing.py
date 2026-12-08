@@ -11,6 +11,8 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,6 +27,7 @@ from .sb_pairsetup import run_pair_setup
 MAGIC = b"RPPairing"
 WIRE = 19
 PAIRING_FILE = os.path.join(home_dir(), "rppairing.json")
+PLIST_FILE = os.path.join(home_dir(), "pairing.plist")
 
 # TLV tags (HAP).
 _T_METHOD = 0
@@ -49,6 +52,99 @@ _VPN_MSG = ("Could not reach the iPhone over LocalDevVPN (%s).\n"
             "     (Settings > Privacy & Security > Local Network)\n"
             "The saved pairing file was KEPT — turn the VPN on and run "
             "again to keep using it.")
+
+# Loi rieng cua route(): Wi-Fi va VPN la 2 loi khac nhau, khong
+# dung chung 1 thong bao VPN chung chung (siboot session.py).
+NO_WIFI = "Not on Wi-Fi. Join Wi-Fi and try again."
+NO_VPN = "LocalDevVPN is not connected. Open it and tap Connect."
+
+
+def _wifi_joined():
+    """en0 co dia chi IPv4 khong (siboot netinfo.wifi_joined).
+    True/False chac chan; None neu khong doc duoc ifconfig."""
+    try:
+        proc = subprocess.run(["ifconfig"], capture_output=True, text=True,
+                              timeout=5)
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    in_en0 = False
+    saw_en0 = False
+    for line in proc.stdout.splitlines():
+        if line and not line[0].isspace():
+            in_en0 = line.startswith("en0:")
+            if in_en0:
+                saw_en0 = True
+            continue
+        if in_en0 and line.strip().startswith("inet "):
+            addr = line.strip().split()[1]
+            if not addr.startswith("169.254."):
+                return True
+    if not saw_en0:
+        return None
+    return False
+
+
+def _udp_echo(host, data, wait, port=None):
+    """UDP echo: datagram toi host:port co tra ve khong (LocalDevVPN
+    tra lai moi goi IPv4 cho 10.7.0.1 — siboot session.py udp_echo).
+    port=None: tu chon cong nhu siboot (49152-65535, tru 62078)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if port is None:
+            for _ in range(8):
+                port = 49152 + int.from_bytes(os.urandom(2), "big") % 16383
+                if port == 62078:
+                    continue
+                try:
+                    sock.bind(("0.0.0.0", port))
+                    break
+                except OSError:
+                    continue
+            else:
+                raise OSError("no free UDP port")
+        sock.connect((host, port))
+        sock.send(data)
+        end = time.monotonic() + wait
+        got = b""
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            sock.settimeout(left)
+            try:
+                got += sock.recv(256)
+            except socket.timeout:
+                return False
+            except ConnectionRefusedError:
+                return False
+            if data in got:
+                return True
+    finally:
+        sock.close()
+
+
+def route(host=RPPAIRING_HOST, wifi_check=None):
+    """None neu Wi-Fi + LocalDevVPN deu co, khong thi NO_WIFI/NO_VPN
+    (siboot session.py route(): en0 truoc, roi UDP echo 10.7.0.1).
+    wifi_check: ham tra True/False/None (chi de test)."""
+    joined = wifi_check() if wifi_check is not None else _wifi_joined()
+    if joined is False:
+        _log("device: not on Wi-Fi (no IPv4 address on en0)")
+        return NO_WIFI
+    # Thu 2 lan: vua ve foreground, lan dau co the di dau mat trong
+    # luc LocalDevVPN quay lai (siboot session.py).
+    for _ in range(2):
+        word = ("signboot %s" % os.urandom(8).hex()).encode()
+        try:
+            if _udp_echo(host, word, 0.6):
+                return None
+            _log("device: nothing came back from %s" % host)
+        except OSError as exc:
+            _log("device: %s: %s" % (host, exc))
+        time.sleep(0.3)
+    return NO_VPN
 
 _STALE_HINTS = ("broken pipe", "connection reset", "reset by peer",
                 "connection aborted", "connection was invalidated",
@@ -88,18 +184,67 @@ def _classify_pair_error(exc):
     return "other"
 
 
-def _load_pairing():
+def _plist_to_pairing(record):
+    """Doi pairing.plist XML chuan (siboot) ve dang dict JSON ma
+    pair_verify/rppairing_lockdown dung. Tra None neu thieu khoa
+    bat buoc."""
+    import base64
+
+    def _b64(value):
+        if isinstance(value, (bytes, bytearray)):
+            return base64.b64encode(bytes(value)).decode()
+        return value if isinstance(value, str) else None
+
     try:
-        data = load_json(PAIRING_FILE)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
-    try:
-        with open(PAIRING_FILE) as handle:
-            return json.load(handle)
+        ident = record["identifier"]
+        seed = record["private_key"]
+        host_pub = record["public_key"]
+        alt_irk = record["alt_irk"]
+        dev_pub = record["peer_public_key"]
     except Exception:
         return None
+    if isinstance(ident, (bytes, bytearray)):
+        ident = bytes(ident).decode(errors="replace")
+    return {
+        "identifier": ident,
+        "device_identifier": record.get("peer_identifier", ""),
+        "device_ed_public_b64": _b64(dev_pub),
+        "device_alt_irk_b64": _b64(record.get("peer_alt_irk")),
+        "ed_private_seed_b64": _b64(seed),
+        "ed_public_b64": _b64(host_pub),
+        "alt_irk_b64": _b64(alt_irk),
+        "peer_name": record.get("peer_name", ""),
+        "peer_model": record.get("peer_model", ""),
+        "peer_udid": record.get("peer_udid", ""),
+        "psk_b64": None,
+        "shared_secret_b64": None}
+
+
+def _load_pairing():
+    """Doc pairing.plist truoc (dang chuan tu v12.2), roi JSON
+    rppairing.json cu. JSON chi de lap cac truong plist khong co
+    (psk/shared_secret neu tung duoc luu)."""
+    import plistlib
+    pairing = None
+    try:
+        with open(PLIST_FILE, "rb") as handle:
+            pairing = _plist_to_pairing(plistlib.load(handle))
+    except Exception:
+        pairing = None
+    for loader in (lambda: load_json(PAIRING_FILE),
+                   lambda: json.load(open(PAIRING_FILE))):
+        try:
+            data = loader()
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            if pairing is None:
+                return data
+            for key in ("psk_b64", "shared_secret_b64"):
+                if data.get(key):
+                    pairing[key] = data[key]
+            return pairing
+    return pairing
 
 
 def _save_pairing(pairing):
@@ -120,28 +265,35 @@ def _save_pairing(pairing):
 
 
 def backup_stale_pairing_file():
-    """Copy rppairing.json to rppairing.json.bak.<YYYYMMDD-HHMMSS> (0600)
-    and delete the original. Returns the backup path or None."""
-    if not os.path.exists(PAIRING_FILE):
-        return None
-    bak = "%s.bak.%s" % (PAIRING_FILE, time.strftime("%Y%m%d-%H%M%S"))
-    try:
-        shutil.copyfile(PAIRING_FILE, bak)
-        os.chmod(bak, 0o600)
-    except Exception as exc:
-        _log("Could not back up the stale pairing file (%s)" % exc)
-        bak = None
-    try:
-        os.remove(PAIRING_FILE)
-    except Exception as exc:
-        _log("Could not delete the stale pairing file (%s)" % exc)
-        return bak
+    """Copy rppairing.json + pairing.plist to *.bak.<YYYYMMDD-HHMMSS>
+    (0600) and delete the originals. Returns the JSON backup path
+    (or the plist one if only that exists), or None."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bak = None
+    for path in (PAIRING_FILE, PLIST_FILE):
+        if not os.path.exists(path):
+            continue
+        this_bak = "%s.bak.%s" % (path, stamp)
+        try:
+            shutil.copyfile(path, this_bak)
+            os.chmod(this_bak, 0o600)
+        except Exception as exc:
+            _log("Could not back up the stale pairing file (%s)" % exc)
+            this_bak = None
+        try:
+            os.remove(path)
+        except Exception as exc:
+            _log("Could not delete the stale pairing file (%s)" % exc)
+        if bak is None:
+            bak = this_bak
     return bak
 
 
-def _knock(port):
+def _knock(port, answer=0.3):
     """TCP connect + send a real handshake frame. Returns "answered"
-    (first 9 reply bytes are RPPairing), "closed" or "silent"."""
+    (first 9 reply bytes are RPPairing), "closed" or "silent".
+    answer: thoi gian doi reply — 5s cho cong da biet, 0.3s cho
+    quet (siboot session.py knock)."""
     try:
         sock = socket.create_connection((RPPAIRING_HOST, port), timeout=3)
     except (ConnectionRefusedError, ConnectionResetError):
@@ -155,9 +307,9 @@ def _knock(port):
                     "hostOptions": {"attemptPairVerify": True},
                     "wireProtocolVersion": WIRE}}}}}}},
              "originatedBy": "host", "sequenceNumber": 0},
-            separators=(",", ":")).encode()
+            sort_keys=True, separators=(",", ":")).encode()
         sock.sendall(MAGIC + struct.pack(">H", len(body)) + body)
-        sock.settimeout(2)
+        sock.settimeout(answer)
         head = b""
         while len(head) < 9:
             chunk = sock.recv(9 - len(head))
@@ -196,10 +348,10 @@ def _remember_port(port):
 def find_rppairing_port():
     """Find the RPPairing port on 10.7.0.1: saved port, then 49152,
     then a parallel scan of 49153-65535 (32 threads, at most 90s,
-    skipping 62078). Returns the port or None."""
+    0.3s per knock, skipping 62078). Returns the port or None."""
     first = [p for p in (_saved_port(), RPPAIRING_PORT) if p]
     for port in first:
-        result = _knock(port)
+        result = _knock(port, 5)
         if result == "answered":
             return port
         if result == "silent":
@@ -227,15 +379,17 @@ class RPPairingSocket:
     carries originatedBy="host" and one shared sequenceNumber that is
     incremented after EVERY send."""
 
-    def __init__(self, timeout=15, port=None):
+    def __init__(self, timeout=30, port=None):
         self.port = port if port is not None else find_rppairing_port()
         if not self.port:
             raise SignBootError(
-                "no RPPairing port found on %s (tried 49152-49156). "
+                "no RPPairing port found on %s (tried 49152-65535). "
                 "Make sure LocalDevVPN is Connected and Developer Mode "
                 "is on." % RPPAIRING_HOST)
         self.sock = socket.create_connection((RPPAIRING_HOST, self.port),
                                              timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.settimeout(30)
         self.seq = 0
         self.enc_seq = 0
         self.client_cipher_key = None
@@ -245,7 +399,8 @@ class RPPairingSocket:
         envelope = dict(obj)
         envelope["originatedBy"] = "host"
         envelope["sequenceNumber"] = self.seq
-        data = json.dumps(envelope).encode()
+        data = json.dumps(envelope, sort_keys=True,
+                          separators=(",", ":")).encode()
         try:
             self.sock.sendall(MAGIC + struct.pack(">H", len(data)) + data)
         except OSError as exc:
@@ -341,7 +496,8 @@ class RPPairingSocket:
     def send_encrypted(self, obj):
         if self.client_cipher_key is None:
             raise SignBootError("cannot send encrypted before Pair-Verify")
-        data = json.dumps(obj).encode()
+        data = json.dumps(obj, sort_keys=True,
+                          separators=(",", ":")).encode()
         nonce = struct.pack("<Q", self.enc_seq) + b"\x00\x00\x00\x00"
         ct = chacha_encrypt(self.client_cipher_key, nonce, data)
         self._send_json({"message": {"streamEncrypted": {"_0": b64e(ct)}}})
@@ -369,9 +525,15 @@ class RPPairingSocket:
             pass
 
 
-def _derive_main_ciphers(enc_key):
-    client_key = hkdf_sha512(None, enc_key, "ClientEncrypt-main", 32)
-    server_key = hkdf_sha512(None, enc_key, "ServerEncrypt-main", 32)
+def _derive_main_ciphers(shared_secret):
+    """Main cipher keys for the encrypted RPPairing channel: HKDF-SHA512
+    over the X25519 shared secret itself (NOT the Pair-Verify-Encrypt
+    key), salt 64 zero bytes. Siboot rppairing.py _verify does exactly
+    this; deriving from enc_key makes createListener undecryptable."""
+    client_key = hkdf_sha512(b"\0" * 64, shared_secret,
+                             "ClientEncrypt-main", 32)
+    server_key = hkdf_sha512(b"\0" * 64, shared_secret,
+                             "ServerEncrypt-main", 32)
     return client_key, server_key
 
 
@@ -381,32 +543,47 @@ def pair_verify(sock, pairing):
     ident = pairing["identifier"]
     seed = b64d(pairing["ed_private_seed_b64"])
     x_priv, x_pub = x25519_keypair()
-    tlv = tlv_encode([(_T_METHOD, b"\x00"), (_T_STATE, b"\x01"),
-                      (_T_PUBLIC_KEY, x_pub)])
+    # M1: chi State + PublicKey (siboot rppairing.py — khong co METHOD).
+    tlv = tlv_encode([(_T_STATE, b"\x01"), (_T_PUBLIC_KEY, x_pub)])
     sock.send_pairing_data(tlv, new_session=True)
     tlv2 = sock._recv_pairing_data()
     if _T_ERROR in tlv2:
         raise SignBootError("Pair-Verify M2 error: %s" % tlv2[_T_ERROR])
+    dev_x_pub = tlv2.get(_T_PUBLIC_KEY)
+    if not dev_x_pub or len(dev_x_pub) != 32:
+        raise SignBootError("Pair-Verify M2 without a 32-byte key")
     if tlv2.get(_T_STATE) != b"\x02":
-        raise SignBootError("Pair-Verify M2: expected State=0x02, got %s"
-                            % tlv2.get(_T_STATE))
-    dev_x_pub = tlv2[_T_PUBLIC_KEY]
+        _log("Pair-Verify M2: WARNING State was not 0x02 (%s) — "
+             "continuing" % tlv2.get(_T_STATE))
     shared_secret = x25519_derive(x_priv, dev_x_pub)
     enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared_secret,
                           "Pair-Verify-Encrypt-Info", 32)
-    plain2 = chacha_decrypt(enc_key, _nonce("PV-Msg02"),
-                            tlv2[_T_ENCRYPTED_DATA])
-    tlv2d = _tlv_dict(plain2)
-    dev_ident = tlv2d.get(_T_IDENTIFIER, b"").decode(errors="replace")
-    dev_sig = tlv2d.get(_T_SIGNATURE)
-    dev_ed_pub = b64d(pairing.get("device_ed_public_b64") or "")
-    if dev_sig and dev_ed_pub:
-        material = dev_x_pub + dev_ident.encode() + x_pub
-        if ed25519_verify(dev_ed_pub, material, dev_sig):
-            _log("Pair-Verify M2: device signature OK (%s)" % dev_ident)
-        else:
-            _log("Pair-Verify M2: WARNING device signature mismatch — "
-                 "continuing (M4/createListener is the real test)")
+    # EncryptedData cua M2: siboot bo qua hoan toan — chi dung de
+    # kiem tra chu ky neu giai ma duoc; thieu hoac hong thi chi
+    # canh bao, khong dung (M4/createListener moi la bai test that).
+    dev_ident = ""
+    enc = tlv2.get(_T_ENCRYPTED_DATA)
+    if enc is None:
+        _log("Pair-Verify M2: WARNING no EncryptedData — skipping "
+             "device signature check")
+    else:
+        try:
+            tlv2d = _tlv_dict(chacha_decrypt(enc_key, _nonce("PV-Msg02"),
+                                             enc))
+        except Exception as exc:
+            _log("Pair-Verify M2: WARNING EncryptedData decrypt failed "
+                 "(%s) — continuing" % exc)
+            tlv2d = {}
+        dev_ident = tlv2d.get(_T_IDENTIFIER, b"").decode(errors="replace")
+        dev_sig = tlv2d.get(_T_SIGNATURE)
+        dev_ed_pub = b64d(pairing.get("device_ed_public_b64") or "")
+        if dev_sig and dev_ed_pub:
+            material = dev_x_pub + dev_ident.encode() + x_pub
+            if ed25519_verify(dev_ed_pub, material, dev_sig):
+                _log("Pair-Verify M2: device signature OK (%s)" % dev_ident)
+            else:
+                _log("Pair-Verify M2: WARNING device signature mismatch — "
+                     "continuing (M4/createListener is the real test)")
     _log("Pair-Verify M2 done — device: %s" % (dev_ident or "?"))
     material = x_pub + ident.encode() + dev_x_pub
     sig = ed25519_sign(seed, material)
@@ -426,23 +603,33 @@ def pair_verify(sock, pairing):
     return shared_secret
 
 
-def _find_port(obj):
-    if isinstance(obj, dict):
-        for key in ("port", "listenerPort", "servicePort", "tunnelPort",
-                    "localPort"):
-            value = obj.get(key)
-            if isinstance(value, int) and value > 0:
-                return value
-        for value in obj.values():
-            port = _find_port(value)
-            if port:
-                return port
-    elif isinstance(obj, list):
-        for value in obj:
-            port = _find_port(value)
-            if port:
-                return port
-    return None
+def _create_listener_port(resp):
+    """Cong tunnel tu response._1.createListener.port — dung duong
+    dan nay, khong lay key "port" dau tien gap o dau (siboot
+    rppairing.py create_tcp_listener). Tra None neu khong co."""
+    node = resp
+    for key in ("response", "_1", "createListener", "port"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    try:
+        port = int(node)
+    except (TypeError, ValueError):
+        return None
+    return port if 0 < port < 65536 else None
+
+
+def _peer_udid(reply):
+    """UDID cua may tu handshake reply:
+    response._1.handshake._0.peerDeviceInfo.udid (siboot rppairing.py
+    Control.peer_info — record.peer.udid). Tra "" neu khong co."""
+    node = reply
+    for key in ("response", "_1", "handshake", "_0", "peerDeviceInfo",
+                "udid"):
+        if not isinstance(node, dict):
+            return ""
+        node = node.get(key)
+    return node if isinstance(node, str) else ""
 
 
 class _TLSStreamAdapter:
@@ -493,6 +680,12 @@ def _lockdown_once(pairing):
     from .sb_rsd import RSDSession
     from .sb_tlspsk import tls_psk_connect
 
+    # Kiem tra duong truoc khi go cong (siboot session.py route()):
+    # Wi-Fi (en0) truoc, roi UDP echo toi 10.7.0.1 (LocalDevVPN).
+    # Loi Wi-Fi va loi VPN khac nhau, khong dung chung 1 thong bao.
+    problem = route()
+    if problem is not None:
+        raise SignBootError(problem)
     try:
         sock = RPPairingSocket()
     except Exception as exc:
@@ -503,6 +696,7 @@ def _lockdown_once(pairing):
             raise _StalePairing(str(exc))
         raise
     handed_off = False
+    peer_udid = ""
     try:
         try:
             sock.send_plain({"request": {"_0": {"handshake": {"_0": {
@@ -518,6 +712,7 @@ def _lockdown_once(pairing):
         try:
             reply = sock.recv_plain()
             _log("Handshake reply: %s" % str(reply)[:200])
+            peer_udid = _peer_udid(reply)
         except SignBootError as exc:
             _log("Handshake reply unreadable (%s) — trying Pair-Verify "
                  "anyway" % exc)
@@ -530,9 +725,7 @@ def _lockdown_once(pairing):
             if kind == "vpn":
                 raise SignBootError(_VPN_MSG % exc)
             raise
-        enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared_secret,
-                              "Pair-Verify-Encrypt-Info", 32)
-        client_key, server_key = _derive_main_ciphers(enc_key)
+        client_key, server_key = _derive_main_ciphers(shared_secret)
         sock.client_cipher_key = client_key
         sock.server_cipher_key = server_key
         sock.send_encrypted({"request": {"_0": {"createListener": {
@@ -540,12 +733,13 @@ def _lockdown_once(pairing):
             "transportProtocolType": "tcp"}}}})
         resp = sock.recv_encrypted()
         _log("createListener reply: %s" % str(resp)[:300])
-        port = _find_port(resp)
+        port = _create_listener_port(resp)
         if not port:
             raise SignBootError("createListener returned no port: %s"
                                 % str(resp)[:300])
         tun_sock = socket.create_connection((RPPAIRING_HOST, port),
                                             timeout=15)
+        tun_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             tls = tls_psk_connect(tun_sock, shared_secret)
             stream = _TLSStreamAdapter(tls)
@@ -562,10 +756,14 @@ def _lockdown_once(pairing):
                                     % json.dumps(info)[:300])
             mtu = int((info.get("clientParameters") or {}).get("mtu")
                       or 1280)
+            # MSS tu MTU cua tunnel (siboot tcp.py Stack: MTU toi da
+            # 8192-60), khong phai luc nao cung 1220.
+            mss = max(536, min(max(mtu, 1280), 8192) - 60)
             tunnel = CDTunnel(
                 stream,
                 socket.inet_ntop(socket.AF_INET6, client_ip),
-                socket.inet_ntop(socket.AF_INET6, server_ip))
+                socket.inet_ntop(socket.AF_INET6, server_ip),
+                mss=mss)
         except Exception:
             try:
                 tun_sock.close()
@@ -575,7 +773,7 @@ def _lockdown_once(pairing):
         handed_off = True
         tunnel_info = {"tunnel": tunnel, "rsd_port": rsd_port,
                        "client_ip": client_ip, "server_ip": server_ip,
-                       "mtu": mtu}
+                       "mtu": mtu, "peer_udid": peer_udid}
         tunnel_info["control"] = sock
         tunnel_info["tls_sock"] = tun_sock
         return RSDSession.from_tunnel(tunnel_info)
@@ -587,15 +785,22 @@ def _lockdown_once(pairing):
                 pass
 
 
-def rppairing_lockdown():
+def rppairing_lockdown(pairing_server=None):
     """Open an RSD session over RPPairing. Pair-Setup first if there is
     no saved device pairing; on a stale pairing, back it up, delete it
     and re-run Pair-Setup (at most 3 recoveries). VPN errors keep the
-    file and raise with a checklist."""
+    file and raise with a checklist. pairing_server: an already
+    started _PairSetupServer (advertising since tool start) to wait
+    for instead of starting a second one."""
     pairing = _load_pairing()
     if not pairing or not pairing.get("device_ed_public_b64"):
-        _log("No saved device pairing — running Pair-Setup first")
-        pairing = run_pair_setup(STATE)
+        if pairing_server is not None and not pairing_server.expired():
+            _log("No saved device pairing — waiting for the Pair-Setup "
+                 "server started at launch")
+            pairing = pairing_server.wait()
+        else:
+            _log("No saved device pairing — running Pair-Setup first")
+            pairing = run_pair_setup(STATE)
     recoveries = 0
     while True:
         try:
@@ -676,34 +881,126 @@ def _self_test():
     finally:
         one.close()
         two.close()
-    # TLV M1 bytes: Method=0 State=1 PublicKey(32B).
+    # TLV M1 bytes: State=1 PublicKey(32B) — khong co METHOD
+    # (siboot rppairing.py _verify).
     x_pub = bytes(range(32))
-    m1 = tlv_encode([(_T_METHOD, b"\x00"), (_T_STATE, b"\x01"),
-                     (_T_PUBLIC_KEY, x_pub)])
-    assert m1[:6] == b"\x00\x01\x00\x06\x01\x01"
-    assert m1[6:8] == b"\x03\x20" and m1[8:] == x_pub
-    assert _tlv_dict(m1) == {_T_METHOD: b"\x00", _T_STATE: b"\x01",
-                              _T_PUBLIC_KEY: x_pub}
+    m1 = tlv_encode([(_T_STATE, b"\x01"), (_T_PUBLIC_KEY, x_pub)])
+    assert m1[:5] == b"\x06\x01\x01\x03\x20" and m1[5:] == x_pub
+    assert _tlv_dict(m1) == {_T_STATE: b"\x01", _T_PUBLIC_KEY: x_pub}
     # Long values split into 255-byte chunks and reassemble.
     big = bytes(600)
     enc = tlv_encode([(_T_PUBLIC_KEY, big)])
     assert enc[:2] == b"\x03\xff" and len(enc) == 2 + 255 + 2 + 255 + 2 + 90
     assert _tlv_dict(enc)[_T_PUBLIC_KEY] == big
-    # createListener port discovery across reply shapes.
-    assert _find_port({"response": {"_0": {"createListener": {"_0": {
-        "port": 51234}}}}}) == 51234
-    assert _find_port({"listenerPort": 50001}) == 50001
-    assert _find_port([{"a": 1}, {"port": 49999}]) == 49999
-    assert _find_port({"nothing": "here"}) is None
+    # createListener port: chi duong dan chinh xac
+    # response._1.createListener.port (siboot rppairing.py).
+    assert _create_listener_port(
+        {"response": {"_1": {"createListener": {"port": 51234}}}}) == 51234
+    assert _create_listener_port(
+        {"response": {"_1": {"createListener": {"port": 0}}}}) is None
+    assert _create_listener_port(
+        {"response": {"_1": {"createListener": {}}}}) is None
+    # "port" o cho khac (dang cu _0, listenerPort, list) khong duoc lay.
+    assert _create_listener_port(
+        {"response": {"_0": {"createListener": {"_0": {"port": 51234}}}}}) \
+        is None
+    assert _create_listener_port({"listenerPort": 50001}) is None
+    assert _create_listener_port([{"a": 1}, {"port": 49999}]) is None
+    # UDID cua may tu handshake reply (peerDeviceInfo.udid).
+    assert _peer_udid(
+        {"response": {"_1": {"handshake": {"_0": {"peerDeviceInfo": {
+            "udid": "DEV-UDID-1"}}}}}}) == "DEV-UDID-1"
+    assert _peer_udid({"response": {"_1": {}}}) == ""
+    assert _peer_udid({}) == ""
     # Error classification.
     assert _classify_pair_error(SignBootError("Broken pipe")) == "stale"
     assert _classify_pair_error(
         SignBootError("Connection refused")) == "vpn"
     assert _classify_pair_error(SignBootError("weird thing")) == "other"
-    # Main-cipher derivation is deterministic and 32 bytes each.
-    enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", bytes(32),
-                          "Pair-Verify-Encrypt-Info", 32)
-    client_key, server_key = _derive_main_ciphers(enc_key)
+    # Main-cipher derivation is deterministic and 32 bytes each, and
+    # uses the shared secret (not the Pair-Verify-Encrypt key).
+    secret = bytes(range(32))
+    client_key, server_key = _derive_main_ciphers(secret)
     assert len(client_key) == 32 and len(server_key) == 32
     assert client_key != server_key
-    assert _derive_main_ciphers(enc_key) == (client_key, server_key)
+    assert _derive_main_ciphers(secret) == (client_key, server_key)
+    enc_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", secret,
+                          "Pair-Verify-Encrypt-Info", 32)
+    assert _derive_main_ciphers(enc_key) != (client_key, server_key)
+    # route(): Wi-Fi va VPN la 2 loi khac nhau (siboot session.py).
+    # 192.0.2.1 (TEST-NET-1): khong co ai echo — dung 127.0.0.1 se
+    # tu echo lai chinh minh (cong gui == cong nhan) nen khong test
+    # duoc NO_VPN.
+    assert route(wifi_check=lambda: False) == NO_WIFI
+    assert route(host="192.0.2.1", wifi_check=lambda: True) == NO_VPN
+    # UDP echo: server tra lai dung du lieu -> True; cong dong -> False.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.settimeout(2)
+    echo_port = srv.getsockname()[1]
+
+    def _echo_once():
+        try:
+            data, addr = srv.recvfrom(256)
+            # connect()+send() (khong dung sendto: sandbox o day chan
+            # sendto chua connect, giong siboot udp_echo dung connect).
+            srv.connect(addr)
+            srv.send(data)
+        except OSError:
+            pass
+    threading.Thread(target=_echo_once, daemon=True).start()
+    assert _udp_echo("127.0.0.1", b"ping", 1.0, port=echo_port) is True
+    srv.close()
+    assert _udp_echo("192.0.2.1", b"ping", 0.2) is False
+    # _load_pairing: doc duoc pairing.plist XML (uu tien) va JSON cu;
+    # plist thang, JSON chi lap psk neu co.
+    import base64
+    import plistlib
+    import tempfile
+    record = {"identifier": "test-host",
+              "public_key": b"H" * 32, "private_key": b"S" * 32,
+              "alt_irk": b"A" * 16, "peer_identifier": "dev-1",
+              "peer_public_key": b"D" * 32, "peer_alt_irk": b"I" * 16,
+              "peer_name": "iPhone", "peer_model": "iPhone17,2",
+              "peer_udid": "00008030-00123456789ABC"}
+    got = _plist_to_pairing(record)
+    assert got["identifier"] == "test-host"
+    assert got["ed_private_seed_b64"] == base64.b64encode(b"S" * 32).decode()
+    assert got["device_ed_public_b64"] == base64.b64encode(b"D" * 32).decode()
+    assert got["device_identifier"] == "dev-1"
+    assert got["peer_udid"] == "00008030-00123456789ABC"
+    assert _plist_to_pairing({"identifier": "x"}) is None
+    tmp = tempfile.mkdtemp()
+    global PAIRING_FILE, PLIST_FILE
+    old_pair, old_plist = PAIRING_FILE, PLIST_FILE
+    try:
+        PAIRING_FILE = os.path.join(tmp, "rppairing.json")
+        PLIST_FILE = os.path.join(tmp, "pairing.plist")
+        assert _load_pairing() is None
+        with open(PLIST_FILE, "wb") as f:
+            f.write(plistlib.dumps(record, fmt=plistlib.FMT_XML))
+        got = _load_pairing()
+        assert got and got["identifier"] == "test-host"
+        assert got["ed_public_b64"] == base64.b64encode(b"H" * 32).decode()
+        # JSON cu van doc duoc khi khong co plist; plist thang JSON.
+        os.remove(PLIST_FILE)
+        save_json(PAIRING_FILE, {"identifier": "old-json",
+                                 "device_ed_public_b64": "AAAA"})
+        got = _load_pairing()
+        assert got["identifier"] == "old-json"
+        with open(PLIST_FILE, "wb") as f:
+            f.write(plistlib.dumps(record, fmt=plistlib.FMT_XML))
+        save_json(PAIRING_FILE, {"identifier": "stale-json",
+                                 "psk_b64": "cHNl"})
+        got = _load_pairing()
+        assert got["identifier"] == "test-host"  # plist thang
+        assert got["psk_b64"] == "cHNl"  # JSON chi lap psk
+        # backup ca 2 file.
+        assert backup_stale_pairing_file() is not None
+        assert not os.path.exists(PAIRING_FILE)
+        assert not os.path.exists(PLIST_FILE)
+    finally:
+        PAIRING_FILE, PLIST_FILE = old_pair, old_plist
+    print("sb_rppairing self-test: M1/M2 + route + createListener + "
+          "pairing.plist OK")
+    return 0

@@ -90,7 +90,9 @@ def build_client_hello(client_random):
     """Build a ClientHello handshake message (type + 3-byte len + body).
 
     TLS 1.2, 32-byte random, session-id length 0, cipher suites
-    [0x00AF, 0x008C], compression methods [null] only, no extensions.
+    [0x00AF, 0x008C], compression methods [null] only, no extensions
+    at all — not even a 2-byte zero extensions-length field
+    (siboot tls_psk.py hello).
     """
     if len(client_random) != 32:
         raise SignBootError("ClientHello: client_random must be 32 bytes")
@@ -100,7 +102,6 @@ def build_client_hello(client_random):
     body += b"\x00"  # session id length 0
     body += struct.pack(">H", 4) + struct.pack(">HH", 0x00AF, 0x008C)
     body += b"\x01\x00"  # compression: null only
-    body += struct.pack(">H", 0)  # extensions length 0
     return _hs_msg(_HS_CLIENT_HELLO, bytes(body))
 
 
@@ -285,6 +286,11 @@ class TLSRecordLayer:
         if length > MAX_RECORD_LEN:
             raise SignBootError(
                 "record layer: record length %d exceeds limit" % length)
+        # ChangeCipherSpec is never encrypted, even after the peer's
+        # Finished — read it raw so a stray extra CCS cannot break
+        # the handshake (siboot tls_psk.py skips CCS records).
+        if rtype == _RT_CHANGE_CIPHER_SPEC:
+            return rtype, self._recv_exact(length)
         return rtype, self._decrypt_record(rtype, self._recv_exact(length))
 
     # -- handshake helpers --------------------------------------------------
@@ -306,6 +312,8 @@ class TLSRecordLayer:
             if rtype == _RT_ALERT:
                 raise SignBootError(
                     "handshake: server sent alert %s" % payload.hex())
+            if rtype == _RT_CHANGE_CIPHER_SPEC:
+                continue  # CCS thua / CCS cua server: bo qua
             if rtype != _RT_HANDSHAKE:
                 raise SignBootError(
                     "handshake: expected handshake record, got type %d"
@@ -428,21 +436,18 @@ def tls_psk_connect(sock, psk, identity=b""):
     transcript += fin_msg
     layer._send_all(layer._encrypt_record(_RT_HANDSHAKE, fin_msg))
 
-    # 6. Server ChangeCipherSpec.
-    rtype, payload = layer._read_record()
-    if rtype != _RT_CHANGE_CIPHER_SPEC or payload != b"\x01":
-        raise SignBootError(
-            "handshake: expected server ChangeCipherSpec, got record "
-            "type %d payload %s" % (rtype, payload.hex()))
+    # 6. Server ChangeCipherSpec (co the co them CCS thua) roi Finished;
+    # moi handshake message khac sau CCS deu bi bo qua (siboot
+    # tls_psk.py: skip CCS + skip non-Finished). _recv_encrypted bat
+    # truoc vong lap; CCS van doc tho nho _read_record.
     layer._recv_encrypted = True
-
-    # 7. Server Finished -- verify against the transcript so far
-    #    (which includes our Finished).
     while True:
         mtype, body = layer.read_handshake_msg()
         if mtype == _HS_FINISHED:
             break
         # Any other post-CCS handshake message: skip, keep waiting.
+    # 7. Server Finished -- verify against the transcript so far
+    #    (which includes our Finished).
     expect = _finished_verify_data(keys["master_secret"], bytes(transcript),
                                    b"server finished", keys["prf_hash"])
     if not hmac.compare_digest(expect, body):
@@ -458,14 +463,15 @@ def _self_test():
     ok = []
 
     # ClientHello layout: type 1, TLS 1.2, 32B random, sid len 0,
-    # 2 suites, compression null, extensions length 0.
+    # 2 suites, compression null, NO extensions at all (siboot hello:
+    # khong co ca field extensions-length 2 byte).
     rnd = bytes(range(32))
     msg = build_client_hello(rnd)
-    assert len(msg) == 49 and msg[0] == _HS_CLIENT_HELLO, msg.hex()
+    assert len(msg) == 47 and msg[0] == _HS_CLIENT_HELLO, msg.hex()
     assert msg[4:6] == TLS_VERSION and msg[6:38] == rnd
     assert msg[38] == 0 and msg[39:41] == struct.pack(">H", 4)
     assert msg[41:45] == struct.pack(">HH", 0x00AF, 0x008C)
-    assert msg[45:47] == b"\x01\x00" and msg[47:49] == b"\x00\x00"
+    assert msg[45:47] == b"\x01\x00"
     ok.append("ClientHello: 2 suites 0xAF+0x8C, no extensions")
 
     # ServerHello parse: both suites accepted, bad version / suite /
@@ -543,6 +549,27 @@ def _self_test():
         a.close()
         b.close()
     ok.append("plaintext record version 0x0301 tolerated")
+
+    # CCS thua sau Finished bi bo qua: peer gui CCS (tho, ke ca khi
+    # da bat _recv_encrypted) + 1 Finished ma hoa — read_handshake_msg
+    # phai tra ve Finished, khong chet o CCS.
+    a, b = _socket.socketpair()
+    try:
+        la, lb = TLSRecordLayer(a), TLSRecordLayer(b)
+        la._install_keys(b"C" * 48, b"K" * 32, b"S" * 48, b"J" * 32)
+        lb._install_keys(b"S" * 48, b"J" * 32, b"C" * 48, b"K" * 32)
+        la._send_encrypted = la._recv_encrypted = True
+        lb._send_encrypted = lb._recv_encrypted = True
+        lb._send_all(bytes([_RT_CHANGE_CIPHER_SPEC]) + TLS_VERSION
+                     + struct.pack(">H", 1) + b"\x01")
+        lb._send_all(lb._encrypt_record(
+            _RT_HANDSHAKE, _hs_msg(_HS_FINISHED, b"F" * 12)))
+        mtype, body = la.read_handshake_msg()
+        assert (mtype, body) == (_HS_FINISHED, b"F" * 12), (mtype, body)
+    finally:
+        a.close()
+        b.close()
+    ok.append("post-CCS handshake: stray CCS skipped, Finished read")
 
     for line in ok:
         print("PASS:", line)

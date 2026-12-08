@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh — SignBoot 12.1.0
+# install.sh — SignBoot 12.2.0
 # Cai dat tren iPhone (a-Shell / a-Shell mini, iOS 27+):
 #   curl -fsSL https://raw.githubusercontent.com/aenkahonguyen-bot/SignBoot/main/install.sh | sh
 # Lam gi:
@@ -33,7 +33,7 @@ else
   DEST="$HOME/.signboot"
 fi
 
-echo "SignBoot 12.1.0 — cai dat (chi tai code Python cua SignDev)"
+echo "SignBoot 12.2.0 — cai dat (chi tai code Python cua SignDev)"
 echo "Thu muc cai dat: $DEST"
 mkdir -p "$DEST/signboot"
 
@@ -58,7 +58,7 @@ dl "signboot.py" "$DEST/signboot.py"
 for f in __init__.py sb_common.py sb_codec.py sb_crypto.py sb_srp.py \
          sb_mdns.py sb_pairsetup.py sb_rppairing.py sb_tlspsk.py \
          sb_cdtunnel.py sb_rsd.py sb_anisette.py sb_gsa.py sb_portal.py \
-         sb_signer.py sb_installer.py sb_webui.py; do
+         sb_cert.py sb_signer.py sb_installer.py sb_webui.py; do
   echo "-> Dang tai signboot/$f ..."
   dl "signboot/$f" "$DEST/signboot/$f"
 done

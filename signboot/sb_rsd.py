@@ -18,7 +18,8 @@ Flow (public protocol, as used by libimobiledevice / go-ios):
      a host certificate is needed any more.
 
 HTTP/2 here is minimal and uses NO HPACK: every HEADERS frame is
-empty. XPC values are little-endian tags with 8-byte-aligned entries.
+empty. XPC values are little-endian tags with 4-byte-aligned entries
+(siboot xpc.py: only bytes/str/dict-keys pad, to 4 bytes).
 """
 
 import datetime
@@ -70,15 +71,17 @@ class _U64(int):
 
 
 # ------------------------------------------------------------------- XPC
-def _pad8(buf, base):
-    """Pad buf with zeros until (len(buf) - base) is a multiple of 8."""
-    while (len(buf) - base) % 8:
+def _pad4(buf):
+    """Pad buf with zeros until len(buf) is a multiple of 4
+    (siboot xpc.py _pad: pads the whole buffer, not per-value)."""
+    while len(buf) % 4:
         buf += b"\x00"
 
 
 def _xpc_encode(v, out):
-    """Append one 8-byte-aligned XPC value to bytearray `out`."""
-    start = len(out)
+    """Append one XPC value to bytearray `out`. Only bytes/str
+    values and dict keys pad (to 4 bytes); fixed-size values get
+    no pad after them (siboot xpc.py)."""
     if v is None:
         out += struct.pack("<I", _T_NULL)
     elif isinstance(v, bool):
@@ -95,10 +98,12 @@ def _xpc_encode(v, out):
         out += struct.pack("<I", _T_DATE) + struct.pack("<Q", int(v.timestamp()))
     elif isinstance(v, (bytes, bytearray)):
         out += struct.pack("<I", _T_DATA) + struct.pack("<I", len(v)) + bytes(v)
+        _pad4(out)
     elif isinstance(v, str):
         raw = v.encode("utf-8")
         out += struct.pack("<I", _T_STR) + struct.pack("<I", len(raw) + 1) \
             + raw + b"\x00"
+        _pad4(out)
     elif isinstance(v, uuid.UUID):
         out += struct.pack("<I", _T_UUID) + v.bytes
     elif isinstance(v, (list, tuple)):
@@ -109,14 +114,12 @@ def _xpc_encode(v, out):
     elif isinstance(v, dict):
         body = bytearray(struct.pack("<I", len(v)))
         for k, item in v.items():
-            key_start = len(body)
             body += str(k).encode("utf-8") + b"\x00"
-            _pad8(body, key_start)
+            _pad4(body)
             _xpc_encode(item, body)
         out += struct.pack("<I", _T_DICT) + struct.pack("<I", len(body)) + body
     else:
         raise RSDError("cannot encode XPC value: %r" % (v,))
-    _pad8(out, start)
 
 
 def _xpc_encode_payload(v):
@@ -142,70 +145,53 @@ class _XPCReader:
     def u64(self):
         return struct.unpack("<Q", self.take(8))[0]
 
-    def _skip_pad(self, start):
-        target = start + ((self.at - start + 7) // 8) * 8
-        if target > len(self.data):
+    def pad(self):
+        """Align to the next 4-byte boundary (siboot xpc.py).
+        Only called after bytes/str data and dict keys."""
+        self.at = (self.at + 3) & ~3
+        if self.at > len(self.data):
             raise RSDError("XPC data truncated")
-        self.at = target
 
     def value(self, depth=0):
         if depth > 32:
             raise RSDError("XPC nesting too deep")
-        start = self.at
         kind = self.u32()
         if kind == _T_NULL:
-            self._skip_pad(start)
             return None
         if kind == _T_BOOL:
-            val = self.take(4)[0] != 0
-            self._skip_pad(start)
-            return val
+            return self.take(4)[0] != 0
         if kind == _T_I64:
-            val = _I64(struct.unpack("<q", self.take(8))[0])
-            self._skip_pad(start)
-            return val
+            return _I64(struct.unpack("<q", self.take(8))[0])
         if kind == _T_U64:
-            val = _U64(self.u64())
-            self._skip_pad(start)
-            return val
+            return _U64(self.u64())
         if kind == _T_DOUBLE:
-            val = struct.unpack("<d", self.take(8))[0]
-            self._skip_pad(start)
-            return val
+            return struct.unpack("<d", self.take(8))[0]
         if kind == _T_DATE:
-            val = self.u64()  # Date: unix seconds
-            self._skip_pad(start)
-            return val
+            return self.u64()  # Date: unix seconds
         if kind in (_T_DATA, _T_STR):
             raw = self.take(self.u32())
-            self._skip_pad(start)
+            self.pad()
             if kind == _T_DATA:
                 return bytes(raw)
             return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
         if kind == _T_UUID:
-            val = uuid.UUID(bytes=bytes(self.take(16)))
-            self._skip_pad(start)
-            return val
+            return uuid.UUID(bytes=bytes(self.take(16)))
         if kind == _T_ARRAY:
             self.u32()  # body length
             count = self.u32()
-            val = [self.value(depth + 1) for _ in range(count)]
-            self._skip_pad(start)
-            return val
+            return [self.value(depth + 1) for _ in range(count)]
         if kind == _T_DICT:
             self.u32()  # body length
             count = self.u32()
             out = {}
             for _ in range(count):
-                key_start = self.at
                 end = self.data.find(b"\0", self.at)
                 if end < 0:
                     raise RSDError("XPC: dict key not terminated")
                 key = self.data[self.at:end].decode("utf-8", "replace")
                 self.at = end + 1
-                self._skip_pad(key_start)
+                self.pad()
                 out[key] = self.value(depth + 1)
-            self._skip_pad(start)
             return out
         raise RSDError("XPC: unknown tag 0x%X" % kind)
 
@@ -519,13 +505,27 @@ def lockdown_get_values(session):
     return v if isinstance(v, dict) else {}
 
 
+def _pick_udid(properties, peer_udid=""):
+    """UDID: Properties.UniqueDeviceID truoc, neu thieu thi UDID cua
+    may tu handshake RPPairing (peerDeviceInfo.udid — siboot
+    session.py: properties UDID hoac record.peer.udid)."""
+    udid = properties.get("UniqueDeviceID") \
+        if isinstance(properties, dict) else None
+    if isinstance(udid, str) and udid:
+        return udid
+    if isinstance(peer_udid, str) and peer_udid:
+        return peer_udid
+    return ""
+
+
 # ------------------------------------------------------- RSD session
 class RSDSession:
     """One live session to the iPhone: CDTunnel mux + RSD service list.
     Open once, use for lockdownd + AFC + InstallationProxy, close when
     done (close() shuts the control stream and the TLS socket)."""
 
-    def __init__(self, tunnel, rsd_port, control=None, tls_sock=None):
+    def __init__(self, tunnel, rsd_port, control=None, tls_sock=None,
+                 peer_udid=""):
         self.tunnel = tunnel
         self.rsd_port = rsd_port
         self._control = control
@@ -548,15 +548,17 @@ class RSDSession:
             self.close()
             raise RSDError("RSD: could not open RSD session: %s" % exc) \
                 from exc
-        udid = self.properties.get("UniqueDeviceID")
-        self.udid = udid if isinstance(udid, str) and udid else ""
+        udid = _pick_udid(self.properties, peer_udid)
+        self.udid = udid
 
     @classmethod
     def from_tunnel(cls, tunnel_info):
         """Build from {"tunnel": ..., "rsd_port": ..., "control": ...,
-        "tls_sock": ...} (control / tls_sock optional)."""
+        "tls_sock": ..., "peer_udid": ...} (control / tls_sock /
+        peer_udid optional)."""
         return cls(tunnel_info["tunnel"], tunnel_info["rsd_port"],
-                   tunnel_info.get("control"), tunnel_info.get("tls_sock"))
+                   tunnel_info.get("control"), tunnel_info.get("tls_sock"),
+                   tunnel_info.get("peer_udid") or "")
 
     def port(self, names):
         for name in names:
@@ -617,15 +619,39 @@ def _self_test():
     assert got["Properties"]["When"] == int(when.timestamp()), got
     assert got["Properties"]["L"] == [1, "two", False], got
     assert got["Services"]["com.apple.afc.shim.remote"]["Port"] == 12345, got
-    # Every encoded value is a multiple of 8 bytes (8-byte alignment).
-    assert len(_xpc_encode_payload({"a": 1})) % 8 == 0
+    # 4-byte alignment (siboot xpc.py): bytes/str/dict-keys pad to 4,
+    # fixed-size values get no pad. {"a": 1} is 36 bytes, not a
+    # multiple of 8.
+    assert len(_xpc_encode_payload({"a": 1})) == 36
+    assert len(_xpc_encode_payload({"a": 1})) % 4 == 0
+    # A 5-byte data value pads by 3 (tag 4 + len 4 + 5 + pad 3 = 16).
+    out5 = bytearray()
+    _xpc_encode(b"\x00\x01\x02\x03\x04", out5)
+    assert len(out5) == 16, len(out5)
+    # A 2-char string pads by 1 (tag 4 + len 4 + 3 incl NUL + pad 1).
+    outs = bytearray()
+    _xpc_encode("ab", outs)
+    assert len(outs) == 12, len(outs)
+    # Decode a hand-built siboot-form payload (4-byte pads, no pad
+    # after the fixed-size uint64): {"a": 1}.
+    raw = struct.pack("<II", _PAYLOAD_MAGIC, 5) \
+        + struct.pack("<I", _T_DICT) + struct.pack("<I", 20) \
+        + struct.pack("<I", 1) + b"a\x00\x00\x00" \
+        + struct.pack("<I", _T_U64) + struct.pack("<Q", 1)
+    assert _xpc_decode_payload(raw) == {"a": 1}, raw.hex()
     assert _to_plain({"UUID": u, "X": None}) == {"UUID": str(u), "X": ""}
     try:
         _xpc_encode_payload(object())
         raise AssertionError("unencodable XPC value accepted")
     except RSDError:
         pass
-    ok.append("XPC encode/decode round-trip OK (8-byte aligned)")
+    ok.append("XPC encode/decode round-trip OK (4-byte aligned)")
+    # UDID fallback: Properties truoc, peer UDID sau, khong co thi "".
+    assert _pick_udid({"UniqueDeviceID": "DEV-1"}, "PEER-1") == "DEV-1"
+    assert _pick_udid({}, "PEER-1") == "PEER-1"
+    assert _pick_udid({"UniqueDeviceID": ""}, "PEER-1") == "PEER-1"
+    assert _pick_udid({}, "") == ""
+    ok.append("UDID fallback to peer UDID when Properties lack it")
 
     # 2) Wrapper framing: magic + flags + length + id, payload decodes.
     w = _wrapper(0x101, {"a": 1})

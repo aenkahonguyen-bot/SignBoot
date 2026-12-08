@@ -19,7 +19,9 @@
 #   3) InstallationProxy: gui plist {"Command": "Install",
 #      "ClientOptions": {"PackageType": "Developer"}, "PackagePath": ...}
 #      (do dai 4 byte big-endian + plist), doc tien trinh cho toi khi
-#      Status == "Complete". Xong thi XOA file IPA tren may.
+#      Status == "Complete". Xoa file IPA tren may SAU DO — ca khi
+#      cai LOI (khong thi /PublicStaging day file rac sau moi lan
+#      cai loi).
 #
 # GHI CHU THAN THAT: code nay da tu test offline voi mock server
 # (xem signboot.py --selftest), nhung CHUA test tren iPhone that.
@@ -272,86 +274,115 @@ def install_via_proxy(service_conn, remote_path):
             log("  InstallationProxy: %s" % status)
 
 
+def _remove_remote(session, remote_path):
+    """Xoa file IPA tren may (best-effort): loi thi canh bao, khong
+    lam hong luong cai dat."""
+    try:
+        svc = _open_service(session, RSD_AFC)
+        try:
+            AFCClient(svc).remove(remote_path)
+        finally:
+            try:
+                svc.close()
+            except Exception:
+                pass
+    except Exception as e:
+        warn("Khong xoa duoc file IPA tren may (%s) — khong anh huong "
+             "cai dat" % e)
+
+
 def install_signed_ipa(session, signed_ipa_path, bundle_id):
     """Cai IPA da ky: upload qua AFC roi lenh Install qua InstallationProxy.
     v11.4: ten file tren may la ngau nhien (signboot-<hex12>.ipa, nhu
-    siboot) de khong dung ten cu; cai xong thi XOA file tren may."""
+    siboot) de khong dung ten cu; xoa file tren may SAU KHI CAI — ca
+    khi cai LOI (truoc day chi xoa khi Complete)."""
     remote = "/PublicStaging/signboot-%s.ipa" % uuid.uuid4().hex[:12]
     log("Dang upload %s len %s ..." % (os.path.basename(signed_ipa_path), remote))
-    upload_via_afc(session, signed_ipa_path, remote)
-    svc = _open_service(session, RSD_INSTALL)
+    uploaded = False
     try:
-        install_via_proxy(svc, remote)
-    finally:
+        upload_via_afc(session, signed_ipa_path, remote)
+        uploaded = True
+        svc = _open_service(session, RSD_INSTALL)
         try:
-            svc.close()
-        except Exception:
-            pass
-    # Xoa file IPA tren may sau khi cai xong.
-    try:
-        afc = _open_service(session, RSD_AFC)
-        try:
-            AFCClient(afc).remove(remote)
+            install_via_proxy(svc, remote)
         finally:
-            afc.close()
-    except Exception as e:
-        warn("Khong xoa duoc file IPA tren may (%s) — khong anh huong cai dat" % e)
+            try:
+                svc.close()
+            except Exception:
+                pass
+    finally:
+        if uploaded:
+            _remove_remote(session, remote)
     ok("Da cai %s xong (InstallationProxy: Complete)" % bundle_id)
 
 
 # ---------------------------------------------------------------- Tu test offline
 
-def _mock_afc_server(port_holder, received):
+def _mock_afc_server(port_holder, received, removes, stop_event):
     """Mock AFC server (chi de test): nhan MakeDir/FileOpen/Write/Close/
     Remove theo dang 40 byte cua siboot (op o header, khong lap o body;
-    FileOpen: mode truoc, duong dan sau; FileClose = 0x14)."""
+    FileOpen: mode truoc, duong dan sau; FileClose = 0x14). Nhan NHIEU
+    ket noi lien tiep (upload xong client mo ket noi moi de Remove)."""
     import socket as _socket
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
     port_holder.append(srv.getsockname()[1])
-    srv.listen(1)
-    conn, _addr = srv.accept()
+    srv.listen(5)
+    srv.settimeout(0.2)
     handle = 7
-    try:
-        while True:
-            hdr = _recv_exact(conn, AFC_HEADER_SIZE)
-            if hdr[:8] != AFC_MAGIC:
-                raise SignBootError("Mock AFC: sai magic")
-            entire, _this, num, op = struct.unpack_from("<QQQQ", hdr, 8)
-            body = _recv_exact(conn, entire - AFC_HEADER_SIZE) if entire > AFC_HEADER_SIZE else b""
+    while not stop_event.is_set():
+        try:
+            conn, _addr = srv.accept()
+        except _socket.timeout:
+            continue
+        except OSError:
+            break
+        conn.settimeout(5)
+        try:
+            while True:
+                hdr = _recv_exact(conn, AFC_HEADER_SIZE)
+                if hdr[:8] != AFC_MAGIC:
+                    raise SignBootError("Mock AFC: sai magic")
+                entire, _this, num, op = struct.unpack_from("<QQQQ", hdr, 8)
+                body = _recv_exact(conn, entire - AFC_HEADER_SIZE) if entire > AFC_HEADER_SIZE else b""
 
-            def _reply(rop, payload=b""):
-                total = AFC_HEADER_SIZE + len(payload)
-                conn.sendall(AFC_MAGIC + struct.pack("<QQQQ", total, total, num, rop)
-                             + payload)
+                def _reply(rop, payload=b""):
+                    total = AFC_HEADER_SIZE + len(payload)
+                    conn.sendall(AFC_MAGIC + struct.pack("<QQQQ", total, total, num, rop)
+                                 + payload)
 
-            if op == AFC_OP_MAKE_DIR:
-                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
-            elif op == AFC_OP_REMOVE:
-                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
-            elif op == AFC_OP_FILE_OPEN:
-                # body = mode(u64) + duong dan — kiem tra mode o dau.
-                mode = struct.unpack_from("<Q", body, 0)[0] if len(body) >= 8 else -1
-                assert mode in (AFC_FOPEN_WR, AFC_FOPEN_WRONLY), \
-                    "Mock AFC: FileOpen phai co mode truoc duong dan, nhan mode=%r" % mode
-                _reply(AFC_OP_FILE_OPEN_RESULT, struct.pack("<Q", handle))
-            elif op == AFC_OP_WRITE:
-                received.append(body[8:])  # bo handle(8)
-                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
-            elif op == AFC_OP_FILE_CLOSE:
-                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
-                break
-            else:
-                _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
-    finally:
-        conn.close()
-        srv.close()
+                if op == AFC_OP_MAKE_DIR:
+                    _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+                elif op == AFC_OP_REMOVE:
+                    removes.append(body.rstrip(b"\x00").decode("utf-8", "replace"))
+                    _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+                elif op == AFC_OP_FILE_OPEN:
+                    # body = mode(u64) + duong dan — kiem tra mode o dau.
+                    mode = struct.unpack_from("<Q", body, 0)[0] if len(body) >= 8 else -1
+                    assert mode in (AFC_FOPEN_WR, AFC_FOPEN_WRONLY), \
+                        "Mock AFC: FileOpen phai co mode truoc duong dan, nhan mode=%r" % mode
+                    _reply(AFC_OP_FILE_OPEN_RESULT, struct.pack("<Q", handle))
+                elif op == AFC_OP_WRITE:
+                    received.append(body[8:])  # bo handle(8)
+                    _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+                elif op == AFC_OP_FILE_CLOSE:
+                    _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+                else:
+                    _reply(AFC_OP_STATUS, struct.pack("<Q", 0))
+        except (SignBootError, OSError, struct.error):
+            pass  # client dong ket noi: xong 1 luot, doi ket noi moi
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    srv.close()
 
 
-def _mock_proxy_server(port_holder):
+def _mock_proxy_server(port_holder, fail=False):
     """Mock InstallationProxy: doc lenh Install (plist XML, BE32),
-    tra tien trinh roi Complete."""
+    tra tien trinh roi Complete (fail=True: tra Error)."""
     import socket as _socket
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
@@ -374,12 +405,17 @@ def _mock_proxy_server(port_holder):
             raise SignBootError("Mock proxy: lenh khong phai Install: %s" % req)
         if req.get("ClientOptions", {}).get("PackageType") != "Developer":
             raise SignBootError("Mock proxy: PackageType phai la Developer: %s" % req)
+        if fail:
+            _send_plist({"Error": "ApplicationVerificationFailed",
+                         "ErrorDescription": "mock install failed"})
+            return
         for resp in ({"Status": "Install", "PercentComplete": 50},
                      {"Status": "Complete"}):
             _send_plist(resp)
     finally:
         conn.close()
         srv.close()
+
 
 
 class _FakeProxyConn:
@@ -428,41 +464,53 @@ class _FakeRSDSession:
 
 def selftest_installer(tmpdir):
     """Tu test cai dat offline voi mock server (khong can iPhone).
-    Tra True neu upload AFC + Install + xoa file deu dat."""
-    import socket as _socket
+    Tra True neu upload AFC + Install + xoa file deu dat — ca khi
+    Install LOI (file tren may van phai duoc xoa)."""
     import threading as _threading
-    # 1) AFC upload qua phien RSD gia (header 40 byte, mode truoc).
     data = os.urandom(200000 + 700000)  # > 1 chunk 1 MiB
     local = os.path.join(tmpdir, "test.ipa")
     with open(local, "wb") as f:
         f.write(data)
-    received = []
-    ports = []
-    t = _threading.Thread(target=_mock_afc_server, args=(ports, received),
-                         daemon=True)
-    t.start()
-    while not ports:
-        import time as _time
-        _time.sleep(0.01)
-    # 2) InstallationProxy Install qua phien RSD gia.
-    ports2 = []
-    t2 = _threading.Thread(target=_mock_proxy_server, args=(ports2,),
-                          daemon=True)
-    t2.start()
-    while not ports2:
-        import time as _time
-        _time.sleep(0.01)
-    session = _FakeRSDSession(ports[0], ports2[0])
-    # Upload + Install tron qua install_signed_ipa (ten file ngau nhien
-    # + xoa file sau khi cai — mock AFC nhan them lenh Remove sau Close).
-    install_signed_ipa(session, local, "com.hoang.signdev")
-    t.join(timeout=10)
-    t2.join(timeout=10)
-    got = b"".join(received)
-    if got != data:
-        raise SignBootError(
-            "Tu test AFC: du lieu nhan duoc khac file goc (%d != %d byte)"
-            % (len(got), len(data)))
+
+    def _run(fail):
+        received, removes, ports, ports2 = [], [], [], []
+        stop = _threading.Event()
+        t = _threading.Thread(target=_mock_afc_server,
+                              args=(ports, received, removes, stop),
+                              daemon=True)
+        t.start()
+        t2 = _threading.Thread(target=_mock_proxy_server,
+                               args=(ports2, fail), daemon=True)
+        t2.start()
+        while not ports or not ports2:
+            import time as _time
+            _time.sleep(0.01)
+        session = _FakeRSDSession(ports[0], ports2[0])
+        try:
+            install_signed_ipa(session, local, "com.hoang.signdev")
+            ok = True
+        except SignBootError:
+            ok = False
+        finally:
+            stop.set()
+            t.join(timeout=10)
+            t2.join(timeout=10)
+        got = b"".join(received)
+        if got != data:
+            raise SignBootError(
+                "Tu test AFC: du lieu nhan duoc khac file goc (%d != %d byte)"
+                % (len(got), len(data)))
+        if len(removes) != 1 or not removes[0].startswith(
+                "/PublicStaging/signboot-") or not removes[0].endswith(".ipa"):
+            raise SignBootError(
+                "Tu test AFC: phai xoa 1 file /PublicStaging/signboot-*.ipa, "
+                "thay %r" % (removes,))
+        return ok
+
+    # 1) Cai thanh cong: upload + Install + xoa file.
+    assert _run(False) is True, "cai thanh cong phai khong bao loi"
+    # 2) Cai LOI (proxy tra Error): bao loi, nhung van xoa file tren may.
+    assert _run(True) is False, "cai loi phai bao loi"
     # 3) v11.4 — mo dich vu khi phien khong phai RSD thi bao loi ro.
     try:
         _open_service(None, RSD_AFC)
@@ -476,7 +524,7 @@ def selftest_installer(tmpdir):
 
 def _self_test():
     """Test offline: upload AFC + Install + xoa file qua mock server
-    (khong can iPhone). Tra 0 neu dat."""
+    (khong can iPhone) — ca khi Install loi. Tra 0 neu dat."""
     import shutil as _shutil
     import tempfile as _tempfile
     tmpdir = _tempfile.mkdtemp(prefix="sb_installer_test_")

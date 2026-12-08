@@ -14,9 +14,10 @@ Order of operations (mandatory):
      a single stream directly on the TLS stream.
 
 Limits, stated honestly: no congestion control, no SACK, no window
-scaling, no retransmission of DATA segments (only SYN is retried).
-send() does not wait for ACKs. A lost data segment stalls recv()
-until the peer retransmits or the caller retries.
+scaling on our side. send() waits for ACKs and retransmits lost
+DATA segments (RTO 0.4s, doubling to 4s, like siboot tcp.py); a
+send that gets no ACK at all times out after 120s instead of
+stalling recv() forever.
 """
 
 import json
@@ -49,6 +50,30 @@ TCP_HDR_LEN = 20
 # 1280 (IPv6 minimum MTU) - 40 (IPv6) - 20 (TCP) = 1220.
 DEFAULT_MSS = 1220
 WINDOW = 65535
+# Bay toi da, du cua so peer noi gi (siboot tcp.py SEND_WINDOW).
+SEND_WINDOW_CAP = 1 << 20
+
+
+def _tcp_option(options, kind):
+    """Gia tri cua option TCP `kind` trong options, hoac None
+    (siboot tcp.py tcp_option)."""
+    at = 0
+    while at < len(options):
+        k = options[at]
+        if k == 0:
+            return None
+        if k == 1:
+            at += 1
+            continue
+        if at + 1 >= len(options):
+            return None
+        n = options[at + 1]
+        if n < 2 or at + n > len(options):
+            return None
+        if k == kind:
+            return options[at + 2:at + n]
+        at += n
+    return None
 
 
 class CDTunnelError(SignBootError):
@@ -91,7 +116,9 @@ def ipv6_build(src, dst, payload, next_header=IPPROTO_TCP, hop_limit=64):
 
 
 def ipv6_parse(packet):
-    """Parse an IPv6 packet -> dict. Raises CDTunnelError on bad input."""
+    """Parse an IPv6 packet -> dict. Raises CDTunnelError on bad input.
+    Bo qua IPv6 extension header (0/43/44/60) truoc TCP nhu siboot
+    tcp.py Stack.deliver."""
     if len(packet) < IPV6_HDR_LEN:
         raise CDTunnelError("packet shorter than IPv6 header (%d bytes)"
                             % len(packet))
@@ -102,9 +129,17 @@ def ipv6_parse(packet):
     if len(packet) < IPV6_HDR_LEN + plen:
         raise CDTunnelError("truncated IPv6 packet: need %d, got %d"
                             % (IPV6_HDR_LEN + plen, len(packet)))
+    at = IPV6_HDR_LEN
+    while nxt in (0, 43, 44, 60):
+        if len(packet) < at + 8:
+            raise CDTunnelError("truncated IPv6 extension header")
+        cur, nxt = nxt, packet[at]
+        at += 8 if cur == 44 else (packet[at + 1] + 1) * 8
+        if at > IPV6_HDR_LEN + plen:
+            raise CDTunnelError("IPv6 extension header overruns packet")
     return {"version": 6, "payload_length": plen, "next_header": nxt,
             "hop_limit": hop, "src": src, "dst": dst,
-            "payload": packet[IPV6_HDR_LEN:IPV6_HDR_LEN + plen]}
+            "payload": packet[at:IPV6_HDR_LEN + plen]}
 
 
 def tcp_checksum(src, dst, segment):
@@ -206,7 +241,7 @@ def cdtunnel_handshake(tls_stream, mtu=16000):
     "serverAddress": ..., "serverRSDPort": <port>, ...}.
     """
     req = json.dumps({"mtu": mtu, "type": "clientHandshakeRequest"},
-                     separators=(",", ":")).encode()
+                     sort_keys=True, separators=(",", ":")).encode()
     tls_stream.send(b"CDTunnel" + struct.pack(">H", len(req)) + req)
     head = _read_from_stream(tls_stream, 10)
     if head[:8] != b"CDTunnel":
@@ -256,12 +291,23 @@ class CDTunnelStream:
         self._peer_fin = False
         self._closed = False
         self._have_ack = False
+        # Gui co ACK: _snd_una = seq cu nhat chua ACK, _send_buf =
+        # [[seq, bytes], ...] cac doan da gui chua ACK (de truyen lai).
+        self._snd_una = None
+        self._send_buf = []
+        self._peer_window = WINDOW  # cua so nhan cua peer (64 KiB mac dinh)
+        self._peer_shift = 0       # window scale cua peer (SYN-ACK)
+        self._send_mss = int(mss)  # MSS gui that (min voi MSS cua peer)
+        self._rto = 0.4            # retransmit timeout, 0.4s -> toi da 4s
+        self._retransmit_at = None
 
     # -- low-level I/O -------------------------------------------------
     def _recv_exact(self, n, timeout=None):
         prev = _set_timeout(self.tls, timeout)
         try:
             return _read_from_stream(self.tls, n)
+        except TimeoutError:
+            raise  # het timeout: de caller phan biet voi loi that
         except CDTunnelError:
             raise
         except (ConnectionResetError, BrokenPipeError,
@@ -303,6 +349,48 @@ class CDTunnelStream:
     def _send_ack(self):
         self._send_segment(FLAG_ACK)
 
+    def _apply_syn_ack(self, seg):
+        """Cua so + MSS cua peer tu SYN-ACK (siboot tcp.py): MSS
+        kep 536..mss-cua-tunnel, window scale ap dung cho window."""
+        mss = _tcp_option(seg.get("options") or b"", 2)
+        if mss and len(mss) == 2:
+            peer_mss = int.from_bytes(mss, "big")
+            self._send_mss = min(max(peer_mss, 536), self.mss)
+        shift = _tcp_option(seg.get("options") or b"", 3)
+        self._peer_shift = min(shift[0], 14) if shift else 0
+        self._peer_window = seg["window"] << self._peer_shift
+
+    def _in_flight(self):
+        """So byte da gui chua ACK."""
+        if self._snd_una is None:
+            return 0
+        return (self.seq - self._snd_una) & 0xFFFFFFFF
+
+    def _on_ack(self, ack, window=None):
+        """Xu ly ACK: bo byte da ACK khoi _send_buf, reset RTO ve
+        0.4s, cap nhat cua so peer. ACK trung/cu/vuot qua thi bo."""
+        if window is not None:
+            self._peer_window = window << self._peer_shift
+        if self._snd_una is None or ack is None:
+            return
+        if ack == self._snd_una or not _seq_ahead(ack, self._snd_una):
+            return
+        if _seq_ahead(ack, self.seq):
+            return
+        acked = (ack - self._snd_una) & 0xFFFFFFFF
+        while self._send_buf and acked:
+            _seq, chunk = self._send_buf[0]
+            if len(chunk) <= acked:
+                acked -= len(chunk)
+                self._send_buf.pop(0)
+            else:
+                self._send_buf[0] = [_seq + acked, chunk[acked:]]
+                acked = 0
+        self._snd_una = ack
+        self._rto = 0.4
+        self._retransmit_at = time.monotonic() + self._rto \
+            if self._send_buf else None
+
     # -- handshake -----------------------------------------------------
     def connect(self, retries=3, timeout=2.0):
         """TCP 3-way handshake: SYN (with MSS), expect SYN+ACK, send ACK.
@@ -330,6 +418,8 @@ class CDTunnelStream:
                             and seg["ack"] == (isn + 1) & 0xFFFFFFFF):
                         self.ack = (seg["seq"] + 1) & 0xFFFFFFFF
                         self.seq = (isn + 1) & 0xFFFFFFFF
+                        self._snd_una = self.seq
+                        self._apply_syn_ack(seg)
                         self._have_ack = True
                         self._send_segment(FLAG_ACK)
                         return self
@@ -350,6 +440,8 @@ class CDTunnelStream:
         """Process one incoming TCP segment; buffer payload in order."""
         if seg["flags"] & FLAG_RST:
             raise CDTunnelError("peer sent RST (connection reset)")
+        if seg["flags"] & FLAG_ACK and seg.get("ack") is not None:
+            self._on_ack(seg["ack"], seg.get("window"))
         payload = seg["payload"]
         if payload:
             s = seg["seq"]
@@ -383,23 +475,64 @@ class CDTunnelStream:
             return
         self._handle_segment(seg)
 
-    def send(self, data):
-        """Send bytes as MSS-sized PSH+ACK segments. Returns len(data).
+    def send(self, data, timeout=120):
+        """Send bytes as MSS-sized PSH+ACK segments, waiting for ACKs.
 
-        Does NOT wait for ACKs and does NOT retransmit lost data
-        segments. Raises if closed.
+        Moi doan chi gui khi con cho trong min(cua so peer, 1 MiB);
+        het RTO (0.4s, nhan doi moi lan, toi da 4s) ma chua ACK thi
+        gui lai doan cu nhat chua ACK (siboot tcp.py _tick). Qua
+        `timeout` giay khong ACK het thi loi thay vi treo mai.
+        Returns len(data). Raises if closed / unconnected / RST.
         """
         if self._closed:
             raise CDTunnelError("send on closed CDTunnelStream")
         if not data:
             return 0
-        sent = 0
-        while sent < len(data):
-            chunk = bytes(data[sent:sent + self.mss])
-            self._send_segment(FLAG_PSH | FLAG_ACK, chunk, seq=self.seq)
-            self.seq = (self.seq + len(chunk)) & 0xFFFFFFFF
-            sent += len(chunk)
-        return sent
+        if not self._have_ack:
+            raise CDTunnelError("send on unconnected CDTunnelStream")
+        data = bytes(data)
+        off = 0  # byte tiep theo trong data chua gui lan dau
+        deadline = time.monotonic() + timeout
+        while off < len(data) or self._send_buf:
+            # Gui doan moi khi con cho trong cua so peer.
+            while off < len(data):
+                room = min(self._peer_window, SEND_WINDOW_CAP) \
+                    - self._in_flight()
+                if room <= 0:
+                    break
+                n = min(len(data) - off, self._send_mss, room)
+                chunk = data[off:off + n]
+                self._send_segment(FLAG_PSH | FLAG_ACK, chunk, seq=self.seq)
+                self._send_buf.append([self.seq, chunk])
+                self.seq = (self.seq + n) & 0xFFFFFFFF
+                off += n
+                if self._retransmit_at is None:
+                    self._retransmit_at = time.monotonic() + self._rto
+            if off >= len(data) and not self._send_buf:
+                break
+            # Doi ACK (hoac goi du lieu tu peer) toi han truyen lai.
+            now = time.monotonic()
+            if now >= deadline:
+                raise CDTunnelError(
+                    "send timed out after %.0fs: peer stopped ACKing "
+                    "(%d bytes unacked)" % (timeout, self._in_flight()))
+            wait = deadline - now
+            if self._retransmit_at is not None:
+                wait = min(wait, max(0.0, self._retransmit_at - now))
+            if wait > 0:
+                try:
+                    self._pump(timeout=wait)
+                except TimeoutError:
+                    pass  # het cho: toi luot truyen lai ben duoi
+            # Het han truyen lai: gui lai doan cu nhat chua ACK.
+            now = time.monotonic()
+            if (self._send_buf and self._retransmit_at is not None
+                    and now >= self._retransmit_at):
+                _seq, chunk = self._send_buf[0]
+                self._send_segment(FLAG_PSH | FLAG_ACK, chunk, seq=_seq)
+                self._rto = min(self._rto * 2, 4.0)
+                self._retransmit_at = now + self._rto
+        return len(data)
 
     def recv(self, n, timeout=None):
         """Return up to n reassembled in-order bytes (may be fewer).
@@ -431,17 +564,18 @@ class CDTunnelStream:
 
 
 def cdtunnel_connect(tls_stream, local_ipv6, remote_ipv6, remote_port,
-                     local_port=0, retries=3, timeout=2.0):
+                     local_port=0, retries=3, timeout=2.0, mss=DEFAULT_MSS):
     """Open one TCP connection to remote_port inside the CDTunnel.
 
     local_ipv6/remote_ipv6: str or 16-byte packed IPv6 addresses.
+    mss: MSS gui (mac dinh 1220; truyen MSS tu MTU tunnel neu co).
     Returns an established CDTunnelStream, or raises HandshakeError /
     CDTunnelError -- never a fake stream.
     """
     if local_port == 0:
         local_port = random.randint(49152, 65535)
     stream = CDTunnelStream(tls_stream, local_ipv6, remote_ipv6,
-                            local_port, remote_port)
+                            local_port, remote_port, mss=mss)
     return stream.connect(retries=retries, timeout=timeout)
 
 
@@ -456,13 +590,15 @@ class CDTunnel:
     one tunnel for lockdownd + AFC + InstallationProxy.
     """
 
-    def __init__(self, tls_stream, local_ipv6="::1", remote_ipv6="::1"):
+    def __init__(self, tls_stream, local_ipv6="::1", remote_ipv6="::1",
+                 mss=DEFAULT_MSS):
         for m in ("send", "recv"):
             if not hasattr(tls_stream, m):
                 raise CDTunnelError("tls_stream has no .%s() method" % m)
         self.tls = tls_stream
         self.local_ip = ipv6_addr(local_ipv6)
         self.remote_ip = ipv6_addr(remote_ipv6)
+        self.mss = int(mss)  # MSS tu MTU tunnel (khong phai luc nao 1220)
         self._queues = {}       # local_port -> [raw IPv6 packet, ...]
         self._streams = {}      # local_port -> CDTunnelStream
         self._used_ports = set()
@@ -552,7 +688,8 @@ class CDTunnel:
                                 % local_port)
         self._used_ports.add(local_port)
         stream = CDTunnelStream(self.tls, self.local_ip, self.remote_ip,
-                                local_port, remote_port, mux=self)
+                                local_port, remote_port, mss=self.mss,
+                                mux=self)
         self._streams[local_port] = stream
         try:
             return stream.connect(retries=retries, timeout=timeout)
@@ -655,6 +792,47 @@ def _self_test():
                              "dst_port": 40001})
     check("duplicate dropped", bytes(stream2._inbuf) == b"abcdef")
 
+    # SYN-ACK: MSS cua peer kep 536..mss-tunnel, window scale ap dung.
+    stream3 = CDTunnelStream(fake, a, b, 40002, 62078)
+    stream3._apply_syn_ack({"window": 8192, "options":
+                            _mss_option(800) + bytes((3, 3, 2))})
+    check("SYN-ACK MSS + window scale applied",
+          stream3._send_mss == 800 and stream3._peer_window == 8192 << 2)
+    stream3._apply_syn_ack({"window": 1000, "options": b""})
+    check("SYN-ACK without options keeps MSS, window raw",
+          stream3._send_mss == 800 and stream3._peer_window == 1000)
+
+    # ACK: tien snd_una, cat bot _send_buf, cap nhat cua so peer.
+    stream3.seq = 110
+    stream3._snd_una = 100
+    stream3._have_ack = True
+    stream3._send_buf = [[100, b"0123456789"]]
+    stream3._handle_segment({"flags": FLAG_ACK, "seq": 5000, "ack": 105,
+                             "window": 100, "payload": b"",
+                             "src_port": 62078, "dst_port": 40002})
+    check("ACK advances snd_una, trims send buf, updates peer window",
+          stream3._snd_una == 105 and stream3._peer_window == 100
+          and stream3._send_buf == [[105, b"56789"]])
+
+    # Retransmit: peer lam rot doan DATA dau; send() phai gui lai
+    # sau RTO (0.4s) va van tra ve du, recv nhan duoc echo.
+    drop = _DroppingPeer()
+    stream = cdtunnel_connect(drop, a, b, 62078, local_port=40020)
+    t0 = time.time()
+    check("retransmit after loss still sends", stream.send(b"lossy") == 5)
+    assert time.time() - t0 >= 0.3, \
+        "send returned without waiting for RTO"
+    check("recv after retransmit", stream.recv(5, timeout=2.0) == b"lossy")
+
+    # IPv6 extension header (hop-by-hop) truoc TCP bi bo qua.
+    seg = tcp_build(12345, 62078, 100, 200, FLAG_PSH | FLAG_ACK, WINDOW,
+                    b"RSD?", _mss_option(), a, b)
+    ext = bytes((6, 0)) + b"\x00" * 6
+    pkt = ipv6_build(a, b, ext + seg, next_header=0)
+    p = ipv6_parse(pkt)
+    check("ipv6 skips hop-by-hop extension header",
+          p["next_header"] == 6 and p["payload"] == seg)
+
     # Mux: two streams on one TLS stream; a packet for the other
     # stream is queued, not lost.
     fake2 = _FakePeer()
@@ -673,6 +851,12 @@ def _self_test():
     st1.send(b"hi-1")
     check("mux: stream 1 still works after queueing",
           st1.recv(4, timeout=1.0) == b"hi-1")
+
+    # CDTunnel truyen MSS tu MTU xuong stream.
+    fake3 = _FakePeer()
+    tun2 = CDTunnel(fake3, a, b, mss=800)
+    st = tun2.connect(62078, local_port=40012)
+    check("CDTunnel passes MTU-derived MSS to streams", st.mss == 800)
 
     for line in ok:
         print("PASS:", line)
@@ -748,6 +932,23 @@ class _FakePeer:
             raise TimeoutError("fake peer: no data (simulated timeout)")
         out, self._out = bytes(self._out[:n]), self._out[n:]
         return out
+
+
+class _DroppingPeer(_FakePeer):
+    """Fake peer lam rot doan DATA dau tien (khong tra ACK/echo),
+    sau do hanh xu nhu binh thuong — de test truyen lai."""
+
+    def __init__(self):
+        super().__init__()
+        self._dropped = False
+
+    def send(self, data):
+        pkt = ipv6_parse(data)
+        seg = tcp_parse(pkt["payload"], pkt["src"], pkt["dst"])
+        if seg["payload"] and not self._dropped:
+            self._dropped = True
+            return len(data)  # rot goi: khong tra gi ca
+        return super().send(data)
 
 
 if __name__ == "__main__":

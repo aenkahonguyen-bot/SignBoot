@@ -16,7 +16,8 @@ import time
 import uuid
 
 from .sb_codec import opack_decode, opack_encode, tlv_decode, tlv_encode
-from .sb_common import SignBootError, home_dir, save_json
+from .sb_common import (FlowCancelled, SignBootError, home_dir,
+                        save_bytes_atomic, save_json)
 from .sb_crypto import (chacha_decrypt, chacha_encrypt,
                         ed25519_keypair_from_seed, ed25519_sign,
                         ed25519_verify, hkdf_sha512)
@@ -27,12 +28,13 @@ LISTEN_MIN = 49200
 LISTEN_MAX = 61199
 BACKLOG = 64
 TOTAL_TIMEOUT = 600
-M1_TIMEOUT = 120
+M1_TIMEOUT = 300
 M5_TIMEOUT = 60
 USERNAME = "Pair-Setup"
 MAGIC = b"RPPairing"
 WIRE = 26
 MIN_WIRE = 8
+MAX_WRONG_PIN = 3
 
 # TLV tags (HAP).
 _T_METHOD = 0
@@ -90,17 +92,27 @@ def _accessory_x(session_key):
                        "Pair-Setup-Accessory-Sign-Info", 32)
 
 
-def _srp_start(pin, k_form):
-    """pair_setup_start with the requested k form; fall back gracefully
-    if the installed sb_srp takes only the PIN."""
+def _srp_start(pin):
+    """pair_setup_start with the ONE fixed k form (siboot srp.py
+    fixes k = H(N || PAD(g)) — g pad 384 byte, khong bao gio xoay).
+    Fall back gracefully if the installed sb_srp takes only the PIN."""
     try:
-        return pair_setup_start(pin, k_form=k_form)
+        return pair_setup_start(pin, k_form="g384")
     except TypeError:
         pass
     try:
-        return pair_setup_start(pin, k_form)
+        return pair_setup_start(pin, "g384")
     except TypeError:
         return pair_setup_start(pin)
+
+
+def _cancelled(session):
+    """True neu user huy luong (nut huy API / go 'quit' o terminal)."""
+    fn = getattr(session.state, "cancelled", None)
+    try:
+        return bool(fn()) if callable(fn) else False
+    except Exception:
+        return False
 
 
 class _Conn:
@@ -249,8 +261,8 @@ class _Session:
         _priv, self.host_pub = ed25519_keypair_from_seed(self.seed)
         self.pin = None
         self.srp = None
-        self.k_form = "g384"
-        self.m3_fails = 0
+        self.wrong_count = 0
+        self.error = None
         self.stage = "awaiting_m1"
         self.session_key = None
         self.m_server = None
@@ -268,7 +280,7 @@ class _Session:
             if self.pin is not None and self.srp is not None:
                 return self.pin
             self.pin = "%06d" % secrets.randbelow(1000000)
-            self.srp = _srp_start(self.pin, self.k_form)
+            self.srp = _srp_start(self.pin)
             set_pin = getattr(self.state, "set_pin", None)
             if callable(set_pin):
                 try:
@@ -278,19 +290,38 @@ class _Session:
             _log(self.state, "Pair-Setup M1: PIN issued")
             return self.pin
 
-    def reset_after_bad_m3(self):
-        """M3 proof mismatch: new PIN at the next M1; after 2 consecutive
-        failures switch k form g384 <-> g1. Username never rotates."""
+    def reset_session(self):
+        """Quay ve cho M1 voi PIN moi o lan M1 toi: xoa PIN, SRP,
+        khoa phien va trang thai — khong giu lai gi cua phien cu."""
         with self.lock:
             self.pin = None
             self.srp = None
+            self.session_key = None
+            self.m_server = None
+            self.device_a = None
             self.stage = "awaiting_m1"
-            self.m3_fails += 1
-            if self.m3_fails >= 2:
-                self.m3_fails = 0
-                self.k_form = "g1" if self.k_form == "g384" else "g384"
-                _log(self.state, "Pair-Setup: switching SRP k form to %s"
-                     % self.k_form)
+
+    def reset_after_bad_m3(self):
+        """M3 proof mismatch: M4 loi da gui, PIN moi o M1 toi. k
+        KHONG bao gio xoay (siboot srp.py co dinh k = H(N||PAD(g)));
+        username khong bao gio xoay. Sai PIN du 3 lan thi that bai
+        ca luot chay (nhu siboot flow.py: 3 tries) — chay lai de co
+        identity moi."""
+        with self.lock:
+            self.reset_session()
+            self.wrong_count += 1
+            if self.wrong_count >= MAX_WRONG_PIN:
+                self.error = ("Sai mã PIN %d lần — dừng ghép nối, "
+                              "chạy lại để có identity mới."
+                              % MAX_WRONG_PIN)
+                self.done.set()
+                _log(self.state, "Pair-Setup: %s" % self.error)
+
+    def fail(self, msg):
+        """That bai ca luot chay: wait() se raise SignBootError."""
+        with self.lock:
+            self.error = msg
+            self.done.set()
 
     def claim(self, want, new):
         with self.lock:
@@ -345,6 +376,8 @@ def _handle_m3(conn, session, raw_tlv):
         session.stage = "awaiting_m5"
     deadline = time.time() + M5_TIMEOUT
     while time.time() < deadline:
+        if _cancelled(session):
+            raise FlowCancelled("Đã hủy lúc đang chờ M5.")
         if session.done.is_set() or session.m5_done.is_set():
             return session.pairing
         try:
@@ -358,7 +391,11 @@ def _handle_m3(conn, session, raw_tlv):
 
 
 def _handle_m5(conn, session, raw_tlv):
-    """Decrypt M5, warn-only signature check, send M6, save pairing."""
+    """Decrypt M5, warn-only signature check, send M6, save pairing.
+    Giai ma M5 that bai (sai tag) thi reset phien nhu siboot host.py
+    raise Protocol ket thuc attempt: PIN moi o M1 toi, khong ket o
+    awaiting_m5 voi SRP/PIN cu. Thieu public key/signature cua may
+    chi canh bao, khong dung (siboot khong kiem tra chu ky M5)."""
     decoded = _expect_state(raw_tlv, 0x05, "M5")
     if _T_ENCRYPTED_DATA not in decoded:
         raise SignBootError("M5: missing EncryptedData")
@@ -366,8 +403,15 @@ def _handle_m5(conn, session, raw_tlv):
         session_key = session.session_key
         a_int = session.device_a
     key = _cipher_key(session_key)
-    plain = chacha_decrypt(key, _nonce("PS-Msg05"),
-                           decoded[_T_ENCRYPTED_DATA])
+    try:
+        plain = chacha_decrypt(key, _nonce("PS-Msg05"),
+                               decoded[_T_ENCRYPTED_DATA])
+    except Exception as exc:
+        _log(session.state, "Pair-Setup M5: khong giai ma duoc "
+             "EncryptedData (%s: %s) — bo phien nay, PIN moi o M1 toi"
+             % (type(exc).__name__, exc))
+        session.reset_session()
+        return None
     info_tlv = _tlv_dict(plain)
     dev_ident = info_tlv.get(_T_IDENTIFIER, b"").decode(errors="replace")
     dev_pub = info_tlv.get(_T_PUBLIC_KEY, b"")
@@ -376,24 +420,43 @@ def _handle_m5(conn, session, raw_tlv):
     if _T_INFO in info_tlv:
         try:
             dev_info = opack_decode(info_tlv[_T_INFO]) or {}
-        except Exception:
+        except Exception as exc:
+            _log(session.state, "Pair-Setup M5: khong giai duoc OPACK "
+                 "info cua may (%s: %s) — mat altIRK/ten may o M5 nay"
+                 % (type(exc).__name__, exc))
             dev_info = {}
+    if not isinstance(dev_info, dict):
+        dev_info = {}
+    # Peer identifier lay tu OPACK accountID (nhu siboot host.py),
+    # KHONG lay tu TLV Identifier.
+    peer_ident = dev_info.get("accountID") or dev_ident
+    if not isinstance(peer_ident, str):
+        peer_ident = dev_ident
+    peer_name = dev_info.get("name") if isinstance(
+        dev_info.get("name"), str) else ""
+    peer_model = dev_info.get("model") if isinstance(
+        dev_info.get("model"), str) else ""
+    peer_udid = dev_info.get("remotepairing_udid") if isinstance(
+        dev_info.get("remotepairing_udid"), str) else ""
     dev_alt_irk = dev_info.get("altIRK") if isinstance(dev_info, dict) else None
     if not dev_pub or not dev_sig:
-        raise SignBootError("M5: missing device public key or signature")
-    a_384 = a_int.to_bytes(384, "big")
-    materials = (dev_pub + dev_ident.encode() + dev_pub,
-                 dev_pub + dev_ident.encode() + session.host_pub,
-                 dev_pub + dev_ident.encode() + a_384)
-    matched = any(ed25519_verify(dev_pub, mat, dev_sig)
-                  for mat in materials)
-    if matched:
-        _log(session.state, "Pair-Setup M5: device signature OK (%s)"
-             % dev_ident)
+        _log(session.state, "Pair-Setup M5: WARNING may khong gui "
+             "public key hoac signature — tiep tuc (M3 da chung minh "
+             "khoa phien dung)")
     else:
-        _log(session.state, "Pair-Setup M5: WARNING device signature did "
-             "not match any of 3 materials — continuing (M3 already "
-             "proved the session key)")
+        a_384 = a_int.to_bytes(384, "big")
+        materials = (dev_pub + dev_ident.encode() + dev_pub,
+                     dev_pub + dev_ident.encode() + session.host_pub,
+                     dev_pub + dev_ident.encode() + a_384)
+        matched = any(ed25519_verify(dev_pub, mat, dev_sig)
+                      for mat in materials)
+        if matched:
+            _log(session.state, "Pair-Setup M5: device signature OK (%s)"
+                 % peer_ident)
+        else:
+            _log(session.state, "Pair-Setup M5: WARNING device signature "
+                 "did not match any of 3 materials — continuing (M3 "
+                 "already proved the session key)")
     import base64
     accessory = _accessory_x(session_key)
     sig = ed25519_sign(session.seed, accessory + session.identifier.encode()
@@ -403,11 +466,11 @@ def _handle_m5(conn, session, raw_tlv):
                            (_T_SIGNATURE, sig),
                            (_T_INFO, _host_info_opack(session))])
     m6_enc = chacha_encrypt(key, _nonce("PS-Msg06"), m6_plain)
-    conn.send_pairing_tlv(tlv_encode([(_T_STATE, b"\x06"),
-                                      (_T_ENCRYPTED_DATA, m6_enc)]))
+    conn.send_pairing_tlv(tlv_encode([(_T_ENCRYPTED_DATA, m6_enc),
+                                      (_T_STATE, b"\x06")]))
     pairing = {
         "identifier": session.identifier,
-        "device_identifier": dev_ident,
+        "device_identifier": peer_ident,
         "device_ed_public_b64": base64.b64encode(dev_pub).decode(),
         "device_alt_irk_b64": (base64.b64encode(dev_alt_irk).decode()
                                if isinstance(dev_alt_irk, (bytes, bytearray))
@@ -415,6 +478,9 @@ def _handle_m5(conn, session, raw_tlv):
         "ed_private_seed_b64": base64.b64encode(session.seed).decode(),
         "ed_public_b64": base64.b64encode(session.host_pub).decode(),
         "alt_irk_b64": base64.b64encode(session.alt_irk).decode(),
+        "peer_name": peer_name,
+        "peer_model": peer_model,
+        "peer_udid": peer_udid,
         "psk_b64": None,
         "shared_secret_b64": None}
     with session.lock:
@@ -422,7 +488,8 @@ def _handle_m5(conn, session, raw_tlv):
         session.stage = "done"
         session.done.set()
         session.m5_done.set()
-    _save_pairing(pairing)
+    _save_pairing(session, pairing, peer_ident, peer_name, peer_model,
+                  peer_udid, dev_pub, dev_alt_irk)
     set_paired = getattr(session.state, "set_paired", None)
     if callable(set_paired):
         try:
@@ -433,23 +500,49 @@ def _handle_m5(conn, session, raw_tlv):
     return pairing
 
 
-def _save_pairing(pairing):
+def _save_pairing(session, pairing, peer_ident, peer_name, peer_model,
+                  peer_udid, dev_pub, dev_alt_irk):
+    """Luu pairing dang pairing.plist XML chuan (nhu siboot
+    flow.py/identity.py): public_key/private_key/identifier/alt_irk
+    + peer_* — app khac import duoc. peer identifier tu OPACK
+    accountID, kem ten/model/UDID cua may. Van giu ban sao JSON
+    rppairing.json de ban cu van doc duoc; _load_pairing doc plist
+    truoc, JSON sau."""
     import os
-    path = os.path.join(home_dir(), "rppairing.json")
+    import plistlib
+    record = {
+        "identifier": session.identifier,
+        "public_key": bytes(session.host_pub),
+        "private_key": bytes(session.seed),
+        "alt_irk": bytes(session.alt_irk),
+        "peer_identifier": peer_ident,
+        "peer_public_key": bytes(dev_pub),
+        "peer_name": peer_name,
+        "peer_model": peer_model,
+        "peer_udid": peer_udid}
+    if isinstance(dev_alt_irk, (bytes, bytearray)):
+        record["peer_alt_irk"] = bytes(dev_alt_irk)
+    plist_path = os.path.join(home_dir(), "pairing.plist")
     try:
-        save_json(path, pairing)
-        return
+        save_bytes_atomic(plist_path,
+                          plistlib.dumps(record, fmt=plistlib.FMT_XML))
+    except Exception as exc:
+        _log(session.state, "Pair-Setup: khong luu duoc pairing.plist "
+             "(%s) — van luu JSON de chay tiep" % exc)
+    json_path = os.path.join(home_dir(), "rppairing.json")
+    try:
+        save_json(json_path, pairing)
     except Exception:
-        pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(pairing).encode())
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass
+        fd = os.open(json_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        try:
+            os.write(fd, json.dumps(pairing).encode())
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(json_path, 0o600)
+        except Exception:
+            pass
 
 
 def _handle_m1(conn, session):
@@ -473,7 +566,11 @@ def _handle_m1(conn, session):
     _log(session.state, "Pair-Setup M2 sent — waiting for M3")
     deadline = time.time() + _M3_WAIT
     while time.time() < deadline:
+        if _cancelled(session):
+            raise FlowCancelled("Đã hủy lúc đang chờ M3.")
         if session.done.is_set():
+            if session.error:
+                raise SignBootError(session.error)
             return session.pairing
         if session.m3_done.is_set() and session.stage == "awaiting_m1":
             return None
@@ -566,80 +663,157 @@ def _handle_conn(sock, addr, session):
 
 
 def _listen_socket():
+    """TCP listener: IPv6 dual-stack first (the phone may connect via
+    the advertised AAAA), then IPv4. Random port 49200-61199."""
     for _ in range(10):
         port = random.randint(LISTEN_MIN, LISTEN_MAX)
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("0.0.0.0", port))
-        except OSError:
-            srv.close()
-            continue
-        srv.listen(BACKLOG)
-        srv.settimeout(0.2)
-        return srv, port
+        for family, addr in ((socket.AF_INET6, ("::", port)),
+                             (socket.AF_INET, ("0.0.0.0", port))):
+            srv = socket.socket(family, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                if family == socket.AF_INET6:
+                    try:
+                        srv.setsockopt(socket.IPPROTO_IPV6,
+                                       socket.IPV6_V6ONLY, 0)
+                    except (OSError, AttributeError):
+                        pass
+                srv.bind(addr)
+            except OSError:
+                srv.close()
+                continue
+            srv.listen(BACKLOG)
+            srv.settimeout(0.2)
+            return srv, port
     raise SignBootError("could not open a Pair-Setup listener port "
                         "%d-%d" % (LISTEN_MIN, LISTEN_MAX))
 
 
-def run_pair_setup(state, timeout=TOTAL_TIMEOUT):
-    """Run Pair-Setup host mode. Returns the pairing dict (also saved
-    to rppairing.json). Fresh identity per run; PIN only at M1."""
-    session = _Session(state)
-    set_step = getattr(state, "set_step", None)
-    if callable(set_step):
-        try:
-            set_step(2, "Pair-Setup — waiting for iPhone")
-        except Exception:
-            pass
-    set_pin = getattr(state, "set_pin", None)
-    if callable(set_pin):
-        try:
-            set_pin("------")
-        except Exception:
-            pass
-    srv, port = _listen_socket()
-    adv = Advertiser(port, session.identifier, session.alt_irk)
-    adv.start()
-    _log(state, "Pair-Setup listening on 0.0.0.0:%d, advertising as %s"
-         % (port, adv.host))
-    deadline = time.time() + timeout
-    try:
-        while time.time() < deadline and not session.done.is_set():
+class _PairSetupServer:
+    """A Pair-Setup listener + advertiser running in the background.
+    Created at tool start so the phone sees the entry before the user
+    taps anything on the web page; the flow only waits for it later."""
+
+    def __init__(self, state, timeout=TOTAL_TIMEOUT):
+        self.state = state
+        self.session = _Session(state)
+        self.timeout = timeout
+        self.deadline = time.time() + timeout
+        self.srv, self.port = _listen_socket()
+        self.adv = Advertiser(self.port, self.session.identifier,
+                              self.session.alt_irk, state=state)
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        set_step = getattr(self.state, "set_step", None)
+        if callable(set_step):
             try:
-                sock, addr = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError as exc:
-                _log(state, "Pair-Setup accept error: %s" % exc)
-                continue
-            _log(state, "Pair-Setup: connection from %s:%d"
-                 % (addr[0], addr[1]))
+                set_step(2, "Pair-Setup — waiting for iPhone")
+            except Exception:
+                pass
+        set_pin = getattr(self.state, "set_pin", None)
+        if callable(set_pin):
+            try:
+                set_pin("------")
+            except Exception:
+                pass
+        self.adv.start()
+        _log(self.state, "Pair-Setup listening on port %d, advertising "
+             "as %s" % (self.port, self.adv.host))
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
 
-            def _worker(s=sock, a=addr):
+    def _loop(self):
+        session = self.session
+        try:
+            while (time.time() < self.deadline
+                   and not session.done.is_set()
+                   and not self._stop.is_set()):
                 try:
-                    _handle_conn(s, a, session)
-                except _PairVerifyAsked:
-                    session.done.set()
-                    session.pairing = "pair-verify"
-                except Exception as exc:
-                    _log(state, "Pair-Setup worker error: %r" % (exc,))
+                    sock, addr = self.srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    _log(self.state, "Pair-Setup accept error: %s" % exc)
+                    continue
+                _log(self.state, "Pair-Setup: connection from %s:%d"
+                     % (addr[0], addr[1]))
 
-            threading.Thread(target=_worker, daemon=True).start()
+                def _worker(s=sock, a=addr):
+                    try:
+                        _handle_conn(s, a, session)
+                    except _PairVerifyAsked:
+                        session.done.set()
+                        session.pairing = "pair-verify"
+                    except Exception as exc:
+                        _log(self.state, "Pair-Setup worker error: %r"
+                             % (exc,))
+
+                threading.Thread(target=_worker, daemon=True).start()
+        finally:
+            self.adv.stop()
+            try:
+                self.srv.close()
+            except Exception:
+                pass
+
+    def is_done(self):
+        return self.session.done.is_set()
+
+    def expired(self):
+        return not self.is_done() and time.time() >= self.deadline
+
+    def wait(self):
+        """Block until paired (or the deadline). Returns the pairing
+        dict. Raises SignBootError on timeout / Pair-Verify ask / 3
+        wrong PINs, FlowCancelled when the user cancels."""
+        session = self.session
+        while not session.done.is_set():
+            if _cancelled(session):
+                self.stop()
+                raise FlowCancelled("Đã hủy ghép nối.")
+            if time.time() >= self.deadline or self._stop.is_set():
+                break
+            session.done.wait(0.5)
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        if session.error:
+            raise SignBootError(session.error)
         if session.pairing == "pair-verify":
             raise SignBootError("device asked for Pair-Verify (already "
                                 "paired with this identity) — run again "
                                 "for a fresh identity")
         if session.pairing is None:
             raise SignBootError("timed out after %d seconds waiting for "
-                                "the iPhone to pair" % timeout)
+                                "the iPhone to pair" % self.timeout)
         return session.pairing
-    finally:
-        adv.stop()
-        try:
-            srv.close()
-        except Exception:
-            pass
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+def start_pair_setup(state, timeout=TOTAL_TIMEOUT):
+    """Start the Pair-Setup server in the background (listener +
+    advertiser). Returns a _PairSetupServer; call .wait() for the
+    pairing dict. Fresh identity per run; PIN only at M1."""
+    return _PairSetupServer(state, timeout).start()
+
+
+def wait_pair_setup(server):
+    """Wait for an already-started Pair-Setup server to finish."""
+    return server.wait()
+
+
+def run_pair_setup(state, timeout=TOTAL_TIMEOUT):
+    """Run Pair-Setup host mode. Returns the pairing dict (also saved
+    to pairing.plist + rppairing.json). Fresh identity per run; PIN
+    only at M1; 3 wrong PINs fail the run."""
+    return wait_pair_setup(start_pair_setup(state, timeout))
 
 
 def _self_test():
@@ -687,3 +861,123 @@ def _self_test():
     assert info["btAddr"] == "11:22:33:44:55:66"
     assert info["remotepairing_udid"] == ""
     assert info["altIRK"] == bytes(range(16))
+    # k-form co dinh g384: reset sau M3 sai khong xoay k; sai PIN 3
+    # lan thi that bai ca luot chay.
+    ctx = _srp_start("123456")
+    assert ctx["k_form"] == "g384"
+
+    class _FakeState:
+        def __init__(self):
+            self.logs = []
+            self.pin = None
+            self.paired = False
+
+        def add_log(self, msg):
+            self.logs.append(msg)
+
+        def set_pin(self, pin):
+            self.pin = pin
+
+        def set_paired(self):
+            self.paired = True
+
+        def cancelled(self):
+            return False
+
+    s2 = _Session(_FakeState())
+    assert not hasattr(s2, "k_form")
+    s2.issue_pin()
+    assert s2.srp["k_form"] == "g384"
+    for _ in range(2):
+        s2.reset_after_bad_m3()
+        assert s2.error is None and s2.stage == "awaiting_m1"
+        s2.issue_pin()
+    s2.reset_after_bad_m3()
+    assert s2.error and s2.done.is_set()
+    print("PASS: k co dinh g384 + sai PIN 3 lan that bai luot chay")
+
+    class _RecConn:
+        def __init__(self):
+            self.sent_tlv = []
+
+        def send_pairing_tlv(self, tlv):
+            self.sent_tlv.append(bytes(tlv))
+
+    # M5: giai ma that bai -> reset phien, PIN moi o M1 toi (khong
+    # ket o awaiting_m5); M5 dung nhung thieu pubkey/signature ->
+    # chi canh bao, van xong; M6 gui EncryptedData truoc, State sau;
+    # peer identifier lay tu OPACK accountID; pairing.plist XML +
+    # JSON mirror.
+    import os
+    import plistlib
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="sb_pairsetup_test_")
+    old_home = os.environ.get("SIGNBOOT_HOME")
+    os.environ["SIGNBOOT_HOME"] = tmp
+    try:
+        st = _FakeState()
+        sess = _Session(st)
+        sess.issue_pin()
+        sess.session_key = secrets.token_bytes(64)
+        sess.device_a = 12345
+        sess.stage = "awaiting_m5"
+        key = _cipher_key(sess.session_key)
+        bad_m5 = tlv_encode([(_T_STATE, b"\x05"),
+                             (_T_ENCRYPTED_DATA, b"\x00" * 32)])
+        conn = _RecConn()
+        assert _handle_m5(conn, sess, bad_m5) is None
+        assert sess.stage == "awaiting_m1" and sess.pin is None
+        assert sess.session_key is None
+        assert not conn.sent_tlv
+        # Reset sau M5 loi da xoa khoa phien — dat lai khoa moi cho
+        # phan M5 dung (nhu phien moi that).
+        sess.session_key = secrets.token_bytes(64)
+        key = _cipher_key(sess.session_key)
+        dev_info = {"accountID": "PEER-ACCOUNT-ID",
+                    "name": "iPhone Mock", "model": "iPhone18,2",
+                    "remotepairing_udid": "UDID-1234",
+                    "altIRK": bytes(range(16))}
+        m5_plain = tlv_encode([(_T_IDENTIFIER, b"TLV-IDENT"),
+                               (_T_INFO, opack_encode(dev_info))])
+        m5_enc = chacha_encrypt(key, _nonce("PS-Msg05"), m5_plain)
+        good_m5 = tlv_encode([(_T_STATE, b"\x05"),
+                              (_T_ENCRYPTED_DATA, m5_enc)])
+        sess.stage = "awaiting_m5"
+        pairing = _handle_m5(conn, sess, good_m5)
+        assert pairing["device_identifier"] == "PEER-ACCOUNT-ID"
+        assert pairing["peer_name"] == "iPhone Mock"
+        assert pairing["peer_model"] == "iPhone18,2"
+        assert pairing["peer_udid"] == "UDID-1234"
+        assert pairing["device_ed_public_b64"] == ""
+        assert st.paired is True
+        assert len(conn.sent_tlv) == 1
+        m6_items = tlv_decode(conn.sent_tlv[0])
+        assert m6_items[0][0] == _T_ENCRYPTED_DATA
+        assert m6_items[1][0] == _T_STATE
+        m6_plain = tlv_decode(chacha_decrypt(
+            key, _nonce("PS-Msg06"), dict(m6_items)[_T_ENCRYPTED_DATA]))
+        assert dict(m6_plain)[_T_IDENTIFIER] == sess.identifier.encode()
+        with open(os.path.join(tmp, "pairing.plist"), "rb") as f:
+            rec = plistlib.load(f)
+        assert rec["identifier"] == sess.identifier
+        assert rec["public_key"] == sess.host_pub
+        assert rec["private_key"] == sess.seed
+        assert rec["alt_irk"] == sess.alt_irk
+        assert rec["peer_identifier"] == "PEER-ACCOUNT-ID"
+        assert rec["peer_name"] == "iPhone Mock"
+        assert rec["peer_model"] == "iPhone18,2"
+        assert rec["peer_udid"] == "UDID-1234"
+        assert rec["peer_alt_irk"] == bytes(range(16))
+        with open(os.path.join(tmp, "rppairing.json"),
+                  encoding="utf-8") as f:
+            mirror = json.load(f)
+        assert mirror["device_identifier"] == "PEER-ACCOUNT-ID"
+        print("PASS: M5 sai tag reset phien + M5 thieu key chi canh bao "
+              "+ M6 EncryptedData truoc + pairing.plist XML")
+    finally:
+        if old_home is None:
+            os.environ.pop("SIGNBOOT_HOME", None)
+        else:
+            os.environ["SIGNBOOT_HOME"] = old_home
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)

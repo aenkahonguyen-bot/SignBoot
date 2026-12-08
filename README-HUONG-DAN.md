@@ -1,4 +1,21 @@
-# SignBoot 12.1 — Hướng dẫn
+# SignBoot 12.2 — Hướng dẫn
+
+## v12.2 sửa hết lỗi để chạy lại từ đầu (10:16, 08/12)
+
+- **Hết thời gian chờ thì tiếp tục, không chạy lại từ đầu:** chờ nhập liệu hết 15 phút (Apple ID, 2FA, P12, UDID, IPA) hoặc hết 5 phút chờ nút "Bắt đầu ghép nối" thì tool lưu `resume.json` (bước đang chạy + UDID + email, không lưu mật khẩu) rồi dừng — file pairing (`pairing.plist` + `rppairing.json`) KHÔNG mất. Chạy lại `signboot` là tiếp tục: có pairing rồi thì bỏ qua ghép nối, vào thẳng bước đang dở. Hết 5 phút chờ quyền Mạng cục bộ thì KHÔNG tự chạy tiếp — phải bấm nút rồi chạy lại.
+- **Hủy được giữa chừng:** gõ `quit` trong cửa sổ a-Shell (hoặc API `/api/cancel`) để dừng luồng đang chạy; iOS dừng app giữa chừng thì log ghi rõ "iOS đã dừng app … giây" và lần chờ sau đó báo luôn là đường hầm/phiên có thể đã đứt.
+- **Trang web khóa lại:** chỉ nghe `127.0.0.1`, mọi đường dẫn đều có key 128-bit của lần chạy (`http://127.0.0.1:18080/<key>/`), kiểm tra Host/Origin, gửi CSP; tab cũ mở bằng key cũ sẽ không vào được server mới — đóng tab cũ, mở URL mới terminal in ra. Đổi cổng (18080 bận) cũng báo to để biết tab cũ đã chết.
+- **Nhật ký lưu file:** mọi log vào `siboot.log` trong thư mục signboot (xem 400 dòng cuối ở `/api/log`), log trong bộ nhớ giữ 400 dòng.
+- **Ghép nối:** mã PIN sai 3 lần thì dừng cả lượt (chạy lại lấy identity mới); M5 giải mã lỗi thì bỏ phiên, PIN mới ở lần M1 tới; pairing lưu dạng `pairing.plist` chuẩn (kèm `peer_*`: tên/model/UDID máy, identifier lấy từ OPACK `accountID`).
+- **PiP:** `play()` gọi ngay trong lần bấm nút (như siboot `startPip`), `keepPlaying` chỉ phát khi đang ở PiP theo `webkitPresentationMode` — trước đây PiP webkit không bao giờ phát vì `document.pictureInPictureElement` mãi null.
+
+- **Máy không thấy mục Pair (lỗi chính):** v12.1 chỉ bắt đầu quảng bá mDNS SAU KHI bấm nút trên web — mở Cài đặt trước thì không có gì để Pair. v12.2 quảng bá NGAY TỪ LÚC MỞ TOOL (listener + quảng bá chạy nền trước cả khi bấm nút); nút chỉ để mở PiP + xác nhận quyền Mạng cục bộ.
+- **Quảng bá viết lại theo siboot:** Wi-Fi lấy từ `ifconfig` (en0, loại utun/10.7.x), không còn đoán IP qua đường ra Internet; gói tin đúng dạng siboot (PTR + SRV + TXT + A, không thêm bản ghi thừa); 3 đường độc lập (unicast IP Wi-Fi, broadcast subnet, IPv6 link-local); trả lời cả câu hỏi PTR của máy; goodbye cho lần chạy trước; treo máy thì mở lại socket; lỗi nào cũng ghi to ra terminal + nhật ký web, không chết im.
+- **install.sh từng SÓT sb_cert.py:** bản mới tải đủ 18 file; `--selftest` giờ kiểm tra danh sách file (install.sh phải khớp đúng signboot/*.py trừ mock) nên lỗi sót file sẽ bị bắt ngay lúc test, không đợi tới bước 6.
+- **Pair-Verify sửa khóa chính:** khóa mã hóa kênh chính lấy từ shared secret X25519 (muối 64 byte 0), không lấy từ khóa mã hóa Pair-Verify nữa — không thì createListener không giải mã được.
+- **GSA/Anisette/Portal viết lại theo siboot:** SRP đọc đúng salt/protocol/iterations, giải mã spd lấy token Xcode thật, anisette v3 đúng chuẩn, App ID dùng đúng bundle id, dùng lại key + chứng chỉ cũ thay vì đốt slot.
+- Trang web không còn hiện số bước (chỉ đúng quy trình); trạng thái quảng bá hiện ở dòng thông tin máy chủ.
+- **Chưa test trên iPhone thật — Pair-Verify trở đi vẫn chỉ mock-proven.** Chạy thử từ đầu: xóa `Documents/.signboot`, chạy lệnh 1 dòng, mở Cài đặt > Chế độ nhà phát triển và đợi mục Pair hiện (không cần bấm nút web trước), rồi bấm Pair.
 
 ## v12.1 sửa lỗi treo web (09:58, 08/12)
 
@@ -52,6 +69,13 @@ Rồi mở link trang web mà terminal in ra, bấm **Bắt đầu**.
 5. Nhập mã 2FA nếu Apple hỏi.
 6. Tool tự tạo chứng chỉ, ký file IPA SignDev.
 7. Cài SignDev lên máy — xong, mở SignDev dùng như app thường.
+
+## Hết thời gian chờ thì tiếp tục thế nào (resume)
+
+- Chờ nhập Apple ID / 2FA / P12 / UDID / IPA hết 15 phút, hoặc chờ nút "Bắt đầu ghép nối" hết 5 phút: tool dừng lại và lưu `resume.json` trong `~/Documents/.signboot/` (bước đang chạy, UDID, email — không lưu mật khẩu). **File pairing không mất.**
+- Chạy lại `signboot` (hoặc `python3 signboot.py`): terminal báo "Lần trước dừng ở bước X" — nếu máy đã Pair rồi thì tool bỏ qua ghép nối và vào thẳng bước đang dở (nhập lại Apple ID/mật khẩu vì mật khẩu không được lưu).
+- Xong hết 7 bước thì `resume.json` tự xóa.
+- Muốn xem lại log lần chạy trước: mở `siboot.log` trong cùng thư mục, hoặc xem 400 dòng cuối trên trang web (`/api/log`).
 
 ## Lưu ý thật
 
