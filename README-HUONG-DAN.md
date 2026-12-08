@@ -1,4 +1,12 @@
-# SignBoot 12.0 — Hướng dẫn
+# SignBoot 12.1 — Hướng dẫn
+
+## v12.1 sửa lỗi treo web (09:58, 08/12)
+
+- **Nguyên nhân gốc:** `tick()` trong trang web chỉ hẹn lại khi fetch LỖI — fetch `/api/status` thành công 1 lần là poll dừng vĩnh viễn, trang kẹt ở "Đang chuẩn bị…" mãi. Đã sửa: hẹn lại ở cả đường thành công lẫn thất bại (như siboot `poll()`).
+- **PiP không bao giờ mở:** v12.0 kiểm tra `readyState<2` rồi bỏ qua PiP, mà video chưa phát thì không bao giờ có frame. Đã sửa theo siboot `toPip`: xin PiP trước trên video đang tạm dừng (`webkitSetPresentationMode` trước, API chuẩn sau), rồi mới `play()` khi đã vào PiP; `keepPlaying` chỉ phát khi đang ở PiP.
+- Trang không còn fetch cross-origin sang IP Wi-Fi (kích hoạt Mạng cục bộ bằng gói UDP từ Python trước khi mở trang, như siboot); bộ đếm khung PiP sửa để canvas vẽ lại 1 khung/giây lúc chờ.
+- Server đã kiểm chứng không phải nguyên nhân: `/api/status` x10 đồng thời chậm nhất 0,33s, POST bắt đầu 0,055s trong lúc luồng đang bận.
+- **Bỏ hẳn chỉ báo 7 bước trên web** (theo ý em: web của siboot không hiện Bước 1, Bước 2 — chỉ đúng quy trình). Trang chỉ còn: tiêu đề, 1 dòng trạng thái đang làm gì, mã PIN lớn khi có, 1 nút bắt đầu, và form nhập khi tới bước đó. Bước vẫn chạy trong Python/terminal, chỉ không hiện số bước trên trang; nhật ký hiện trên web cũng lược "Bước X/7:".
 
 ## SignBoot là gì?
 

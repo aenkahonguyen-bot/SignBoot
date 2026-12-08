@@ -10,7 +10,7 @@ import plistlib
 import threading
 import time
 
-VERSION = "12.0.0"
+VERSION = "12.1.0"
 TARGET_BUNDLE_ID = "com.hoang.signdev"
 TARGET_APP_NAME = "SignDev"
 
